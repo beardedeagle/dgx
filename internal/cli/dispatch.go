@@ -129,7 +129,7 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 func commitFailure(tr *tx.Tx, stderr io.Writer) {
 	decision, _, err := tx.DecisionRecord(tr.LogDir, tr.RunID)
 	if err == nil && decision == tx.DecisionAccepted {
-		writef(stderr, "Run %s accepted; cleanup is incomplete. Retry: bash %s _rollback-local %s\n",
+		writef(stderr, "Run %s accepted; cleanup is incomplete. Retry: %s _rollback-local %s\n",
 			tr.RunID, tx.InvokeFile, tr.RunID)
 		return
 	}

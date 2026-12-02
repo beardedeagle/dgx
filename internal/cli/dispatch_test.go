@@ -25,8 +25,8 @@ func TestVersionOutput(t *testing.T) {
 		if code != 0 {
 			t.Errorf("%v: exit code = %d, want 0", spellings, code)
 		}
-		if stdout != "spark-pair-setup "+Version+"\n" {
-			t.Errorf("%v: stdout = %q, want %q", spellings, stdout, "spark-pair-setup "+Version+"\n")
+		if stdout != "dgx "+Version+"\n" {
+			t.Errorf("%v: stdout = %q, want %q", spellings, stdout, "dgx "+Version+"\n")
 		}
 		if stderr != "" {
 			t.Errorf("%v: stderr = %q, want empty", spellings, stderr)
@@ -97,7 +97,9 @@ func TestCommandsReportNotImplemented(t *testing.T) {
 // reference script with the same awk invocation the original usage() uses,
 // and fails if the embedded help text drifts from it. The reference script
 // lives outside this repository; when it is absent (standalone build) the
-// test skips instead of failing.
+// test skips instead of failing. dgx differs from the reference only in
+// the invocation line (Usage + quickstart lines) and the stale companion
+// sentence, which the expected transform accounts for.
 func TestHelpMatchesReferenceUsage(t *testing.T) {
 	referencePath := filepath.Join("..", "..", "..", "spark-pair-setup.sh")
 	if _, err := os.Stat(referencePath); err != nil {
@@ -111,8 +113,12 @@ func TestHelpMatchesReferenceUsage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("awk usage() failed: %v", err)
 	}
-	if string(out) != Usage() {
-		t.Error("embedded help text drifted from the original implementation's usage output")
+	want := strings.NewReplacer(
+		"bash spark-pair-setup.sh ", "dgx ",
+		"Run with the spark-mac companion next to this file.", "(Integrated here; not yet implemented.)",
+	).Replace(string(out))
+	if want != Usage() {
+		t.Error("embedded help text drifted from the reference usage output")
 	}
 }
 

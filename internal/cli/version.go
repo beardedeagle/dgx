@@ -1,10 +1,11 @@
 package cli
 
-// Version is the single project version recorded by spark-pair-setup.sh.
-// The binary reports it byte-identically until the invoked name is decided
-// separately.
+// Version is the current dgx version.
+//
+// The binary keeps the version the paired shell setup used (0.24.0) so
+// the command line is recognizably the same tool.
 const Version = "0.24.0"
 
 // VersionLine is the exact output of the original implementation's `version | --version | -v`
-// dispatch branch: "spark-pair-setup <version>".
-const VersionLine = "spark-pair-setup " + Version
+// dispatch branch: "dgx <version>".
+const VersionLine = "dgx " + Version

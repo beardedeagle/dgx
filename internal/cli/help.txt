@@ -1,10 +1,10 @@
 
 Configure a DGX Spark cluster over QSFP.
-Usage: bash spark-pair-setup.sh <command> [options]
+Usage: dgx <command> [options]
 
 Quickstart:
-  bash spark-pair-setup.sh install-deps   # on each Spark
-  bash spark-pair-setup.sh pair spark-2.local --recommended
+  dgx install-deps   # on each Spark
+  dgx pair spark-2.local --recommended
 
 Run as a regular user with sudo access. Nodes need distinct hostnames, the
 same username, and LAN connectivity. Two nodes use the same physical QSFP
@@ -36,7 +36,7 @@ Commands:
   sglang-up <model> [flags]  Start native distributed SGLang from node 1.
   sglang-down                Stop managed SGLang containers on all nodes.
   mac <command>              Mac SSH tunnels, model launch and workload tuning.
-                             Run with the spark-mac companion next to this file.
+                             (Integrated here; not yet implemented.)
   tune-inference [--lan]     Configure Ollama and print llama.cpp guidance.
                              --lan exposes Ollama without authentication.
   harden-sudo                Install scoped passwordless sudo helpers.

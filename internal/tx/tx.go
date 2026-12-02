@@ -34,9 +34,8 @@ const IDLen = 32
 
 var runIDPattern = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
-// InvokeFile is the invoked script name used in user-facing messages; it
-// names the shell tool the way the original implementation does.
-const InvokeFile = "spark-pair-setup.sh"
+// InvokeFile is the binary name used in user-facing messages.
+const InvokeFile = "dgx"
 
 // Decision is the decision record state for a run.
 type Decision string
@@ -294,7 +293,7 @@ func Arm(logDir, runID string) (*Tx, error) {
 	if active != "" && active != runID {
 		_ = t.releaseLock()
 		return nil, fmt.Errorf(
-			"tx: run %s requires recovery: bash %s _rollback-local %s (%s/run-%s)",
+			"tx: run %s requires recovery: %s _rollback-local %s (%s/run-%s)",
 			active, InvokeFile, active, logDir, active)
 	}
 	if t.Decision == DecisionAbort {
@@ -396,7 +395,7 @@ func Load(logDir, runID string) (*Tx, error) {
 	if active != "" && active != runID && t.Decision != DecisionAccepted {
 		_ = t.releaseLock()
 		return nil, fmt.Errorf(
-			"tx: run %s requires recovery: bash %s _rollback-local %s (%s/run-%s)",
+			"tx: run %s requires recovery: %s _rollback-local %s (%s/run-%s)",
 			active, InvokeFile, active, logDir, active)
 	}
 

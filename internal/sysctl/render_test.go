@@ -6,7 +6,7 @@ import (
 )
 
 func TestSysctlConfExact(t *testing.T) {
-	want := []byte("# spark-pair-setup --tune-sysctl: buffers/queues for 200GbE direct links\n" +
+	want := []byte("# dgx --tune-sysctl: buffers/queues for 200GbE direct links\n" +
 		"net.core.rmem_max = 536870912\n" +
 		"net.core.wmem_max = 536870912\n" +
 		"net.ipv4.tcp_rmem = 4096 87380 536870912\n" +
@@ -19,7 +19,7 @@ func TestSysctlConfExact(t *testing.T) {
 }
 
 func TestLimitsConfExact(t *testing.T) {
-	want := []byte("# spark-pair-setup --tune-limits: RDMA pinned memory + file descriptors\n" +
+	want := []byte("# dgx --tune-limits: RDMA pinned memory + file descriptors\n" +
 		"* soft memlock unlimited\n" +
 		"* hard memlock unlimited\n" +
 		"* soft nofile 1048576\n" +
@@ -31,7 +31,7 @@ func TestLimitsConfExact(t *testing.T) {
 
 func TestGPUPersistenceUnitExact(t *testing.T) {
 	want := []byte("[Unit]\n" +
-		"Description=GPU persistence mode (installed by spark-pair-setup)\n" +
+		"Description=GPU persistence mode (installed by dgx)\n" +
 		"After=multi-user.target\n" +
 		"\n" +
 		"[Service]\n" +
@@ -47,7 +47,7 @@ func TestGPUPersistenceUnitExact(t *testing.T) {
 }
 
 func TestEarlyoomDefaultExact(t *testing.T) {
-	want := []byte("# spark-pair-setup tune-oom: shared CPU/GPU memory policy.\n" +
+	want := []byte("# dgx tune-oom: shared CPU/GPU memory policy.\n" +
 		"# Send SIGTERM below 512 MiB available and SIGKILL below 100 MiB; ignore swap.\n" +
 		"# Report memory every 60s. Process preferences influence victim selection.\n" +
 		"EARLYOOM_ARGS=\"-M 524288,102400 -s 100,100 -r 60 --prefer '(vllm|python|llama|sglang|ray)' --avoid '(sshd|systemd|earlyoom|ollama)'\"\n")
@@ -57,7 +57,7 @@ func TestEarlyoomDefaultExact(t *testing.T) {
 }
 
 func TestEarlyoomOverrideExact(t *testing.T) {
-	want := []byte("# spark-pair-setup tune-oom\n" +
+	want := []byte("# dgx tune-oom\n" +
 		"[Service]\n" +
 		"CapabilityBoundingSet=CAP_KILL CAP_IPC_LOCK\n" +
 		"AmbientCapabilities=CAP_KILL CAP_IPC_LOCK\n" +
@@ -69,7 +69,7 @@ func TestEarlyoomOverrideExact(t *testing.T) {
 }
 
 func TestSwapConfExact(t *testing.T) {
-	want := []byte("# spark-pair-setup tune-swap\n" +
+	want := []byte("# dgx tune-swap\n" +
 		"# Reduce swapping and increase dentry/inode cache reclamation.\n" +
 		"# Swap remains enabled for memory pressure during model loading.\n" +
 		"vm.swappiness = 10\n" +
@@ -81,7 +81,7 @@ func TestSwapConfExact(t *testing.T) {
 
 func TestCPUPerformanceUnitExact(t *testing.T) {
 	want := []byte("[Unit]\n" +
-		"Description=CPU performance governor (installed by spark-pair-setup)\n" +
+		"Description=CPU performance governor (installed by dgx)\n" +
 		"After=multi-user.target\n" +
 		"\n" +
 		"[Service]\n" +
@@ -104,7 +104,7 @@ func TestRoCEIPv4ConfExact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RoCEIPv4Conf: %v", err)
 	}
-	want := "# spark-pair-setup roce-ipv4-only v1\n" +
+	want := "# dgx roce-ipv4-only v1\n" +
 		"# mlx5_0 aa:bb:cc:dd:ee:ff 0\n" +
 		"net/ipv6/conf/mlx5_0/disable_ipv6 = 1\n" +
 		"# mlx5_1 00:11:22:33:44:55 1\n" +
@@ -119,7 +119,7 @@ func TestRoCEIPv4ConfEmpty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RoCEIPv4Conf(nil): %v", err)
 	}
-	if want := "# spark-pair-setup roce-ipv4-only v1\n"; string(got) != want {
+	if want := "# dgx roce-ipv4-only v1\n"; string(got) != want {
 		t.Errorf("RoCEIPv4Conf(nil) = %q, want %q", got, want)
 	}
 }

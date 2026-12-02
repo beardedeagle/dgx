@@ -6,16 +6,16 @@ import (
 	"strings"
 )
 
-// Static fragments below are byte-identical to the original implementation heredocs; a
-// trailing newline is part of the file, terminated by the heredoc
-// delimiter.
+// Static fragments below are inherited byte-for-byte from the original
+// shell heredocs (dgx label substituted); a trailing newline is part of
+// the file, terminated by the heredoc delimiter.
 
 // Conf returns the tune-sysctl sysctl fragment: socket buffers and
 // queue settings for the fabric links.
 //
 // Returns: the exact file bytes for SysctlConfPath.
 func Conf() []byte {
-	return []byte("# spark-pair-setup --tune-sysctl: buffers/queues for 200GbE direct links\n" +
+	return []byte("# dgx --tune-sysctl: buffers/queues for 200GbE direct links\n" +
 		"net.core.rmem_max = 536870912\n" +
 		"net.core.wmem_max = 536870912\n" +
 		"net.ipv4.tcp_rmem = 4096 87380 536870912\n" +
@@ -29,7 +29,7 @@ func Conf() []byte {
 //
 // Returns: the exact file bytes for LimitsConfPath.
 func LimitsConf() []byte {
-	return []byte("# spark-pair-setup --tune-limits: RDMA pinned memory + file descriptors\n" +
+	return []byte("# dgx --tune-limits: RDMA pinned memory + file descriptors\n" +
 		"* soft memlock unlimited\n" +
 		"* hard memlock unlimited\n" +
 		"* soft nofile 1048576\n" +
@@ -42,7 +42,7 @@ func LimitsConf() []byte {
 // Returns: the exact unit file bytes for GPUPersistenceUnitPath.
 func GPUPersistenceUnit() []byte {
 	return []byte("[Unit]\n" +
-		"Description=GPU persistence mode (installed by spark-pair-setup)\n" +
+		"Description=GPU persistence mode (installed by dgx)\n" +
 		"After=multi-user.target\n" +
 		"\n" +
 		"[Service]\n" +
@@ -59,7 +59,7 @@ func GPUPersistenceUnit() []byte {
 //
 // Returns: the exact file bytes for EarlyoomDefaultPath.
 func EarlyoomDefault() []byte {
-	return []byte("# spark-pair-setup tune-oom: shared CPU/GPU memory policy.\n" +
+	return []byte("# dgx tune-oom: shared CPU/GPU memory policy.\n" +
 		"# Send SIGTERM below 512 MiB available and SIGKILL below 100 MiB; ignore swap.\n" +
 		"# Report memory every 60s. Process preferences influence victim selection.\n" +
 		"EARLYOOM_ARGS=\"-M 524288,102400 -s 100,100 -r 60 --prefer '(vllm|python|llama|sglang|ray)' --avoid '(sshd|systemd|earlyoom|ollama)'\"\n")
@@ -71,7 +71,7 @@ func EarlyoomDefault() []byte {
 //
 // Returns: the exact file bytes for EarlyoomOverridePath.
 func EarlyoomOverride() []byte {
-	return []byte("# spark-pair-setup tune-oom\n" +
+	return []byte("# dgx tune-oom\n" +
 		"[Service]\n" +
 		"CapabilityBoundingSet=CAP_KILL CAP_IPC_LOCK\n" +
 		"AmbientCapabilities=CAP_KILL CAP_IPC_LOCK\n" +
@@ -84,7 +84,7 @@ func EarlyoomOverride() []byte {
 //
 // Returns: the exact file bytes for SwapConfPath.
 func SwapConf() []byte {
-	return []byte("# spark-pair-setup tune-swap\n" +
+	return []byte("# dgx tune-swap\n" +
 		"# Reduce swapping and increase dentry/inode cache reclamation.\n" +
 		"# Swap remains enabled for memory pressure during model loading.\n" +
 		"vm.swappiness = 10\n" +
@@ -97,7 +97,7 @@ func SwapConf() []byte {
 // Returns: the exact unit file bytes for CPUPerformanceUnitPath.
 func CPUPerformanceUnit() []byte {
 	return []byte("[Unit]\n" +
-		"Description=CPU performance governor (installed by spark-pair-setup)\n" +
+		"Description=CPU performance governor (installed by dgx)\n" +
 		"After=multi-user.target\n" +
 		"\n" +
 		"[Service]\n" +
@@ -111,7 +111,7 @@ func CPUPerformanceUnit() []byte {
 
 // roceHeader is the first line of the RoCE IPv4 sysctl file; the
 // remaining lines record per-device rollback metadata.
-const roceHeader = "# spark-pair-setup roce-ipv4-only v1"
+const roceHeader = "# dgx roce-ipv4-only v1"
 
 var (
 	roceDevicePattern = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,14}$`)
