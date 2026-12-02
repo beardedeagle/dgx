@@ -105,21 +105,8 @@ func mustRead(path string) string {
 	return string(raw)
 }
 
-// swapLine mirrors the swapon|paste pipeline: space-joined rows, empty on
-// probe failure.
-func swapLine() string {
-	out, code := runLocal("swapon", "--show=NAME,SIZE", "--noheadings")
-	if code != 0 {
-		return ""
-	}
-	var rows []string
-	for _, line := range outputLines(out) {
-		if line != "" {
-			rows = append(rows, line)
-		}
-	}
-	return strings.Join(rows, " ")
-}
+// swapLine lives in proc.go (one implementation, including the test-facing
+// swapLineFromBytes parse helper).
 
 // isEnabledLine captures systemctl is-enabled (exit ignored, || true).
 func isEnabledLine(unit string) string {

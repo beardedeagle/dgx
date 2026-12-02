@@ -91,8 +91,8 @@ func Doctor(stdout, stderr io.Writer) int {
 		}
 	}
 
-	mountOut, _ := runLocal("findmnt", "-no", "OPTIONS", "/")
-	w.Printf("  root mount opts: %s\n", firstLine(mountOut))
+	mountOpts, _ := mountRootOptions(mustRead("/proc/self/mountinfo"))
+	w.Printf("  root mount opts: %s\n", mountOpts)
 
 	if _, code := runLocal("systemctl", "is-active", "--quiet", "fstrim.timer"); code == 0 {
 		w.Printf("  fstrim.timer: active\n")

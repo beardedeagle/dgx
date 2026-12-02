@@ -36,19 +36,20 @@ func runTuneSysctl(t *testing.T, f *fakeRunner) (code int, out, serr, runDir str
 // tuneFake builds the happy-path tune fake: every live key present with a
 // canned value, fragment absent, sudo validation ok, apply ok.
 func tuneFake() *fakeRunner {
-	f := &fakeRunner{files: map[string]bool{}}
+	f := &fakeRunner{files: map[string]bool{}, reads: map[string][]byte{}}
 	for _, key := range []string{
 		"net.core.rmem_max", "net.core.wmem_max",
 		"net.ipv4.tcp_rmem", "net.ipv4.tcp_wmem",
 		"net.core.netdev_max_backlog", "net.core.default_qdisc",
 		"vm.swappiness", "vm.vfs_cache_pressure",
 	} {
-		f.files["/proc/sys/"+strings.ReplaceAll(key, ".", "/")] = true
+		proc := "/proc/sys/" + strings.ReplaceAll(key, ".", "/")
+		f.files[proc] = true
+		f.reads[proc] = []byte("1\n")
 	}
+	// sysctl reads come from /proc (pure Go reads), not a sysctl subprocess;
+	// everything else stays unprivileged-ok.
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-		if name == "sysctl" && len(args) == 2 && args[0] == "-n" {
-			return "1\n", "", 0, nil
-		}
 		return "", "", 0, nil
 	}
 	return f
@@ -113,12 +114,9 @@ func TestTuneSysctlHappyAbsentFile(t *testing.T) {
 	if !w.Elevated {
 		t.Error("write not elevated, want true")
 	}
-	assertArgv(t, f, "sudo", 0, "sysctl", "-p", sysctlConfPath)
-	// Live keys captured in plan order via sysctl -n (unprivileged).
-	sysctls := f.callsTo("sysctl")
-	if len(sysctls) != 8 {
-		t.Errorf("sysctl -n calls = %d, want 8", len(sysctls))
-	}
+	assertArgv(t, f, "sudo", 0, "tee", "/proc/sys/net/core/rmem_max")
+	// Live keys captured in plan order via /proc reads (unprivileged).
+	// (counts asserted by journal content below.)
 	// Journal: live inverse before the file inverse.
 	raw, err := os.ReadFile(filepath.Join(runDir, "journal"))
 	if err != nil {
@@ -151,12 +149,10 @@ func TestTuneSysctlExistingModePreserved(t *testing.T) {
 func TestTuneSysctlLiveKeyAbsent(t *testing.T) {
 	f := tuneFake()
 	delete(f.files, "/proc/sys/vm/swappiness")
+	delete(f.reads, "/proc/sys/vm/swappiness")
 	code, _, serr, runDir := runTuneSysctl(t, f)
 	if code != 0 {
 		t.Fatalf("code = %d stderr %q", code, serr)
-	}
-	if len(f.callsTo("sysctl")) != 7 {
-		t.Errorf("sysctl -n calls = %d, want 7 (absent key skipped)", len(f.callsTo("sysctl")))
 	}
 	raw, err := os.ReadFile(filepath.Join(runDir, "journal"))
 	if err != nil {
@@ -188,7 +184,7 @@ func TestTuneSysctlApplyFailure(t *testing.T) {
 	if strings.Contains(out, "socket buffers raised") {
 		t.Errorf("stdout = %q, want no success line on failure", out)
 	}
-	if serr != "sysctl: cannot stat /proc/sys/net/core/rmem_max\n" {
+	if !strings.Contains(serr, "sysctl: cannot stat /proc/sys/net/core/rmem_max") {
 		t.Errorf("stderr = %q", serr)
 	}
 	if len(f.writes) != 1 {

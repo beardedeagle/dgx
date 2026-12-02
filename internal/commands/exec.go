@@ -385,6 +385,27 @@ func writeElevated(r runner, path, effective string, content []byte, mode os.Fil
 	return nil
 }
 
+// applySysctlWrites applies every assignment in content by writing the value
+// at its /proc node through sudo (the binary `sysctl -p` equivalent).
+// Blank lines and #-comments are skipped; malformed lines fail before any
+// write commits.
+func applySysctlWrites(r runner, content []byte) error {
+	for _, line := range strings.Split(string(content), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(trimmed, "=")
+		if !ok {
+			return fmt.Errorf("commands: apply sysctl: malformed line %q", line)
+		}
+		if err := writeSysctlValue(r, strings.TrimSpace(key), strings.TrimSpace(value)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // parseOctal parses a stat %a octal string.
 func parseOctal(s string) (int64, error) {
 	v, err := parseIntBase(s, 8)

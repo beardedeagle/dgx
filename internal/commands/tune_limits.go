@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/beardedeagle/dgx/internal/tune"
 	"github.com/beardedeagle/dgx/internal/tx"
@@ -98,21 +97,16 @@ func tuneSwap(r runner, stdout, stderr io.Writer) int {
 		return 1
 	}
 	write := plan.Writes[0]
-	apply := plan.Execs[0]
 	w := &printer{w: stdout}
 	w.Printf("Tuning swap/memory policy (%s)...\n", write.Path)
 
 	var values []tune.LiveValue
 	for _, lk := range plan.LiveKeys {
-		proc := "/proc/sys/" + strings.ReplaceAll(lk.Key, ".", "/")
-		if !r.fileExists(proc) {
+		value, ok := readLiveSysctl(r, lk.Key)
+		if !ok {
 			continue
 		}
-		out, _, code, err := r.localRun("sysctl", []string{"-n", lk.Key}, nil, nil)
-		if err != nil || code != 0 {
-			continue
-		}
-		values = append(values, tune.LiveValue{Key: lk.Key, Value: strings.TrimRight(out, "\n")})
+		values = append(values, tune.LiveValue{Key: lk.Key, Value: value})
 	}
 	liveInverse, err := tune.LiveSysctlInverse(values)
 	if err != nil {
@@ -133,11 +127,8 @@ func tuneSwap(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	_, serr, code, err := r.localRun("sudo", append([]string{apply.Command}, apply.Args...), apply.Env, nil)
-	if err != nil || code != 0 {
-		if serr != "" {
-			_, _ = fmt.Fprint(stderr, serr)
-		}
+	if err := applySysctlWrites(r, write.Content); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
 	w.Printf("  swappiness=10, vfs_cache_pressure=150 (live + persistent)\n")

@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/beardedeagle/dgx/internal/fabric"
@@ -67,7 +66,7 @@ func Check(peersArg []string, stdout, stderr io.Writer) int {
 	} else {
 		warn("nvcc missing; needed by build-nccl")
 	}
-	if avail := diskFreeG(); avail >= 80 {
+	if avail := diskFreeGHome(); avail >= 80 {
 		ok("disk: %dG free", avail)
 	} else {
 		warn("disk: %dG free; the vLLM image + models want 80G+", avail)
@@ -156,22 +155,11 @@ func cudaHome() bool {
 	return !info.IsDir() && info.Mode().Perm()&0o111 != 0
 }
 
-// diskFreeG mirrors df -BG --output=avail "$HOME" | tail -1 | tr -dc '0-9'.
-func diskFreeG() int {
-	out, _ := runLocal("df", "-BG", "--output=avail", os.Getenv("HOME"))
-	lines := outputLines(out)
-	if len(lines) == 0 {
-		return 0
-	}
-	var digits strings.Builder
-	for _, r := range lines[len(lines)-1] {
-		if r >= '0' && r <= '9' {
-			digits.WriteRune(r)
-		}
-	}
-	n, err := strconv.Atoi(digits.String())
-	if err != nil {
-		return 0
-	}
-	return n
+// diskFreeGHome mirrors df -BG --output=avail "$HOME": the unprivileged
+// avail bytes of the home filesystem as whole GiB (truncated), 0 on error.
+func diskFreeGHome() int {
+	return diskFreeGOf(os.Getenv("HOME"))
 }
+
+// diskFreeGOf is the statfs avail of an explicit path in GiB, for tests.
+func diskFreeGOf(path string) int { return diskFreeG(path) }

@@ -32,7 +32,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strings"
 
 	"github.com/beardedeagle/dgx/internal/sysctl"
 	"github.com/beardedeagle/dgx/internal/tune"
@@ -76,7 +75,6 @@ func tuneSysctl(r runner, stdout, stderr io.Writer) int {
 		return 1
 	}
 	write := plan.Writes[0]
-	apply := plan.Execs[0]
 	w := &printer{w: stdout}
 	w.Printf("Applying network sysctls (%s)...\n", sysctl.SysctlConfPath)
 
@@ -84,15 +82,11 @@ func tuneSysctl(r runner, stdout, stderr io.Writer) int {
 	// BEFORE any write (snapshot_sysctls + journal, in that order).
 	var values []tune.LiveValue
 	for _, lk := range plan.LiveKeys {
-		proc := "/proc/sys/" + strings.ReplaceAll(lk.Key, ".", "/")
-		if !r.fileExists(proc) {
+		value, ok := readLiveSysctl(r, lk.Key)
+		if !ok {
 			continue
 		}
-		out, _, code, err := r.localRun("sysctl", []string{"-n", lk.Key}, nil, nil)
-		if err != nil || code != 0 {
-			continue
-		}
-		values = append(values, tune.LiveValue{Key: lk.Key, Value: strings.TrimRight(out, "\n")})
+		values = append(values, tune.LiveValue{Key: lk.Key, Value: value})
 	}
 	liveInverse, err := tune.LiveSysctlInverse(values)
 	if err != nil {
@@ -114,13 +108,8 @@ func tuneSysctl(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	// Apply with `sudo sysctl -p ...`; stdout is discarded (the oracle's
-	// >/dev/null), stderr is forwarded.
-	_, serr, code, err := r.localRun("sudo", append([]string{apply.Command}, apply.Args...), apply.Env, nil)
-	if err != nil || code != 0 {
-		if serr != "" {
-			_, _ = fmt.Fprint(stderr, serr)
-		}
+	if err := applySysctlWrites(r, write.Content); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
 	w.Printf("  socket buffers raised to 512 MiB, backlog 250k, qdisc fq\n")
