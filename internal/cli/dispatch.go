@@ -100,6 +100,16 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		return commands.TuneLimits(stdout, stderr)
 	case "tune-swap":
 		return commands.TuneSwap(stdout, stderr)
+	case "tune-gpu":
+		return commands.TuneGPU(stdout, stderr)
+	case "tune-oom":
+		return commands.TuneOOM(stdout, stderr)
+	case "tune-cpu":
+		return commands.TuneCPU(stdout, stderr)
+	case "tune-fstab":
+		return commands.TuneFstab(stdout, stderr)
+	case "roce-ipv4-only":
+		return commands.RoCEIPv4Only(stdout, stderr)
 	case "_restore-snapshot":
 		return commands.RestoreSnapshot(argv[1:], stderr)
 	}
@@ -163,9 +173,7 @@ func stubHint(cmd string) string {
 	case "setup-vllm", "vllm-up", "vllm-down", "sglang-up", "sglang-down",
 		"_client-serve":
 		return "serving and the client-serve path"
-	case "tune-gpu", "tune-oom",
-		"tune-cpu", "tune-fstab", "tune-docker", "harden-sudo", "harden-sshd",
-		"roce-ipv4-only":
+	case "tune-docker", "harden-sudo", "harden-sshd":
 		return "host tuning"
 	case "grant", "sync-models", "purge", "_purge-local",
 		"_grant-local", "_trust-local", "_docker-group", "_state-publish",
