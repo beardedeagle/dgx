@@ -28,17 +28,17 @@
 //   - "install-deps" -> PlanInstallDeps plus CheckInstallDepsTools and
 //     CheckInstallDepsArgs; the executor runs Update then Install under sudo
 //     with InstallEnv for install.
-//   - "tune-sysctl" -> TuneSysctl.
-//   - "tune-limits" -> TuneLimits.
-//   - "tune-gpu" -> TuneGPU; the executor runs the PreExecs query, journals
+//   - "tune-sysctl" -> PlanSysctl.
+//   - "tune-limits" -> PlanLimits.
+//   - "tune-gpu" -> PlanGPU; the executor runs the PreExecs query, journals
 //     one GPUDeviceRestoreArgs inverse per observed device, applies writes,
 //     then runs Execs including the post-restart verify query.
-//   - "tune-oom" -> TuneOOM; the executor probes earlyoom presence, passes it
+//   - "tune-oom" -> PlanOOM; the executor probes earlyoom presence, passes it
 //     as earlyoomPresent, journals policy-state inverses for the Services
 //     units, runs PreExecs (including apt when absent), applies writes, then
 //     runs Execs.
-//   - "tune-swap" -> TuneSwap.
-//   - "tune-cpu" -> TuneCPU; the executor globs GovernorGlob, journals one
+//   - "tune-swap" -> PlanSwap.
+//   - "tune-cpu" -> PlanCPU; the executor globs GovernorGlob, journals one
 //     GovernorRestoreInverse per observed governor path, applies writes, then
 //     runs Execs.
 //   - "tune-docker" -> DockerPlan over the existing daemon.json bytes; the
@@ -145,10 +145,10 @@ type ExecReq struct {
 	Verify   bool
 }
 
-// TunePlan is every tune command's data. Snapshots, Services and LiveKeys
+// Plan is every tune command's data. Snapshots, Services and LiveKeys
 // are the journal-before-mutation set; PreExecs run after journaling and
 // before writes; writes publish atomically; Execs run last in order.
-type TunePlan struct {
+type Plan struct {
 	Command   string
 	Requires  []string
 	Snapshots []SnapshotReq
@@ -243,6 +243,7 @@ func InstallArgv(missing []string) ([]string, error) {
 // die text, prefixed for caller attribution.
 func CheckInstallDepsTools(hasAptGet, hasDpkgQuery bool) error {
 	if !hasAptGet || !hasDpkgQuery {
+		//nolint:staticcheck // verbatim die text from the original tool
 		return fmt.Errorf("tune: install-deps requires APT and dpkg.")
 	}
 	return nil
@@ -548,11 +549,11 @@ func liveKeys(keys []string) []LiveKeyReq {
 	return out
 }
 
-// TuneSysctl returns the tune-sysctl plan: socket-buffer and queue settings
+// PlanSysctl returns the tune-sysctl plan: socket-buffer and queue settings
 // for the fabric links. The executor captures the live keys, snapshots the
 // fragment, publishes it, then loads it with sysctl -p.
-func TuneSysctl() TunePlan {
-	return TunePlan{
+func PlanSysctl() Plan {
+	return Plan{
 		Command:   "tune-sysctl",
 		Requires:  []string{"sysctl"},
 		Snapshots: []SnapshotReq{{Path: sysctl.SysctlConfPath, Root: true}},
@@ -564,25 +565,25 @@ func TuneSysctl() TunePlan {
 	}
 }
 
-// TuneLimits returns the tune-limits plan: pinned-memory and
+// PlanLimits returns the tune-limits plan: pinned-memory and
 // file-descriptor headroom for RDMA. It applies on the next login, so the
 // plan carries no apply step.
-func TuneLimits() TunePlan {
-	return TunePlan{
+func PlanLimits() Plan {
+	return Plan{
 		Command:   "tune-limits",
 		Snapshots: []SnapshotReq{{Path: sysctl.LimitsConfPath, Root: true}},
 		Writes:    []WriteReq{{Path: sysctl.LimitsConfPath, Content: sysctl.LimitsConf(), Mode: 0o644}},
 	}
 }
 
-// TuneGPU returns the tune-gpu plan: the GPU persistence unit reapplies
+// PlanGPU returns the tune-gpu plan: the GPU persistence unit reapplies
 // persistence mode at every boot. The executor runs the pre-query, journals
 // one GPUDeviceRestoreArgs inverse per observed device, snapshots the unit
 // and its service state, publishes, then daemon-reloads, enables, restarts
 // and verifies with the post-query.
-func TuneGPU() TunePlan {
+func PlanGPU() Plan {
 	query := []string{"--query-gpu=index,persistence_mode", "--format=csv,noheader"}
-	return TunePlan{
+	return Plan{
 		Command:   "tune-gpu",
 		Requires:  []string{"nvidia-smi"},
 		Snapshots: []SnapshotReq{{Path: sysctl.GPUPersistenceUnitPath, Root: true}},
@@ -600,12 +601,12 @@ func TuneGPU() TunePlan {
 	}
 }
 
-// TuneOOM returns the tune-oom plan: earlyoom unified-memory protection
+// PlanOOM returns the tune-oom plan: earlyoom unified-memory protection
 // replacing systemd-oomd. Args: earlyoomPresent reports whether the earlyoom
 // binary is already installed; when absent the PreExecs carry the apt index
 // refresh (failure-tolerant, as in the original) and the package install,
 // and Requires names apt-get.
-func TuneOOM(earlyoomPresent bool) TunePlan {
+func PlanOOM(earlyoomPresent bool) Plan {
 	requires := []string{"systemctl"}
 	pre := []ExecReq{
 		{Command: "mkdir", Args: []string{"-p", EarlyoomDropInDir}},
@@ -617,7 +618,7 @@ func TuneOOM(earlyoomPresent bool) TunePlan {
 			ExecReq{Command: "apt-get", Args: []string{"install", "-y", "-qq", "earlyoom"}, Env: map[string]string{"DEBIAN_FRONTEND": "noninteractive"}},
 		)
 	}
-	return TunePlan{
+	return Plan{
 		Command:  "tune-oom",
 		Requires: requires,
 		Snapshots: []SnapshotReq{
@@ -644,10 +645,10 @@ func TuneOOM(earlyoomPresent bool) TunePlan {
 	}
 }
 
-// TuneSwap returns the tune-swap plan: reduced swapping and faster cache
+// PlanSwap returns the tune-swap plan: reduced swapping and faster cache
 // reclaim, loaded live and persisted via the sysctl fragment.
-func TuneSwap() TunePlan {
-	return TunePlan{
+func PlanSwap() Plan {
+	return Plan{
 		Command:   "tune-swap",
 		Requires:  []string{"sysctl"},
 		Snapshots: []SnapshotReq{{Path: sysctl.SwapConfPath, Root: true}},
@@ -659,13 +660,13 @@ func TuneSwap() TunePlan {
 	}
 }
 
-// TuneCPU returns the tune-cpu plan: the performance-governor unit sets
+// PlanCPU returns the tune-cpu plan: the performance-governor unit sets
 // every cpufreq governor at boot. The executor globs GovernorGlob, journals
 // one GovernorRestoreInverse per observed file, snapshots the unit and its
 // service state, publishes, then daemon-reloads, enables, restarts and
 // verifies each governor reads back performance.
-func TuneCPU() TunePlan {
-	return TunePlan{
+func PlanCPU() Plan {
+	return Plan{
 		Command:   "tune-cpu",
 		Requires:  []string{"systemctl"},
 		Snapshots: []SnapshotReq{{Path: sysctl.CPUPerformanceUnitPath, Root: true}},
@@ -688,13 +689,13 @@ func TuneCPU() TunePlan {
 // Args: rows are the selected devices in row order.
 //
 // Returns: the plan, or an error naming the invalid row set.
-func RoCEPlan(rows []sysctl.RoCEIPv4Row) (TunePlan, error) {
+func RoCEPlan(rows []sysctl.RoCEIPv4Row) (Plan, error) {
 	if len(rows) == 0 {
-		return TunePlan{}, fmt.Errorf("tune: roce-ipv4-only: no RoCE devices selected")
+		return Plan{}, fmt.Errorf("tune: roce-ipv4-only: no RoCE devices selected")
 	}
 	content, err := sysctl.RoCEIPv4Conf(rows)
 	if err != nil {
-		return TunePlan{}, fmt.Errorf("tune: roce-ipv4-only: %w", err)
+		return Plan{}, fmt.Errorf("tune: roce-ipv4-only: %w", err)
 	}
 	live := make([]LiveKeyReq, 0, len(rows))
 	execs := make([]ExecReq, 0, 2*len(rows))
@@ -706,7 +707,7 @@ func RoCEPlan(rows []sysctl.RoCEIPv4Row) (TunePlan, error) {
 			ExecReq{Command: "sysctl", Args: []string{"-n", key}, Verify: true},
 		)
 	}
-	return TunePlan{
+	return Plan{
 		Command:   "roce-ipv4-only",
 		Requires:  []string{"sysctl"},
 		Snapshots: []SnapshotReq{{Path: sysctl.RoCEIPv4ConfPath, Root: true}},
@@ -725,12 +726,12 @@ func RoCEPlan(rows []sysctl.RoCEIPv4Row) (TunePlan, error) {
 //
 // The write validates staged bytes with dockerd --validate before publishing
 // when dockerd supports it, then restarts docker to apply.
-func DockerPlan(existing []byte) (TunePlan, error) {
+func DockerPlan(existing []byte) (Plan, error) {
 	merged, err := sysctl.DockerDaemonJSON(existing)
 	if err != nil {
-		return TunePlan{}, fmt.Errorf("tune: tune-docker: %w", err)
+		return Plan{}, fmt.Errorf("tune: tune-docker: %w", err)
 	}
-	return TunePlan{
+	return Plan{
 		Command:   "tune-docker",
 		Requires:  []string{"docker"},
 		Snapshots: []SnapshotReq{{Path: sysctl.DockerDaemonPath, Root: true}},
@@ -753,17 +754,17 @@ func DockerPlan(existing []byte) (TunePlan, error) {
 // The executor journals the remount inverse (RemountInverseOptions) before
 // any remount and validates staged bytes with findmnt --verify before
 // publishing.
-func FstabPlan(existing string, mountOptions string) (TunePlan, error) {
+func FstabPlan(existing string, mountOptions string) (Plan, error) {
 	if err := validateMountOptions(mountOptions); err != nil {
-		return TunePlan{}, err
+		return Plan{}, err
 	}
 	rewritten, err := sysctl.FstabNoatime(existing)
 	if err != nil {
-		return TunePlan{}, fmt.Errorf("tune: tune-fstab: %w", err)
+		return Plan{}, fmt.Errorf("tune: tune-fstab: %w", err)
 	}
 	persistent := rewritten == existing
 	live := hasToken(mountOptions, "noatime")
-	plan := TunePlan{
+	plan := Plan{
 		Command:   "tune-fstab",
 		Requires:  []string{"mount", "findmnt"},
 		Snapshots: []SnapshotReq{{Path: FstabPath, Root: true}},
@@ -804,7 +805,7 @@ func isLiveKey(key string) bool {
 //
 // Returns: nil when the plan is safe to bind, or an error naming the first
 // invalid field.
-func (p TunePlan) Validate() error {
+func (p Plan) Validate() error {
 	if !tuneCommands[p.Command] {
 		return fmt.Errorf("tune: validate plan: unknown command %q", p.Command)
 	}
@@ -877,5 +878,3 @@ func (p TunePlan) Validate() error {
 	}
 	return nil
 }
-
-

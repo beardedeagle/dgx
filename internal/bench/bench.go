@@ -74,7 +74,7 @@ func (s Score) String() string { return strconv.FormatFloat(s.ScoreGbit, 'g', 12
 // Aggregate is one validated sender or receiver total from a report
 // capture.
 type Aggregate struct {
-	Bytes        int64
+	Bytes         int64
 	BitsPerSecond float64
 }
 
@@ -177,7 +177,8 @@ func ParseFull(data []byte, duration int, localHost, remoteHost string) (Score, 
 	if reverse != 0 {
 		return Score{}, invalidMeasurement("test_start reverse must be 0")
 	}
-	connectedRaw, ok := start["connected"]
+	startObj, _ := doc["start"].(map[string]any)
+	connectedRaw, ok := startObj["connected"]
 	if !ok {
 		return Score{}, invalidMeasurement("missing field connected")
 	}
@@ -869,17 +870,17 @@ func CombinedRate(lanes []Lane, duration int) (float64, error) {
 // ranking score and the per-path forward baselines and bidirectional
 // weakest-direction scores the disqualification check needs.
 type CandidateResult struct {
-	MTU                 int
-	ForwardMean         float64
-	PerPathForwardMean  map[string]float64
-	BidirScores         map[string]float64
+	MTU                int
+	ForwardMean        float64
+	PerPathForwardMean map[string]float64
+	BidirScores        map[string]float64
 }
 
 // CandidateVerdict is one candidate's ranking outcome, including the
 // recorded score text for the state ledger.
 type CandidateVerdict struct {
-	MTU         int
-	ForwardMean float64
+	MTU          int
+	ForwardMean  float64
 	Disqualified bool
 }
 

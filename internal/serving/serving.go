@@ -52,12 +52,12 @@ const VLLMMasterPort = 29501
 const SGLangDistPort = 5000
 
 var (
-	portFlagPattern  = regexp.MustCompile(`^[0-9]+$`)
-	timeoutPattern   = regexp.MustCompile(`^[1-9][0-9]*$`)
-	headPattern      = regexp.MustCompile(`^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
-	rootPattern      = regexp.MustCompile(`^(/[A-Za-z0-9._~-]+)+$`)
-	tokenPattern     = regexp.MustCompile(`^[a-f0-9]{32}$`)
-	labelPattern     = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+	portFlagPattern = regexp.MustCompile(`^[0-9]+$`)
+	timeoutPattern  = regexp.MustCompile(`^[1-9][0-9]*$`)
+	headPattern     = regexp.MustCompile(`^(?:[A-Za-z0-9_][A-Za-z0-9_.-]*@)?[A-Za-z0-9_][A-Za-z0-9_.-]*$`)
+	rootPattern     = regexp.MustCompile(`^(/[A-Za-z0-9._~-]+)+$`)
+	tokenPattern    = regexp.MustCompile(`^[a-f0-9]{32}$`)
+	labelPattern    = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
 )
 
 // ValidatePort reports whether port is a routable TCP port. It exists
@@ -752,13 +752,14 @@ func ParseMacArgs(argv []string) (MacArgs, error) {
 	default:
 		return MacArgs{}, fmt.Errorf("serving: mac: unknown command %q", cmd)
 	}
-	out := MacArgs{Command: cmd, Repeats: 3, Concurrency: 1}
+	out := MacArgs{Command: cmd}
 	if cmd == "stop" || cmd == "launch" || cmd == "tune" {
 		out.Engine = "vllm"
 		out.RemotePort = DefaultPort
 	}
-	if cmd == "tunnel" {
-		out.RemotePort = 0
+	if cmd == "tune" {
+		out.Repeats = 3
+		out.Concurrency = 1
 	}
 	var positionals []string
 	rest := argv[1:]
@@ -967,21 +968,10 @@ func assignMacPositionals(out *MacArgs, positionals []string) error {
 			if out.Workload == "" {
 				return fmt.Errorf("serving: mac: tune wants --workload")
 			}
-			if err := validateMacLabel(out.Candidates); err == nil {
-				// Candidate labels are keys inside the file, not the
-				// path itself; the path only needs to be non-empty.
-			}
 		}
 		return nil
 	}
 	return fmt.Errorf("serving: mac: unknown command %q", out.Command)
-}
-
-func validateMacLabel(label string) error {
-	if !labelPattern.MatchString(label) {
-		return fmt.Errorf("serving: mac: invalid candidate label %q", label)
-	}
-	return nil
 }
 
 // ValidateCandidateLabel reports whether a tune candidate label uses
@@ -997,4 +987,159 @@ func ValidateCandidateLabel(label string) error {
 		return fmt.Errorf("serving: mac: candidate label %q is invalid", label)
 	}
 	return nil
+}
+
+// SettingsFlags translates a Mac serving-settings object into server
+// flags. The config entry always lands first because the servers
+// resolve an explicit config before flags; every other setting maps
+// to its engine flag. Keys are emitted in sorted order so the result
+// is deterministic despite Go map iteration.
+//
+// Args: engine is vllm or sglang; settings is the decoded settings
+// object (nil means no settings).
+//
+// Returns: the flags, or an error naming the first unsupported or
+// mistyped setting.
+func SettingsFlags(engine string, settings map[string]any) ([]string, error) {
+	if err := ValidateEngine(engine); err != nil {
+		return nil, err
+	}
+	options := sglangSettingsOptions()
+	if engine == "vllm" {
+		options = vllmSettingsOptions()
+	}
+	keys := make([]string, 0, len(settings))
+	for k := range settings {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var flags []string
+	for _, field := range keys {
+		value := settings[field]
+		if field == "config" {
+			if s, ok := value.(string); ok && strings.HasPrefix(s, "/") {
+				flags = append([]string{"--config", s}, flags...)
+				continue
+			}
+			return nil, fmt.Errorf("serving: unsupported %s setting: %s", engine, field)
+		}
+		if engine == "vllm" && field == "backend" {
+			if s, ok := value.(string); ok && (s == "native" || s == "ray") {
+				if s == "native" {
+					flags = append(flags, "--no-ray")
+				} else {
+					flags = append(flags, "--ray")
+				}
+				continue
+			}
+			return nil, fmt.Errorf("serving: unsupported %s setting: %s", engine, field)
+		}
+		opt, ok := options[field]
+		if !ok {
+			return nil, fmt.Errorf("serving: unsupported %s setting: %s", engine, field)
+		}
+		if field == "memory" {
+			f, err := settingFraction(value)
+			if err != nil {
+				return nil, err
+			}
+			flags = append(flags, opt, f)
+			continue
+		}
+		n, err := settingPositiveInt(value)
+		if err != nil {
+			return nil, fmt.Errorf("serving: %s %w", field, err)
+		}
+		flags = append(flags, opt, strconv.Itoa(n))
+	}
+	return flags, nil
+}
+
+func vllmSettingsOptions() map[string]string {
+	return map[string]string{
+		"tp":           "--tensor-parallel-size",
+		"pp":           "--pipeline-parallel-size",
+		"memory":       "--gpu-memory-utilization",
+		"max_requests": "--max-num-seqs",
+		"batch_tokens": "--max-num-batched-tokens",
+	}
+}
+
+func sglangSettingsOptions() map[string]string {
+	return map[string]string{
+		"tp":              "--tp-size",
+		"pp":              "--pp-size",
+		"memory":          "--mem-fraction-static",
+		"max_requests":    "--max-running-requests",
+		"chunked_prefill": "--chunked-prefill-size",
+	}
+}
+
+func settingFraction(value any) (string, error) {
+	switch v := value.(type) {
+	case int:
+		if v != 1 {
+			return "", fmt.Errorf("serving: memory must be a fraction greater than zero and at most one")
+		}
+		return "1", nil
+	case int64:
+		if v != 1 {
+			return "", fmt.Errorf("serving: memory must be a fraction greater than zero and at most one")
+		}
+		return "1", nil
+	case float64:
+		if !(v > 0 && v <= 1) {
+			return "", fmt.Errorf("serving: memory must be a fraction greater than zero and at most one")
+		}
+		return strconv.FormatFloat(v, 'g', -1, 64), nil
+	case float32:
+		f := float64(v)
+		if !(f > 0 && f <= 1) {
+			return "", fmt.Errorf("serving: memory must be a fraction greater than zero and at most one")
+		}
+		return strconv.FormatFloat(f, 'g', -1, 64), nil
+	case json.Number:
+		if n, err := v.Float64(); err == nil {
+			if !(n > 0 && n <= 1) {
+				return "", fmt.Errorf("serving: memory must be a fraction greater than zero and at most one")
+			}
+			if iv, err := v.Int64(); err == nil && n == float64(iv) {
+				return strconv.FormatInt(iv, 10), nil
+			}
+			return strconv.FormatFloat(n, 'g', -1, 64), nil
+		}
+		return "", fmt.Errorf("serving: memory must be a fraction greater than zero and at most one")
+	default:
+		return "", fmt.Errorf("serving: memory must be a fraction greater than zero and at most one")
+	}
+}
+
+func settingPositiveInt(value any) (int, error) {
+	switch v := value.(type) {
+	case int:
+		if v < 1 {
+			return 0, fmt.Errorf("must be a positive integer")
+		}
+		return v, nil
+	case int64:
+		if v < 1 {
+			return 0, fmt.Errorf("must be a positive integer")
+		}
+		return int(v), nil
+	case float64:
+		if v < 1 || v != float64(int64(v)) {
+			return 0, fmt.Errorf("must be a positive integer")
+		}
+		return int(v), nil
+	case json.Number:
+		if n, err := v.Int64(); err == nil {
+			if n < 1 {
+				return 0, fmt.Errorf("must be a positive integer")
+			}
+			return int(n), nil
+		}
+		return 0, fmt.Errorf("must be a positive integer")
+	default:
+		return 0, fmt.Errorf("must be a positive integer")
+	}
 }
