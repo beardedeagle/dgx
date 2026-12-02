@@ -65,8 +65,6 @@
 package tune
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"os"
 	"regexp"
@@ -312,54 +310,6 @@ func isTunePath(path string) bool {
 // so a future allowlist widening cannot inject commands.
 func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-// validateRunDir rejects run dirs that could smuggle shell syntax. The
-// executor passes the transaction RunDir (absolute, canonical); anything
-// else is refused rather than quoted around.
-func validateRunDir(runDir string) error {
-	if !strings.HasPrefix(runDir, "/") {
-		return fmt.Errorf("tune: snapshot inverse: invalid run directory %q", runDir)
-	}
-	if strings.HasSuffix(runDir, "/") && runDir != "/" {
-		return fmt.Errorf("tune: snapshot inverse: invalid run directory %q", runDir)
-	}
-	for _, r := range runDir {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_', r == '.', r == '/', r == '-', r == '+', r == '@':
-		default:
-			return fmt.Errorf("tune: snapshot inverse: invalid run directory %q", runDir)
-		}
-	}
-	if strings.Contains(runDir, "//") || strings.Contains(runDir, "/./") || strings.Contains(runDir, "/../") {
-		return fmt.Errorf("tune: snapshot inverse: invalid run directory %q", runDir)
-	}
-	return nil
-}
-
-// SnapshotInverse builds the journal inverse that restores one tune path
-// from its captured snapshot. It mirrors the original shell tool's
-// snapshot_file journal line; the executor passes it to tx.Journal verbatim.
-// Keeping the path allowlisted is what makes the shell string trustworthy.
-//
-// Args: runDir is the transaction run directory; path is the tune
-// destination; root selects the privileged snapshot variant.
-//
-// Returns: the inverse shell snippet, or an error naming the invalid input.
-func SnapshotInverse(runDir, path string, root bool) (string, error) {
-	if err := validateRunDir(runDir); err != nil {
-		return "", err
-	}
-	if !isTunePath(path) {
-		return "", fmt.Errorf("tune: snapshot inverse: refusing non-tune path %q", path)
-	}
-	sum := sha256.Sum256([]byte(path))
-	dir := runDir + "/file-" + hex.EncodeToString(sum[:])
-	privilege := ""
-	if root {
-		privilege = "root"
-	}
-	return "file_snapshot restore " + shellQuote(dir) + " " + shellQuote(path) + " " + shellQuote(privilege), nil
 }
 
 // isServiceEnabled reports whether enabled is a systemd enablement verdict

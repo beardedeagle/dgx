@@ -2,8 +2,6 @@ package tune
 
 import (
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -574,58 +572,6 @@ func assertShellSafe(t *testing.T, s string) {
 	}
 	if !strings.HasPrefix(s, "file_snapshot restore '") && !strings.HasPrefix(s, "restore_service '") && !strings.HasPrefix(s, "restore_governor '") && !strings.HasPrefix(s, "sudo sysctl -w ") {
 		t.Errorf("inverse has unexpected shape: %q", s)
-	}
-}
-
-func TestSnapshotInverseExactAndSafe(t *testing.T) {
-	runDir := "/home/user/.spark-pair-logs/run-0123456789abcdef0123456789abcdef"
-	path := sysctl.SysctlConfPath
-	sum := sha256.Sum256([]byte(path))
-	want := "file_snapshot restore '" + runDir + "/file-" + hex.EncodeToString(sum[:]) + "' '" + path + "' 'root'"
-	got, err := SnapshotInverse(runDir, path, true)
-	if err != nil {
-		t.Fatalf("SnapshotInverse: %v", err)
-	}
-	if got != want {
-		t.Errorf("SnapshotInverse()\ngot:\n%q\nwant:\n%q", got, want)
-	}
-	assertShellSafe(t, got)
-	emptyPriv, err := SnapshotInverse(runDir, path, false)
-	if err != nil {
-		t.Fatalf("SnapshotInverse(user): %v", err)
-	}
-	if !strings.HasSuffix(emptyPriv, "''") {
-		t.Errorf("user inverse = %q, want trailing ''", emptyPriv)
-	}
-	for _, p := range []string{
-		sysctl.SysctlConfPath, sysctl.LimitsConfPath, sysctl.GPUPersistenceUnitPath,
-		sysctl.EarlyoomDefaultPath, sysctl.EarlyoomOverridePath, sysctl.RoCEIPv4ConfPath,
-		sysctl.SwapConfPath, sysctl.CPUPerformanceUnitPath, sysctl.DockerDaemonPath,
-		FstabPath, FstabBackupPath, EarlyoomDropInDir,
-	} {
-		inv, err := SnapshotInverse(runDir, p, true)
-		if err != nil {
-			t.Errorf("SnapshotInverse(%q): %v", p, err)
-			continue
-		}
-		assertShellSafe(t, inv)
-	}
-	for _, tc := range []struct {
-		runDir, path string
-		root         bool
-	}{
-		{"", path, true},
-		{"relative/run", path, true},
-		{"/tmp/with space/run", path, true},
-		{"/tmp/run; rm", path, true},
-		{"/tmp/run'quoted", path, true},
-		{runDir, "/etc/passwd", true},
-		{runDir, "/etc/fstab; rm -rf /", true},
-		{runDir, "etc/fstab", true},
-	} {
-		if _, err := SnapshotInverse(tc.runDir, tc.path, tc.root); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
-			t.Errorf("SnapshotInverse(%q,%q) err = %v, want tune: rejection", tc.runDir, tc.path, err)
-		}
 	}
 }
 

@@ -70,11 +70,11 @@ func TestNoArgumentsMirrorsCatchAll(t *testing.T) {
 }
 
 func TestCommandsReportNotImplemented(t *testing.T) {
-	for _, cmd := range []string{"install-deps", "pair", "self", "grant", "bench",
+	for _, cmd := range []string{"pair", "self", "grant", "bench",
 		"autotune", "build-nccl", "test-nccl", "tune-nccl", "clean-nccl",
 		"tune-inference", "purge", "setup-vllm", "vllm-up", "vllm-down",
-		"sglang-up", "sglang-down", "tune-sysctl", "tune-limits", "tune-gpu",
-		"tune-oom", "tune-swap", "tune-cpu", "tune-fstab", "tune-docker",
+		"sglang-up", "sglang-down", "tune-gpu",
+		"tune-oom", "tune-cpu", "tune-fstab", "tune-docker",
 		"harden-sudo", "harden-sshd", "roce-ipv4-only", "sync-models",
 		"mac", "_run-command", "_client-serve", "_refresh-env",
 		"_register-existing", "_verify-existing", "_prepare-peer", "_prepare-commit",

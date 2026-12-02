@@ -49,6 +49,7 @@ func writef(w io.Writer, format string, args ...any) {
 var tailOptOuts = map[string]bool{
 	"_run-command": true, "_rollback-local": true, "_prepare-commit": true,
 	"_commit-local": true, "_check-pair-network": true,
+	"_restore-snapshot": true,
 }
 
 // Run executes the command line argv (without the program name) against the
@@ -91,6 +92,16 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		return commands.Doctor(stdout, stderr)
 	case "check":
 		return commands.Check(argv[1:], stdout, stderr)
+	case "install-deps":
+		return commands.InstallDeps(argv[1:], stdout, stderr)
+	case "tune-sysctl":
+		return commands.TuneSysctl(stdout, stderr)
+	case "tune-limits":
+		return commands.TuneLimits(stdout, stderr)
+	case "tune-swap":
+		return commands.TuneSwap(stdout, stderr)
+	case "_restore-snapshot":
+		return commands.RestoreSnapshot(argv[1:], stderr)
 	}
 
 	code := 0
@@ -152,11 +163,11 @@ func stubHint(cmd string) string {
 	case "setup-vllm", "vllm-up", "vllm-down", "sglang-up", "sglang-down",
 		"_client-serve":
 		return "serving and the client-serve path"
-	case "tune-sysctl", "tune-limits", "tune-gpu", "tune-oom", "tune-swap",
+	case "tune-gpu", "tune-oom",
 		"tune-cpu", "tune-fstab", "tune-docker", "harden-sudo", "harden-sshd",
 		"roce-ipv4-only":
 		return "host tuning"
-	case "install-deps", "grant", "sync-models", "purge", "_purge-local",
+	case "grant", "sync-models", "purge", "_purge-local",
 		"_grant-local", "_trust-local", "_docker-group", "_state-publish",
 		"_run-command", "_refresh-env":
 		return "not yet implemented"
