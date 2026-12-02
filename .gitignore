@@ -1,0 +1,6 @@
+# Go build artifacts
+/dgx
+*.test
+*.out
+cover.*
+coverage.*

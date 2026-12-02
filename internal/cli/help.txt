@@ -1,0 +1,115 @@
+
+Configure a DGX Spark cluster over QSFP.
+Usage: bash spark-pair-setup.sh <command> [options]
+
+Quickstart:
+  bash spark-pair-setup.sh install-deps   # on each Spark
+  bash spark-pair-setup.sh pair spark-2.local --recommended
+
+Run as a regular user with sudo access. Nodes need distinct hostnames, the
+same username, and LAN connectivity. Two nodes use the same physical QSFP
+port. Default pairing for three or more nodes uses a QSFP switch.
+Use pair --direct for point-to-point cabling, or --existing-fabric to register
+a configured fabric while its current owner retains addresses and MTUs.
+
+Commands:
+  install-deps               Install local host packages, including RoCE tools on DGX OS.
+  pair <peer...> [flags]     Configure this system as node 1 and its peers.
+  self <N> [flags]           Configure only this system as node N (1-245).
+  check [peer...]            Check prerequisites and peer connectivity.
+  doctor                     Inspect links, drivers, limits, and components.
+  bench [peer...]            Measure each path from this Spark to its peers.
+  bench --full [peer...]     All pairs: per-path TCP, aggregate TCP and GPU-verified RDMA.
+  autotune                   Benchmark MTU candidates and apply the winner.
+  grant "<public-key>"       Add a client key to every node.
+  sync-models <dir>          Copy a model directory to peers over the fabric.
+  build-nccl [--no-test]     Stage NCCL and nccl-tests on each node, then validate.
+  test-nccl [--next | --retry [merged|unmerged]] [--trials N]
+                             Validate all-reduce and compare NIC merging modes.
+  tune-nccl [--next | --retry [default|LL128|LL|Simple|Tree]] [--budget N] [--trials N | --fine]
+                             Compare up to N candidates. --fine confirms >1% in two sets of seven pairs.
+  clean-nccl [--dry-run]     Prune inactive managed builds and detailed NCCL logs.
+  setup-vllm                 Build and distribute the vLLM image with Ray.
+  vllm-up <model> [flags]    Start vLLM from node 1; accepts server flags.
+                             --no-ray selects native torch distributed.
+  vllm-down                  Stop managed vLLM containers on all nodes.
+  sglang-up <model> [flags]  Start native distributed SGLang from node 1.
+  sglang-down                Stop managed SGLang containers on all nodes.
+  mac <command>              Mac SSH tunnels, model launch and workload tuning.
+                             Run with the spark-mac companion next to this file.
+  tune-inference [--lan]     Configure Ollama and print llama.cpp guidance.
+                             --lan exposes Ollama without authentication.
+  harden-sudo                Install scoped passwordless sudo helpers.
+  harden-sshd                Require SSH keys; install client keys with grant.
+  roce-ipv4-only             Disable IPv6 on paired RoCE ports across the cluster.
+  tune-sysctl                Configure network buffers and queues.
+  tune-limits                Configure memlock and file descriptor limits.
+  tune-gpu                   Enable GPU persistence through systemd.
+  tune-oom                   Configure earlyoom and disable systemd-oomd.
+  tune-swap                  Configure swappiness and cache reclaim.
+  tune-cpu                   Set the performance CPU governor.
+  tune-fstab                 Set noatime on the root filesystem.
+  tune-docker                Merge Docker log, ulimit, and runtime settings.
+  pair <peer...> --rollback  Remove managed netplan and hosts entries.
+  self --rollback            Remove those entries on this system only.
+  purge [--yes]              Remove managed config and access on all nodes.
+                             Keeps models, builds, and images.
+  --version, --help          Print the version or this reference.
+
+Flags for pair and self:
+  --rfc1918                  Select a 10.x base using local route checks.
+                             Alias: --strict-rfc1918.
+  --mtu N                    Apply an explicit MTU to the QSFP interfaces.
+  --roster "name=N ..."      Supply node names and indices for self.
+  --harden-sudo              Install net-reset and apply-mtu sudo helpers.
+  --harden-sshd              Disable password login after key-auth checks.
+  --tune-sysctl              Configure network sysctls.
+  --tune-limits              Set memlock=unlimited and nofile=1048576.
+  --tune-gpu                 Enable GPU persistence at boot.
+  --tune-oom                 Configure earlyoom for unified memory.
+  --autotune                 Compare MTUs with iperf3; requires sudo helpers.
+  --vllm                     Run setup-vllm as part of pairing.
+  --recommended              Enable rfc1918, harden-sudo, tune-sysctl,
+                             tune-limits, tune-gpu, and autotune.
+  --safe                     Enable rfc1918 and harden-sudo only.
+  --existing-fabric          Use with pair to register two or more nodes on
+                             an existing RoCE fabric. List each peer's
+                             wired management address. Keeps fabric IPs and MTUs.
+  --direct                   Discover direct links and provision per-link Netplan.
+                             Pass each peer's wired management IPv4 address.
+  --takeover-sync            With --direct, transfer Sync's dedicated Netplan
+                             to this script after staging the plan on all nodes.
+
+Environment overrides:
+  SPARK_BASE                 First two subnet octets; default 192.168.
+                             Takes precedence over --rfc1918.
+  SPARK_MTU_CANDIDATES       Space-separated MTUs; default "1500 9000".
+  SPARK_MTU_TRIALS           Forward trials per MTU; default 2.
+  SPARK_NCCL_REF             NCCL build ref; default latest release tag.
+  SPARK_NCCL_TESTS_REF       nccl-tests ref; default latest release tag.
+                             Recorded refs are reused on subsequent builds.
+  SPARK_VLLM_IMAGE           Default nvcr.io/nvidia/vllm:26.11-py3.
+  SPARK_SGLANG_IMAGE         Default lmsysorg/sglang:v0.5.23-cu130.
+  SPARK_VLLM_MODELS          Cache directory; default ~/.cache/huggingface.
+                             Must exist on all nodes; see sync-models.
+  SPARK_VLLM_EXTRA_ENV       Additional Docker "-e KEY=VAL" arguments.
+  SPARK_SGLANG_EXTRA_ENV     Additional Docker "-e KEY=VAL" arguments.
+  SPARK_STARTUP_TIMEOUT      Startup deadline in seconds; default 900.
+  SPARK_API_CLIENT_CERT      Client certificate PEM path on this system.
+  SPARK_API_CLIENT_KEY       Client key PEM path; set both for mTLS probes.
+  SPARK_RAY_MTLS             0 (SSH only, default) or 1 (also deploy Caddy).
+  SPARK_RAY_MTLS_DIR         Private absolute directory: server.crt, server.key,
+                             client-ca.crt. Required when Ray mTLS is enabled.
+  SPARK_RAY_MTLS_NAME        Server certificate DNS name or IP; required.
+  SPARK_RAY_MTLS_LISTEN      HTTPS IP:port; default 0.0.0.0:8443; bracket IPv6.
+  SPARK_RAY_CLIENT_CERT      Gateway-check client PEM path; required with mTLS.
+  SPARK_RAY_CLIENT_KEY       Gateway-check private key path; required with mTLS.
+  SPARK_RAY_CADDY_IMAGE      Optional ARM64 image override; default Caddy 2.11.4
+                             Alpine, pinned by digest. See README for reload.
+  SPARK_DEBUG=1              Enable shell tracing.
+
+State is recorded in ~/.spark-pair-state. Transaction logs and recovery
+snapshots are under ~/.spark-pair-logs/. Failed transactions attempt to
+restore tracked configuration; incomplete recovery retains its snapshots.
+Retry on the affected node with _rollback-local <run-id>. See README.md
+for rollback coverage, retained artifacts, and purge behavior.

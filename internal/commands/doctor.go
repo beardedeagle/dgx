@@ -1,0 +1,145 @@
+package commands
+
+import (
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/beardedeagle/dgx/internal/doctor"
+)
+
+// Doctor implements cmd_doctor: read-only host and peer diagnostics.
+//
+// Args: stdout and stderr receive the identical bytes the original implementation prints.
+//
+// Returns: 0 on success; 1 after a die (root, no interfaces).
+func Doctor(stdout, stderr io.Writer) int {
+	w := &printer{w: stdout}
+	if !requireNotRoot() {
+		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
+	}
+	ifaces, err := detectIfaces()
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	w.Printf("Detected %d Up interface(s): %s\n", len(ifaces), strings.Join(ifaces, " "))
+	hostname, _ := os.Hostname()
+	w.Printf("%s (this box)\n", hostname)
+
+	drvOut, _ := runLocal("nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader")
+	drv := firstLine(drvOut)
+	shown := drv
+	if shown == "" {
+		shown = "unknown"
+	}
+	w.Printf("  driver:  %s\n", shown)
+	if major, _, ok := strings.Cut(drv, "."); ok && major == "590" {
+		w.Printf("  Warning: driver 590.x matches a community report of CUDAGraph capture failures on GB10.\n")
+		w.Printf("           Check the driver guidance in eugr/spark-vllm-docker for your installed version.\n")
+	}
+	w.Printf("  memlock: %s   (want: unlimited; see --tune-limits)\n", memlockLimit())
+
+	for _, iface := range ifaces {
+		ipOut, _ := runLocal("ip", "-4", "-o", "addr", "show", "dev", iface)
+		ip := firstAddr(ipOut)
+		if ip == "" {
+			ip = "NONE"
+		}
+		speedOut, _ := runLocal("ethtool", iface)
+		speed, err := doctor.ParseEthtoolSpeed(speedOut)
+		if err != nil {
+			speed = "unknown"
+		}
+		w.Printf("  %s: ip=%s speed=%s\n", iface, ip, speed)
+		infoOut, _ := runLocal("ethtool", "-i", iface)
+		if info, err := doctor.ParseEthtoolInfo(infoOut); err == nil {
+			w.Printf("    driver: %s\n", info.Driver)
+			w.Printf("    version: %s\n", info.Version)
+			w.Printf("    firmware-version: %s\n", info.FirmwareVersion)
+		}
+		ringsOut, _ := runLocal("ethtool", "-g", iface)
+		chansOut, _ := runLocal("ethtool", "-l", iface)
+		offOut, _ := runLocal("ethtool", "-k", iface)
+		if rings, err1 := doctor.ParseEthtoolRings(ringsOut); err1 == nil {
+			if chans, err2 := doctor.ParseEthtoolChannels(chansOut); err2 == nil {
+				off, err3 := doctor.ParseEthtoolOffloads(offOut)
+				if err3 != nil {
+					off = 0
+				}
+				w.Printf("    rings: rx %s->%s, tx %s->%s | channels: %s->%s | offloads on: %d\n",
+					rings.RXCurrent, rings.RXMax, rings.TXCurrent, rings.TXMax,
+					chans.Current, chans.Max, off)
+			}
+		}
+	}
+
+	if probeHas("nvidia-smi") {
+		telem, _ := runLocal("nvidia-smi",
+			"--query-gpu=temperature.gpu,power.draw,clocks.current.sm,clocks_throttle_reasons.active",
+			"--format=csv,noheader")
+		// Command substitution trims trailing newlines; keep the same cut
+		// so a single-GPU capture prints as one tight line.
+		telem = strings.TrimRight(telem, "\n")
+		shownTelem := telem
+		if shownTelem == "" {
+			shownTelem = "unavailable"
+		}
+		w.Printf("  gpu: %s\n", shownTelem)
+		if doctorTelemetryWarns(telem) {
+			w.Printf("  Warning: throttle reasons active; check thermals/power before trusting benchmarks.\n")
+		}
+	}
+
+	mountOut, _ := runLocal("findmnt", "-no", "OPTIONS", "/")
+	w.Printf("  root mount opts: %s\n", firstLine(mountOut))
+
+	if _, code := runLocal("systemctl", "is-active", "--quiet", "fstrim.timer"); code == 0 {
+		w.Printf("  fstrim.timer: active\n")
+	} else {
+		w.Printf("  fstrim.timer: inactive; enable with: sudo systemctl enable --now fstrim.timer\n")
+	}
+
+	fioReport(w)
+
+	w.doctorPeers(ifaces, drv)
+
+	w.Printf("system (this box)\n")
+	w.Printf("  cpu governor: %s (performance = tune-cpu)\n", readFileOr("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor", "n/a"))
+	w.Printf("  swap: %s | swappiness=%s | zswap=%s\n", swapLine(), readFileOr("/proc/sys/vm/swappiness", ""), readFileOr("/sys/module/zswap/parameters/enabled", "n/a"))
+	w.Printf("  systemd-oomd: %s (should be disabled once earlyoom is active)\n", isEnabledLine("systemd-oomd"))
+	if probeHas("docker") {
+		driver := dockerInfoField("{{.LoggingDriver}}")
+		live := dockerInfoField("{{.LiveRestoreEnabled}}")
+		w.Printf("  docker: log-driver=%s live-restore=%s\n", driver, live)
+	}
+
+	w.Printf("components on this box\n")
+	if fileExists(filepath.Join(os.Getenv("HOME"), ".spark-fabric.env")) {
+		w.Printf("  fabric env: present\n")
+	} else {
+		w.Printf("  fabric env: missing (run 'pair')\n")
+	}
+	if ncclBuildPresent() {
+		w.Printf("  NCCL build: present\n")
+	} else {
+		w.Printf("  NCCL build: not built ('build-nccl')\n")
+	}
+	if probeHas("docker") && dockerHasVLLM() {
+		w.Printf("  vLLM image: present\n")
+	} else {
+		w.Printf("  vLLM image: not pulled ('setup-vllm')\n")
+	}
+	if _, code := runLocal("systemctl", "is-active", "--quiet", "earlyoom"); code == 0 {
+		w.Printf("  earlyoom: active\n")
+	} else {
+		w.Printf("  earlyoom: not configured ('tune-oom')\n")
+	}
+	if _, err := os.Stat(statePath()); err == nil {
+		w.Printf("recorded state (%s)\n", statePath())
+		for _, line := range outputLines(mustRead(statePath())) {
+			w.Printf("  %s\n", line)
+		}
+	}
+	return 0
+}
