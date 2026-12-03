@@ -2,7 +2,6 @@ package commands
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -24,22 +23,6 @@ func (p *printer) Printf(format string, args ...any) {
 	_, _ = fmt.Fprintf(p.w, format, args...)
 }
 
-// detectIfaces reads the Up RDMA interfaces from sysfs, dying the
-// original implementation way when the set is empty.
-func detectIfaces() ([]string, error) {
-	parsed, err := netlink.ScanSys()
-	if err != nil {
-		return nil, dieError("no interfaces Up per ibdev2netdev. Check the QSFP cable, reboot, retry.")
-	}
-	return parsed.Ifaces, nil
-}
-
-// dieError builds a die-style error; the message is printed verbatim after
-// the "Error: " prefix by the caller.
-func dieError(msg string) error {
-	return errors.New(msg)
-}
-
 // sysResourceMemlock is RLIMIT_MEMLOCK's getrlimit index on Linux (the
 // only runtime target: DGX Spark runs Linux). The stdlib syscall package
 // does not name this constant on every build host, so it is kept here.
@@ -58,21 +41,6 @@ func memlockLimit() string {
 	return strconv.FormatUint(rlim.Cur/1024, 10)
 }
 
-// probeHas mirrors command -v: the binary is on PATH.
-func probeHas(name string) bool {
-	_, err := exec.LookPath(name)
-	return err == nil
-}
-
-// readFileOr returns the trimmed file content, or fallback on any failure.
-func readFileOr(path, fallback string) string {
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return fallback
-	}
-	return strings.TrimSpace(string(raw))
-}
-
 // fileExists reports whether path exists.
 func fileExists(path string) bool {
 	_, err := os.Stat(path)
@@ -85,8 +53,14 @@ func mustRead(path string) string {
 	return string(raw)
 }
 
-// swapLine lives in proc.go (one implementation, including the test-facing
-// swapLineFromBytes parse helper).
+// readFileOr returns the trimmed file content, or fallback on any failure.
+func readFileOr(path, fallback string) string {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return fallback
+	}
+	return strings.TrimSpace(string(raw))
+}
 
 // isEnabledLine captures systemctl is-enabled (exit ignored, || true).
 func isEnabledLine(unit string) string {
@@ -94,7 +68,16 @@ func isEnabledLine(unit string) string {
 	return strings.TrimSpace(out)
 }
 
-// dockerInfoField mirrors docker info --format {{.Field}} through the
+// detectIfaces reads the Up RDMA interfaces from sysfs, dying the
+// original implementation way when the set is empty.
+func detectIfaces() ([]string, error) {
+	parsed, err := netlink.ScanSys()
+	if err != nil {
+		return nil, dieError("no interfaces Up per ibdev2netdev. Check the QSFP cable, reboot, retry.")
+	}
+	return parsed.Ifaces, nil
+}
+
 // engine socket, or "?" when the engine is unreachable.
 func dockerInfoField(key string) string {
 	out, err := doctor.NewDockerClient("").InfoField(context.Background(), key)
@@ -118,6 +101,12 @@ func dockerHasVLLM() bool {
 // probe failed) warns, exactly as the shell does.
 func doctorTelemetryWarns(text string) bool {
 	return !strings.Contains(strings.ToLower(text), "not active") && !strings.Contains(text, "0x0")
+}
+
+// probeHas mirrors command -v: the binary is on PATH.
+func probeHas(name string) bool {
+	_, err := exec.LookPath(name)
+	return err == nil
 }
 
 // ncclBuildPresent mirrors (nccl_select_active && [[ -d "$NCCL_SRC/build/lib" ]]).

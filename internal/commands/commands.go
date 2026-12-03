@@ -12,6 +12,7 @@ package commands
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -32,6 +33,12 @@ const (
 func requireNotRoot() bool {
 	return os.Geteuid() != 0 && os.Getenv("SUDO_USER") == ""
 }
+
+// dieError builds a die-style error; the message is printed verbatim
+// after the "Error: " prefix by the caller.
+//
+//nolint:staticcheck // verbatim die text from the original tool
+func dieError(msg string) error { return errors.New(msg) }
 
 // requireFail dies the original implementation way: "Error: <msg>" on stderr, exit 1.
 func requireFail(stderr io.Writer, msg string) int {

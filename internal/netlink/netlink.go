@@ -88,14 +88,19 @@ const (
 	ifaLocal   = 2 // IFA_LOCAL (interface address, IPv4)
 )
 
-// Link operstate values (IF_OPER_* in linux/net/if.h).
+// Link operstate values (IF_OPER_* in linux/if.h, the enum the kernel
+// fills IFLA_OPERSTATE from: UNKNOWN=0, NOTPRESENT=1, DOWN=2,
+// LOWERLAYERDOWN=3, TESTING=4, DORMANT=5, UP=6 — verified on
+// sync-spark-1: the UP enp1s0f0np0 link carries 6, and `ip -j` shows
+// operstate UP. This differs from the net/if.h internal ordering).
 const (
 	IfOperUnknown        byte = 0
-	IfOperDown           byte = 1
-	IfOperUp             byte = 2
-	IfOperDormant        byte = 3
+	IfOperNotPresent     byte = 1
+	IfOperDown           byte = 2
+	IfOperLowerLayerDown byte = 3
 	IfOperTesting        byte = 4
-	IfOperLowerLayerDown byte = 5
+	IfOperDormant        byte = 5
+	IfOperUp             byte = 6
 )
 
 // Scope values (RT_SCOPE_* in linux/rtnetlink.h) for Addr.Scope.

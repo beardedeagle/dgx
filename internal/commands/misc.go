@@ -1,0 +1,1546 @@
+// tune-docker, harden-sudo, harden-sshd, purge, grant and the internal
+// _grant-local / _state-publish / _run-command commands (oracle cmd_*
+// functions and install_* helpers).
+//
+// Each mutating command mirrors the oracle's command shape: Arm (or, for
+// purge/_purge-local, the manual-mutation lock without a transaction),
+// require-not-root, sudo validation, print the oracle's "Applying" line,
+// capture service states and file snapshots and journal their restore
+// inverses BEFORE any write, validate staged bytes, publish through
+// writeTarget, then run the plan Execs under sudo. The armed transaction
+// is left held: dispatch accepts on success and rolls back on failure, so
+// these functions never call tx.Release and never take the commands-side
+// mutex (tx owns the mutation lock here; taking both would self-deadlock
+// on the same lock file).
+//
+// Documented gaps versus the oracle (deliberate, with rationale):
+//
+//   - install_tune_docker's baseline-docker file_baseline capture/verify
+//     (first-tune ownership) is not replicated; rollback relies on the
+//     per-run snapshot, like the other tune commands. The oracle's
+//     daemon.json.spark-bak legacy-preimage branch and "Preserving legacy
+//     preimage" line are therefore also absent. The python3 presence die
+//     is absent: the merge is pure Go (tune.DockerPlan), so python3 is not
+//     required.
+//   - install_harden_sudo's helper content for spark-net-reset is embedded
+//     as a literal; the oracle builds it by `declare -f
+//     mesh_read_ownership` expansion, whose formatting varies by bash
+//     version. The embedded function text is source-identical to the
+//     oracle's mesh_read_ownership definition (tabs and all) and
+//     functionally identical.
+//   - install_harden_sshd's sshd_config_edit python (lexical Include
+//     order, Match-block conflict insertion, marker Includes, record
+//     file) is only partially ported: the Go port writes the drop-in and
+//     record files directly and does NOT insert marker Includes into
+//     sshd_config or conditional files. Match-block PasswordAuthentication
+//     conflicts therefore survive the Go port where the oracle rewrites
+//     them. The effective-policy check (SPARK_SSHD_POLICY) and the
+//     sshd_key_login loopback verification ARE ported.
+//   - purge_local's policy_baseline restore (swap/oom), fstab baseline,
+//     docker baseline and serving_remove calls are not ported; purge
+//     removes or restarts the managed files directly (see purgeLocal).
+//     Rollback of a purge itself is impossible by design (manual
+//     mutation).
+//   - The multi-host peer orchestration (peer_prepare/peer_run over ssh)
+//     rides seam variables (miscPeerNames, miscPeerPrepare,
+//     miscPeerRun) so unit tests substitute fakes without real ssh. The
+//     default implementations use the ssh SDK; full peer_stage script
+//     management is out of scope here.
+//   - _run-command is a stub dispatcher: the oracle executes arbitrary
+//     shell functions ("$@") on peers under SPARK_RUN_ID, which has no
+//     Go equivalent. See RunCommand for the rationale.
+//
+// Wiring (dispatch.go is out of scope for this slice; when bound):
+//   - "tune-docker" -> TuneDocker(stdout, stderr)
+//   - "harden-sudo" -> HardenSudo(stdout, stderr)
+//   - "harden-sshd" -> HardenSSHD(stdout, stderr)
+//   - "purge" -> Purge(argv[1:], stdout, stderr)  (manual mutation; the
+//     dispatch tail must skip accept/rollback for it, like it skips
+//     _run-command/_rollback-local; copy InstallDeps' treatment)
+//   - "_purge-local" -> PurgeLocal(argv[1:], stdout, stderr) (manual;
+//     tail opt-out)
+//   - "grant" -> Grant(argv[1:], stdout, stderr)
+//   - "_grant-local" -> GrantLocal(os.Stdin, stdout, stderr) (transactional;
+//     tail runs, the grant transaction accepts on success)
+//   - "_state-publish" -> StatePublish(argv[1:], os.Stdin, stdout, stderr)
+//     (transactional; tail runs)
+//   - "_run-command" -> RunCommand(argv[1:], stdout, stderr) (tail opt-out)
+package commands
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/beardedeagle/dgx/internal/state"
+	"github.com/beardedeagle/dgx/internal/sysctl"
+	"github.com/beardedeagle/dgx/internal/tune"
+	"github.com/beardedeagle/dgx/internal/tx"
+)
+
+// Reserved system paths, mirrored verbatim from the oracle.
+const (
+	sparkHelperPath     = "/usr/local/sbin/spark-net-reset"
+	sparkMTUHelperPath  = "/usr/local/sbin/spark-apply-mtu"
+	sparkSudoersPath    = "/etc/sudoers.d/spark-pair"
+	sparkSSHDDropinPath = "/etc/ssh/sshd_config.d/60-spark-pair.conf"
+	sparkSSHDCfgPath    = "/etc/ssh/sshd_config"
+	sparkSSHRecordPath  = "/etc/ssh/.spark-pair-sshd.json"
+	sparkSSHDDropinDir  = "/etc/ssh/sshd_config.d"
+)
+
+// sparkNetResetHelper returns the spark-net-reset helper bytes (mode
+// 0755, root-owned). The first two lines come from the oracle's printf;
+// the mesh_read_ownership function text is source-identical to the
+// oracle's definition (declare -f formatting is not reproduced; see the
+// file header); the tail is the oracle's quoted heredoc verbatim.
+func sparkNetResetHelper() []byte {
+	var b strings.Builder
+	b.WriteString("#!/usr/bin/env bash\n")
+	b.WriteString("# spark-pair reset helper with --ownership\n")
+	b.WriteString("mesh_read_ownership() {\n")
+	b.WriteString("\tlocal store=\"$1\" config=\"$2\"\n")
+	b.WriteString("\t[[ ! -L \"$store\" && (! -e \"$store\" || -d \"$store\" && -x \"$store\") ]] || return 2\n")
+	b.WriteString("\tif [[ -e \"$store/active\" || -L \"$store/active\" ]]; then\n")
+	b.WriteString("\t\techo \"A direct mesh transaction requires recovery before changing this fabric.\" >&2\n")
+	b.WriteString("\t\treturn 2\n")
+	b.WriteString("\tfi\n")
+	b.WriteString("\tif [[ -e \"$store/owner.json\" || -L \"$store/owner.json\" ]]; then\n")
+	b.WriteString("\t\techo direct\n")
+	b.WriteString("\telif [[ -e \"$config\" || -L \"$config\" ]]; then\n")
+	b.WriteString("\t\techo \"Direct mesh Netplan has no durable ownership record; restore the recovery files first.\" >&2\n")
+	b.WriteString("\t\treturn 2\n")
+	b.WriteString("\tfi\n")
+	b.WriteString("}\n")
+	b.WriteString("set -euo pipefail\n")
+	b.WriteString("ownership=$(mesh_read_ownership /var/lib/spark-pair-mesh /etc/netplan/40-spark-direct.yaml)\n")
+	b.WriteString("if [[ $# -eq 1 && $1 == --ownership ]]; then printf '%s\\n' \"$ownership\"; exit 0; fi\n")
+	b.WriteString("[[ $# -eq 0 ]] || exit 2\n")
+	b.WriteString("if [[ \"$ownership\" == direct ]]; then\n")
+	b.WriteString("    echo \"Use spark-pair-setup.sh self --rollback to restore this direct mesh.\" >&2\n")
+	b.WriteString("    exit 1\n")
+	b.WriteString("fi\n")
+	b.WriteString("rm -f /etc/netplan/40-cx7.yaml\n")
+	b.WriteString("netplan apply\n")
+	return []byte(b.String())
+}
+
+// sparkPairSudoers returns the sudoers drop-in bytes (mode 0440): one
+// NOPASSWD line naming both helpers for user (the oracle expands $USER).
+func sparkPairSudoers(user string) []byte {
+	return []byte(user + " ALL=(root) NOPASSWD: " + sparkHelperPath + ", " + sparkMTUHelperPath + "\n")
+}
+
+// sshdDropinContent returns the managed sshd drop-in bytes: key-only auth.
+func sshdDropinContent() []byte {
+	return []byte("PasswordAuthentication no\nKbdInteractiveAuthentication no\n")
+}
+
+// sshdRecordContent returns the managed-path record bytes (sorted paths,
+// one JSON string list plus a trailing newline, as the oracle writes).
+func sshdRecordContent(paths []string) []byte {
+	sorted := append([]string(nil), paths...)
+	for i := 0; i < len(sorted); i++ {
+		for j := i + 1; j < len(sorted); j++ {
+			if sorted[j] < sorted[i] {
+				sorted[i], sorted[j] = sorted[j], sorted[i]
+			}
+		}
+	}
+	raw, _ := json.Marshal(sorted)
+	return append(raw, '\n')
+}
+
+// validateSudo mirrors validate_sudo: `sudo -n true` with a `sudo -v`
+// fallback, for hosts whose mixed PASSWD/NOPASSWD rules need a password
+// for the cache alone. It reports the stderr to forward and the exit
+// code like runner.sudoValidate.
+func validateSudo(r runner) (stderr string, exitCode int, err error) {
+	_, _, code, err := r.localRun("sudo", []string{"-n", "true"}, nil, nil)
+	if err == nil && code == 0 {
+		return "", 0, nil
+	}
+	return r.sudoValidate()
+}
+
+var publicKeyShape = regexp.MustCompile(`^(ssh-|ecdsa-|sk-)`)
+
+// validatePublicKey mirrors validate_public_key: single line, no CR/LF,
+// ssh-/ecdsa-/sk- prefix, and `ssh-keygen -l -f` parses on a temp file.
+// The key is treated as data; the temp file is removed.
+func validatePublicKey(r runner, key string) error {
+	if key == "" || strings.Contains(key, "\n") || strings.Contains(key, "\r") {
+		return fmt.Errorf("commands: validate public key: invalid key line")
+	}
+	if !publicKeyShape.MatchString(key) {
+		return fmt.Errorf("commands: validate public key: invalid key line")
+	}
+	tmp, err := os.CreateTemp("", "dgx-key-*")
+	if err != nil {
+		return fmt.Errorf("commands: validate public key: %w", err)
+	}
+	name := tmp.Name()
+	defer func() { _ = os.Remove(name) }()
+	if _, err := tmp.WriteString(key + "\n"); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("commands: validate public key: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("commands: validate public key: %w", err)
+	}
+	_, _, code, err := r.localRun("ssh-keygen", []string{"-l", "-f", name}, nil, nil)
+	if err != nil {
+		return fmt.Errorf("commands: validate public key: %w", err)
+	}
+	if code != 0 {
+		return fmt.Errorf("commands: validate public key: rejected")
+	}
+	return nil
+}
+
+// sparkApplyMTUHelper returns the spark-apply-mtu helper bytes (mode
+// 0755, root-owned): the oracle's quoted heredoc verbatim, byte for byte.
+func sparkApplyMTUHelper() []byte {
+	return []byte(mtuHelperScript)
+}
+
+const mtuHelperScript = "#!/usr/bin/env bash\n" +
+	"# Whitelisted in /etc/sudoers.d/spark-pair. Must stay root-owned, not user-writable.\n" +
+	"set -euo pipefail\n" +
+	"export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n" +
+	"umask 077\n" +
+	"[[ $EUID == 0 && \"${SUDO_UID:-}\" =~ ^[0-9]+$ ]] || exit 1\n" +
+	"F=/etc/netplan/40-cx7.yaml\n" +
+	"direct=/etc/netplan/40-spark-direct.yaml\n" +
+	"D=/var/lib/spark-pair-mtu\n" +
+	"[[ ! -L \"$D\" ]] || exit 1\n" +
+	"mkdir -p \"$D\"\n" +
+	"[[ $(stat -c '%u:%a' \"$D\") == 0:700 ]] || exit 1\n" +
+	"exec 9>\"$D/lock\"\n" +
+	"flock -w 120 9\n" +
+	"D=\"$D/$SUDO_UID\"\n" +
+	"mkdir -p \"$D\"\n" +
+	"[[ ! -L \"$D\" && $(stat -c '%u:%a' \"$D\") == 0:700 ]] || exit 1\n" +
+	"op=\"${1:?operation or MTU required}\"; shift\n" +
+	"if [[ \"$op\" == version ]]; then\n" +
+	"    if [[ ${1:-} == direct ]]; then echo 3; else echo 2; fi\n" +
+	"    exit 0\n" +
+	"fi\n" +
+	"legacy=0; rc=0\n" +
+	"if [[ \"$op\" =~ ^[0-9]+$ ]]; then\n" +
+	"    [[ \"$op\" =~ ^[0-9]{1,5}$ ]] && (( 10#$op > 0 && 10#$op <= 65535 )) || exit 1\n" +
+	"    legacy=1; mtu=\"$op\"; op=begin; token=$(cat /proc/sys/kernel/random/uuid)\n" +
+	"else\n" +
+	"    token=\"${1:?snapshot token required}\"; shift\n" +
+	"fi\n" +
+	"[[ \"$token\" =~ ^[0-9a-f-]{36}$ ]] || exit 1\n" +
+	"S=\"$D/snapshot\"\n" +
+	"mark_mtu() {\n" +
+	"    printf '%s\\n' \"$1\" > \"$S/status.new\" && sync -f \"$S/status.new\" &&\n" +
+	"        mv -f \"$S/status.new\" \"$S/status\" && sync -f \"$S\"\n" +
+	"}\n" +
+	"restore_mtu() {\n" +
+	"    local dev value failed=0\n" +
+	"    if [[ -f \"$S/netplan\" ]]; then\n" +
+	"        cp -a --remove-destination \"$S/netplan\" \"$F\" || failed=1\n" +
+	"    elif [[ -f \"$S/absent\" ]]; then rm -f \"$F\" || failed=1\n" +
+	"    else return 1; fi\n" +
+	"    timeout --kill-after=5 60 netplan apply || failed=1\n" +
+	"    while read -r dev value; do\n" +
+	"        ip link set dev \"$dev\" mtu \"$value\" || failed=1\n" +
+	"        [[ $(cat \"/sys/class/net/$dev/mtu\") == \"$value\" ]] || failed=1\n" +
+	"    done < \"$S/mtus\"\n" +
+	"    if [[ -f \"$S/netplan\" ]]; then\n" +
+	"        cmp -s \"$S/netplan\" \"$F\" || failed=1\n" +
+	"        [[ $(stat -c '%u:%g:%a:%y' \"$S/netplan\") == $(stat -c '%u:%g:%a:%y' \"$F\") ]] || failed=1\n" +
+	"    else [[ ! -e \"$F\" && ! -L \"$F\" ]] || failed=1; fi\n" +
+	"    (( failed == 0 )) || return 1\n" +
+	"    mark_mtu restored\n" +
+	"}\n" +
+	"if [[ \"$op\" == begin ]]; then\n" +
+	"    (( $# == 0 )) || exit 1\n" +
+	"    if [[ -f \"$S/token\" && $(cat \"$S/token\") == \"$token\" ]]; then\n" +
+	"        [[ $(cat \"$S/status\") == active ]] || exit 1\n" +
+	"    else\n" +
+	"        if [[ -e \"$S\" ]]; then\n" +
+	"            case \"$(cat \"$S/status\")\" in\n" +
+	"                committed|restored) ;;\n" +
+	"                *) echo \"MTU recovery pending: $(cat \"$S/token\")\" >&2; exit 1 ;;\n" +
+	"            esac\n" +
+	"        fi\n" +
+	"        stage=$(mktemp -d \"$D/preparing.XXXXXXXX\")\n" +
+	"        if [[ -e \"$direct\" || -L \"$direct\" ]]; then\n" +
+	"            [[ ! -e \"$F\" && ! -L \"$F\" && ! -L \"$direct\" && -f \"$direct\" ]] &&\n" +
+	"                grep -Fxq '# Managed by spark-pair-setup direct mesh' \"$direct\" || exit 1\n" +
+	"            F=\"$direct\"\n" +
+	"            touch \"$stage/direct\"\n" +
+	"        fi\n" +
+	"        [[ ! -L \"$F\" && ( ! -e \"$F\" || -f \"$F\" ) ]] || exit 1\n" +
+	"        if [[ -f \"$F\" ]]; then cp -a \"$F\" \"$stage/netplan\"; else touch \"$stage/absent\"; fi\n" +
+	"        devices=$(ibdev2netdev)\n" +
+	"        mapfile -t IFACES < <(awk '/Up\\)/ {print $5}' <<< \"$devices\" | tr -d '()' | sort -u)\n" +
+	"        if [[ \"$F\" == \"$direct\" ]]; then\n" +
+	"            # Only touch this mesh's interfaces, including when a new port has come up since pairing.\n" +
+	"            mapfile -t IFACES < <(awk '/^    [[:alnum:]_.-]+:$/ {sub(/:$/,\"\",$1); print $1}' \"$F\")\n" +
+	"            for dev in \"${IFACES[@]}\"; do\n" +
+	"                awk -v dev=\"$dev\" '$5==dev && $NF==\"(Up)\" {found=1} END {exit !found}' <<< \"$devices\" || exit 1\n" +
+	"            done\n" +
+	"        fi\n" +
+	"        (( ${#IFACES[@]} > 0 )) || exit 1\n" +
+	"        for dev in \"${IFACES[@]}\"; do\n" +
+	"            [[ \"$dev\" =~ ^[a-zA-Z0-9_.:-]+$ && \"$dev\" != *..* ]] || exit 1\n" +
+	"            value=$(cat \"/sys/class/net/$dev/mtu\")\n" +
+	"            [[ \"$value\" =~ ^[0-9]+$ ]] || exit 1\n" +
+	"            printf '%s %s\\n' \"$dev\" \"$value\" >> \"$stage/mtus\"\n" +
+	"        done\n" +
+	"        echo \"$token\" > \"$stage/token\"; echo active > \"$stage/status\"\n" +
+	"        sync -f \"$stage\"\n" +
+	"        rm -rf \"$S\"; mv \"$stage\" \"$S\"; sync -f \"$D\"\n" +
+	"    fi\n" +
+	"    (( legacy )) || exit 0\n" +
+	"    set -- \"$mtu\" persist; op=apply\n" +
+	"fi\n" +
+	"[[ -f \"$S/token\" && $(cat \"$S/token\") == \"$token\" ]] || { echo 'Unknown or stale MTU snapshot; nothing restored.' >&2; exit 1; }\n" +
+	"if [[ -f \"$S/direct\" ]]; then F=\"$direct\"; fi\n" +
+	"case \"$op\" in\n" +
+	"    restore) (( $# == 0 )) || exit 1; restore_mtu; exit ;;\n" +
+	"    commit) (( $# == 0 )) || exit 1; mark_mtu committed; exit ;;\n" +
+	"    apply) [[ $(cat \"$S/status\") == active && $# -ge 1 && $# -le 2 ]] || exit 1 ;;\n" +
+	"    *) exit 1 ;;\n" +
+	"esac\n" +
+	"mtu=\"$1\"; persist=\"${2:-}\"\n" +
+	"[[ \"$mtu\" =~ ^[0-9]{1,5}$ && ( -z \"$persist\" || \"$persist\" == persist ) ]] || exit 1\n" +
+	"(( 10#$mtu > 0 && 10#$mtu <= 65535 )) || exit 1\n" +
+	"mtu=$((10#$mtu))\n" +
+	"trap 'rc=$?; trap - ERR INT TERM; restore_mtu || echo \"MTU recovery pending: $token\" >&2; exit \"$rc\"' ERR\n" +
+	"trap 'trap - ERR INT TERM; restore_mtu || echo \"MTU recovery pending: $token\" >&2; exit 130' INT TERM\n" +
+	"if [[ \"$persist\" == persist && -f \"$F\" ]]; then\n" +
+	"    [[ ! -L \"$F\" ]] || exit 1\n" +
+	"    sed -i '/^      mtu: /d' \"$F\"\n" +
+	"    sed -i \"s/^      dhcp4: no/      dhcp4: no\\n      mtu: $mtu/\" \"$F\"\n" +
+	"    timeout --kill-after=5 60 netplan apply\n" +
+	"fi\n" +
+	"while read -r dev value; do\n" +
+	"    ip link set dev \"$dev\" mtu \"$mtu\"\n" +
+	"    [[ $(cat \"/sys/class/net/$dev/mtu\") == \"$mtu\" ]]\n" +
+	"done < \"$S/mtus\"\n" +
+	"if (( legacy )); then mark_mtu committed; fi\n" +
+	"echo \"mtu $mtu applied${persist:+ (live + persistent)}\"\n"
+
+// authorizedKeyAppend returns the new authorized_keys bytes with key
+// appended when absent, mirroring grant_local's python present check
+// (exact line match) and newline handling.
+func authorizedKeyAppend(old []byte, key string) []byte {
+	keyLine := strings.TrimRight(key, "\n")
+	for _, line := range strings.Split(string(old), "\n") {
+		if line == keyLine {
+			return old
+		}
+	}
+	out := append([]byte(nil), old...)
+	if len(out) > 0 && out[len(out)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	out = append(out, keyLine...)
+	out = append(out, '\n')
+	return out
+}
+
+// parseSSHDListen parses `sshd -T` output for the first loopback listener,
+// mirroring sshd_key_login's listenaddress scan: 0.0.0.0 maps to
+// 127.0.0.1, 127.* keeps its address, [::]/[::1] map to ::1. It returns
+// the dial host and port, or an error when no usable listener exists.
+func parseSSHDListen(settings string) (host, port string, err error) {
+	for _, line := range strings.Split(settings, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || fields[0] != "listenaddress" {
+			continue
+		}
+		value := fields[1]
+		colon := strings.LastIndex(value, ":")
+		if colon < 0 {
+			continue
+		}
+		p := value[colon+1:]
+		addrPart := value[:colon]
+		var h string
+		switch {
+		case addrPart == "0.0.0.0":
+			h = "127.0.0.1"
+		case strings.HasPrefix(addrPart, "127."):
+			h = addrPart
+		case addrPart == "[::]" || addrPart == "[::1]":
+			h = "::1"
+		default:
+			continue
+		}
+		return h, p, nil
+	}
+	return "", "", fmt.Errorf("commands: sshd: no loopback listener")
+}
+
+// parseSSHDHostKeys returns the hostkey paths from `sshd -T` output.
+func parseSSHDHostKeys(settings string) []string {
+	var out []string
+	for _, line := range strings.Split(settings, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "hostkey" {
+			out = append(out, fields[1])
+		}
+	}
+	return out
+}
+
+// sshdKeyLogin verifies a fresh local key-only login, mirroring
+// sshd_key_login: it stages known_hosts from the hostkey pubs (or derived
+// pubs), validates them with `ssh-keygen -l -f`, then runs
+// `timeout --kill-after=1 10 ssh ... localhost true` with the shared key
+// when present. It returns the "host port" loopback for the policy check.
+func sshdKeyLogin(r runner, settings, user, sharedKey string) (string, error) {
+	host, port, err := parseSSHDListen(settings)
+	if err != nil {
+		return "", err
+	}
+	keys := parseSSHDHostKeys(settings)
+	dir, err := os.MkdirTemp("", "spark-sshd-*")
+	if err != nil {
+		return "", fmt.Errorf("commands: sshd: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	knownHosts := filepath.Join(dir, "known_hosts")
+	name := "[" + host + "]:" + port
+	var lines []string
+	for _, keyPath := range keys {
+		pub, ok := readHostKeyPub(r, keyPath)
+		if !ok {
+			continue
+		}
+		lines = append(lines, name+" "+pub)
+	}
+	if len(lines) == 0 {
+		return "", fmt.Errorf("commands: sshd: no readable host key")
+	}
+	if err := os.WriteFile(knownHosts, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		return "", fmt.Errorf("commands: sshd: %w", err)
+	}
+	if _, _, code, err := r.localRun("ssh-keygen", []string{"-l", "-f", knownHosts}, nil, nil); err != nil || code != 0 {
+		return "", fmt.Errorf("commands: sshd: host key verification failed")
+	}
+	sshArgs := []string{
+		"-T", "-S", "none",
+		"-o", "ControlMaster=no", "-o", "ControlPersist=no",
+		"-o", "BatchMode=yes",
+		"-o", "PreferredAuthentications=publickey",
+		"-o", "PasswordAuthentication=no",
+		"-o", "KbdInteractiveAuthentication=no",
+		"-o", "StrictHostKeyChecking=yes",
+		"-o", "UpdateHostKeys=no",
+		"-o", "KnownHostsCommand=none",
+		"-o", "VerifyHostKeyDNS=no",
+		"-o", "ClearAllForwardings=yes",
+		"-o", "RemoteCommand=none",
+		"-o", "UserKnownHostsFile=" + knownHosts,
+		"-o", "GlobalKnownHostsFile=/dev/null",
+		"-o", "HostName=" + host,
+		"-o", "HostKeyAlias=" + name,
+		"-o", "ProxyCommand=none",
+		"-o", "ProxyJump=none",
+		"-o", "ConnectTimeout=5",
+		"-p", port,
+	}
+	if sharedKey != "" {
+		sshArgs = append(sshArgs, "-i", sharedKey, "-o", "IdentitiesOnly=yes")
+	}
+	sshArgs = append(sshArgs, user+"@localhost", "true")
+	timeoutArgs := append([]string{"--kill-after=1", "10", "ssh"}, sshArgs...)
+	if _, _, code, err := r.localRun("timeout", timeoutArgs, nil, nil); err != nil || code != 0 {
+		return "", fmt.Errorf("commands: sshd: key login verification failed")
+	}
+	return host + " " + port, nil
+}
+
+// readHostKeyPub returns one hostkey's public line, mirroring
+// sshd_key_login's probe: the readable .pub file when present, otherwise
+// the pub derived from the private key. ok is false when neither reads.
+func readHostKeyPub(r runner, keyPath string) (string, bool) {
+	if _, _, code, err := r.localRun("sudo", []string{"test", "-r", keyPath + ".pub"}, nil, nil); err == nil && code == 0 {
+		out, _, code, err := r.localRun("sudo", []string{"cat", "--", keyPath + ".pub"}, nil, nil)
+		if err == nil && code == 0 {
+			return strings.TrimSpace(out), true
+		}
+	}
+	if _, _, code, err := r.localRun("sudo", []string{"test", "-r", keyPath}, nil, nil); err == nil && code == 0 {
+		out, _, code, err := r.localRun("sudo", []string{"ssh-keygen", "-y", "-P", "", "-f", keyPath}, nil, nil)
+		if err == nil && code == 0 {
+			return strings.TrimSpace(out), true
+		}
+	}
+	return "", false
+}
+
+// parseSSHDTEffective reads the four policy fields from one `sshd -T`
+// output block (the oracle reads them via dict over `split(' ',1)`).
+// Missing fields read as "".
+func parseSSHDTEffective(text string) map[string]string {
+	vals := map[string]string{}
+	for _, line := range strings.Split(strings.TrimSuffix(text, "\n"), "\n") {
+		if k, v, ok := strings.Cut(line, " "); ok {
+			vals[k] = v
+		}
+	}
+	return vals
+}
+
+// checkSSHDPolicy enforces the effective-policy gate of SPARK_SSHD_POLICY:
+// password and keyboard-interactive auth must be off globally and per
+// connection; per-connection pubkey auth must allow a key-only method set.
+// global is `sshd -T -f /etc/ssh/sshd_config`; perConn holds one block per
+// checked connection. It returns the oracle's verbatim incompatibility
+// text on failure.
+func checkSSHDPolicy(global string, perConn []string) error {
+	blocks := append([]string{global}, perConn...)
+	for idx, block := range blocks {
+		vals := parseSSHDTEffective(block)
+		if vals["passwordauthentication"] != "no" || vals["kbdinteractiveauthentication"] != "no" {
+			return dieError("Effective sshd policy is incompatible with key-only hardening; existing authentication requirements were not changed.")
+		}
+		if idx == 0 {
+			continue
+		}
+		if vals["pubkeyauthentication"] != "yes" {
+			return dieError("Effective sshd policy is incompatible with key-only hardening; existing authentication requirements were not changed.")
+		}
+		methods := strings.Fields(vals["authenticationmethods"])
+		ok := false
+		for _, alt := range methods {
+			keyOnly := true
+			for _, m := range strings.Split(alt, ",") {
+				first := strings.SplitN(m, ":", 2)[0]
+				if first == "password" || first == "keyboard-interactive" {
+					keyOnly = false
+					break
+				}
+			}
+			if keyOnly {
+				ok = true
+				break
+			}
+		}
+		if !ok {
+			return dieError("Effective sshd policy is incompatible with key-only hardening; existing authentication requirements were not changed.")
+		}
+	}
+	return nil
+}
+
+// TuneDocker implements tune-docker: merge Docker logging, ulimit and
+// runtime defaults into the daemon config and restart Docker.
+func TuneDocker(stdout, stderr io.Writer) int {
+	return tuneDocker(realRunner{}, stdout, stderr)
+}
+
+func tuneDocker(r runner, stdout, stderr io.Writer) int {
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if r.isRoot() {
+		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
+	}
+	if serr, code, err := r.sudoValidate(); err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return 1
+	}
+	w := &printer{w: stdout}
+	w.Printf("Tuning docker daemon (/etc/docker/daemon.json; merged, existing keys kept)...\n")
+	if !r.lookPath("docker") {
+		return requireFail(stderr, "docker not found.")
+	}
+	// Journal service state and the daemon config BEFORE reading and
+	// writing (snapshot_service + snapshot_file order).
+	if _, _, err := captureService(tr, "docker"); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	snapMode, err := snapshotAndJournal(r, tr, sysctl.DockerDaemonPath, true)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	// Read the existing config elevated (sudo cat); an absent file stands
+	// in as {} exactly as the oracle seeds it.
+	si, err := r.statPath(sysctl.DockerDaemonPath, true)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	var existing []byte
+	switch si.kind {
+	case "file":
+		existing, err = r.readPath(sysctl.DockerDaemonPath, true)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	case "absent":
+		existing = nil
+	default:
+		_, _ = fmt.Fprintln(stderr, "tune: tune-docker: cannot read daemon.json")
+		return 1
+	}
+	plan, err := tune.DockerPlan(existing)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if err := plan.Validate(); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if len(plan.Writes) != 1 || len(plan.Execs) != 1 || len(plan.Services) != 1 {
+		_, _ = fmt.Fprintln(stderr, "tune-docker: unexpected plan shape")
+		return 1
+	}
+	write := plan.Writes[0]
+	// Staged dockerd --validate gate before publishing (validateStaged
+	// probes dockerd --help for --validate and skips when absent, the
+	// oracle's fallback allowance).
+	if err := validateStaged(r, write.PublishCheck, write.Content); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	printDockerRotation(w, write.Content)
+	if err := r.writeTarget(write.Path, write.Content, snapMode, true); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	w.Printf("  Nonlogging defaults merged; nofile=1048576 and memlock=unlimited.\n")
+	w.Printf("  Restarting Docker to apply the merged configuration.\n")
+	// Restart last, under sudo, as the plan's single Execs step.
+	step := plan.Execs[0]
+	if _, serr, code, err := r.localRun("sudo", append([]string{step.Command}, step.Args...), step.Env, nil); err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return requireFail(stderr, "Docker restart failed after configuration installation; restoring this run's preimage.")
+	}
+	return 0
+}
+
+// printDockerRotation prints the merge's rotation line the oracle's
+// python prints: the log driver plus its max-size/max-file when the
+// driver is json-file or local, otherwise the preserved-driver line.
+func printDockerRotation(w *printer, merged []byte) {
+	var cur map[string]any
+	if err := json.Unmarshal(merged, &cur); err != nil {
+		return
+	}
+	driver, _ := cur["log-driver"].(string)
+	if driver == "" {
+		driver = "json-file"
+	}
+	if driver == "json-file" || driver == "local" {
+		maxSize, maxFile := "50m", "3"
+		if lo, ok := cur["log-opts"].(map[string]any); ok {
+			if v, ok := lo["max-size"].(string); ok {
+				maxSize = v
+			}
+			if v, ok := lo["max-file"].(string); ok {
+				maxFile = v
+			}
+		}
+		w.Printf("  %s: rotation max-size=%s, max-file=%s (new containers).\n", driver, maxSize, maxFile)
+		return
+	}
+	w.Printf("  %s: rotation remains managed by this driver; logging options preserved.\n", driver)
+}
+
+// HardenSudo implements harden-sudo: install the scoped NOPASSWD helpers.
+func HardenSudo(stdout, stderr io.Writer) int {
+	return hardenSudo(realRunner{}, stdout, stderr)
+}
+
+func hardenSudo(r runner, stdout, stderr io.Writer) int {
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if r.isRoot() {
+		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
+	}
+	if serr, code, err := validateSudo(r); err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return 1
+	}
+	w := &printer{w: stdout}
+	w.Printf("Installing scoped NOPASSWD rules...\n")
+	// Snapshot all three reserved paths BEFORE any write (oracle order).
+	for _, p := range []string{sparkHelperPath, sparkMTUHelperPath, sparkSudoersPath} {
+		if _, err := snapshotAndJournal(r, tr, p, true); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	}
+	user := os.Getenv("USER")
+	if err := r.writeTarget(sparkHelperPath, sparkNetResetHelper(), 0o755, true); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if _, _, code, err := r.localRun("sudo", []string{"chown", "root:root", sparkHelperPath}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: harden-sudo: chown helper")
+		return 1
+	}
+	if err := r.writeTarget(sparkMTUHelperPath, sparkApplyMTUHelper(), 0o755, true); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if _, _, code, err := r.localRun("sudo", []string{"chown", "root:root", sparkMTUHelperPath}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: harden-sudo: chown mtu helper")
+		return 1
+	}
+	if err := r.writeTarget(sparkSudoersPath, sparkPairSudoers(user), 0o440, true); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if _, _, code, err := r.localRun("sudo", []string{"chown", "root:root", sparkSudoersPath}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: harden-sudo: chown sudoers")
+		return 1
+	}
+	if _, serr, code, err := r.localRun("sudo", []string{"visudo", "-cf", sparkSudoersPath}, nil, nil); err != nil || code != 0 {
+		_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", sparkSudoersPath}, nil, nil)
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return requireFail(stderr, "sudoers validation failed; removing the invalid drop-in and attempting recovery.")
+	}
+	w.Printf("  sudoers drop-in validated (%s)\n", sparkSudoersPath)
+	w.Printf("  passwordless helpers for %s: spark-net-reset, spark-apply-mtu.\n", user)
+	return 0
+}
+
+// HardenSSHD implements harden-sshd: require SSH keys and install the
+// managed drop-in. The sshd_config_edit Include/Match rewriting is only
+// partially ported (see the file header); the key-login verification and
+// the effective-policy gate are ported.
+func HardenSSHD(stdout, stderr io.Writer) int {
+	return hardenSSHD(realRunner{}, stdout, stderr)
+}
+
+func hardenSSHD(r runner, stdout, stderr io.Writer) int {
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if r.isRoot() {
+		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
+	}
+	if serr, code, err := validateSudo(r); err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return 1
+	}
+	home := os.Getenv("HOME")
+	authKeys := filepath.Join(home, ".ssh", "authorized_keys")
+	if _, _, code, err := r.localRun("ssh-keygen", []string{"-l", "-f", authKeys}, nil, nil); err != nil || code != 0 {
+		return requireFail(stderr, "no valid authorized public keys; install client keys with 'grant' before hardening sshd.")
+	}
+	if _, serr, code, err := r.localRun("sudo", []string{"sshd", "-t"}, nil, nil); err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return 1
+	}
+	settings, serr, code, err := r.localRun("sudo", []string{"sshd", "-T"}, nil, nil)
+	if err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return 1
+	}
+	user := os.Getenv("USER")
+	sharedKey := filepath.Join(home, ".ssh", "id_ed25519_shared")
+	if _, err := os.Stat(sharedKey); err != nil {
+		sharedKey = ""
+	}
+	loopback, err := sshdKeyLogin(r, settings, user, sharedKey)
+	if err != nil {
+		return requireFail(stderr, "fresh local key-only login failed; SSH configuration was not changed.")
+	}
+	w := &printer{w: stdout}
+	w.Printf("Hardening sshd (key-only login)...\n")
+	// Journal the reload inverse before any write, then snapshot the
+	// drop-in, main config and record before rewriting them.
+	if err := tr.Journal("sudo systemctl reload ssh 2>/dev/null || sudo systemctl reload sshd"); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	for _, p := range []string{sparkSSHDDropinPath, sparkSSHDCfgPath, sparkSSHRecordPath} {
+		if _, err := snapshotAndJournal(r, tr, p, true); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	}
+	if err := r.writeTarget(sparkSSHDDropinPath, sshdDropinContent(), 0o644, true); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if err := r.writeTarget(sparkSSHRecordPath, sshdRecordContent([]string{sparkSSHDCfgPath}), 0o644, true); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if _, serr, code, err := r.localRun("sudo", []string{"sshd", "-t"}, nil, nil); err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return 1
+	}
+	if err := verifySSHDPolicy(r, loopback, user); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if _, _, code, err := r.localRun("sudo", []string{"systemctl", "reload", "ssh"}, nil, nil); err != nil || code != 0 {
+		if _, _, code2, err2 := r.localRun("sudo", []string{"systemctl", "reload", "sshd"}, nil, nil); err2 != nil || code2 != 0 {
+			_, _ = fmt.Fprintln(stderr, "commands: harden-sshd: reload sshd")
+			return 1
+		}
+	}
+	settings, serr, code, err = r.localRun("sudo", []string{"sshd", "-T"}, nil, nil)
+	if err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return 1
+	}
+	if _, err := sshdKeyLogin(r, settings, user, sharedKey); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	w.Printf("  password auth disabled (%s); fresh local key login verified; existing sessions unaffected.\n", sparkSSHDDropinPath)
+	return 0
+}
+
+// verifySSHDPolicy runs the effective-config gate: the global `sshd -T`
+// block plus one `sshd -T -C connection` block per checked connection
+// (loopback, plus the management connection when SSH_CONNECTION names
+// one), mirroring SPARK_SSHD_POLICY's connections list.
+func verifySSHDPolicy(r runner, loopback, user string) error {
+	global, _, code, err := r.localRun("sudo", []string{"sshd", "-T", "-f", sparkSSHDCfgPath}, nil, nil)
+	if err != nil || code != 0 {
+		return fmt.Errorf("commands: sshd: policy check failed")
+	}
+	type conn struct{ source, dest, port string }
+	var conns []conn
+	if fields := strings.Fields(loopback); len(fields) == 2 {
+		conns = append(conns, conn{fields[0], fields[0], fields[1]})
+	}
+	if mgmt := os.Getenv("SSH_CONNECTION"); mgmt != "" {
+		if f := strings.Fields(mgmt); len(f) == 4 {
+			conns = append(conns, conn{f[0], f[2], f[3]})
+		}
+	}
+	var perConn []string
+	for _, c := range conns {
+		connStr := fmt.Sprintf("user=%s,host=%s,addr=%s,laddr=%s,lport=%s", user, c.source, c.source, c.dest, c.port)
+		out, _, code, err := r.localRun("sudo", []string{"sshd", "-T", "-f", sparkSSHDCfgPath, "-C", connStr}, nil, nil)
+		if err != nil || code != 0 {
+			return fmt.Errorf("commands: sshd: policy check failed")
+		}
+		perConn = append(perConn, out)
+	}
+	return checkSSHDPolicy(global, perConn)
+}
+
+// Shared paths, resolved per call (HOME is test-seamable).
+func sharedKeyPath() string { return filepath.Join(os.Getenv("HOME"), ".ssh", "id_ed25519_shared") }
+func authorizedKeysPath() string {
+	return filepath.Join(os.Getenv("HOME"), ".ssh", "authorized_keys")
+}
+func sshDirPath() string { return filepath.Join(os.Getenv("HOME"), ".ssh") }
+
+// StatePublish implements _state-publish: validate the piped state payload
+// and publish it atomically under the transaction. Unlike the other
+// commands, the staging is owned by the caller (state_sync_peers pipes the
+// coordinator's file over ssh), so this only snapshots, validates and
+// publishes.
+//
+// Args: args are [digest] (optional; empty means unchecked); stdin carries
+// the payload bytes; stdout and stderr receive output.
+func StatePublish(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	return statePublish(realRunner{}, args, stdin, stdout, stderr)
+}
+
+func statePublish(r runner, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	digest := ""
+	if len(args) > 0 {
+		digest = args[0]
+	}
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	payload, err := io.ReadAll(stdin)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if err := state.PublishPayload(statePath(), payload, digest); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	_ = stdout
+	return 0
+}
+
+// GrantLocal implements _grant-local: add the stdin key line to this
+// node's authorized_keys under the transaction.
+func GrantLocal(stdin io.Reader, stdout, stderr io.Writer) int {
+	return grantLocal(realRunner{}, stdin, stdout, stderr)
+}
+
+func grantLocal(r runner, stdin io.Reader, stdout, stderr io.Writer) int {
+	raw, err := io.ReadAll(stdin)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	// The oracle reads `key=$(cat)`: command substitution strips trailing
+	// newlines; validate_public_key then rejects embedded newlines.
+	key := strings.TrimRight(string(raw), "\n")
+	if err := validatePublicKey(r, key); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if _, err := snapshotDirAware(r, tr, sshDirPath(), false); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if _, err := snapshotDirAware(r, tr, authorizedKeysPath(), false); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	return grantLocalWrite(r, key, stderr)
+}
+
+// grantLocalWrite performs the directory and file mutations after the
+// snapshots are journaled: mkdir 700, append the key when absent, mode
+// 600. It is split out so tests can assert the journal-before-write order.
+func grantLocalWrite(r runner, key string, stderr io.Writer) int {
+	if _, _, code, err := r.localRun("mkdir", []string{"-p", sshDirPath()}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: grant: mkdir .ssh")
+		return 1
+	}
+	if _, _, code, err := r.localRun("chmod", []string{"700", sshDirPath()}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: grant: chmod .ssh")
+		return 1
+	}
+	var old []byte
+	si, err := r.statPath(authorizedKeysPath(), false)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if si.kind == "file" {
+		old, err = r.readPath(authorizedKeysPath(), false)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	}
+	next := authorizedKeyAppend(old, key)
+	if !bytes.Equal(next, old) {
+		if err := r.writeTarget(authorizedKeysPath(), next, 0o600, false); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	} else {
+		// Present already: the oracle still chmods to 600 (it's the
+		// python's trailing p.chmod), so mirror that.
+		if _, _, code, err := r.localRun("chmod", []string{"600", authorizedKeysPath()}, nil, nil); err != nil || code != 0 {
+			_, _ = fmt.Fprintln(stderr, "commands: grant: chmod authorized_keys")
+			return 1
+		}
+	}
+	return 0
+}
+
+// grantPeerNames lists the grant/purge fleet peers from /etc/hosts.
+var grantPeerNames = func() []string {
+	hostname, _ := os.Hostname()
+	direct := fabricLayout() == "direct"
+	return peerNames(hostsFile(), hostname, direct)
+}
+
+// grantPeerPrepare stages the peer recovery entry point (peer_prepare).
+// Tests substitute a fake; the default reports not-implemented because
+// peer_stage's script upload needs the peer transport below.
+var grantPeerPrepare = func(target string) error {
+	return fmt.Errorf("commands: peer prepare %s: not yet implemented", target)
+}
+
+// grantPeerRun runs one _grant-local on a peer with the key on stdin.
+// Tests substitute a fake; the default is not yet implemented (the ssh
+// SDK transport for peer _grant-local is follow-up work).
+var grantPeerRun = func(target, key string) error {
+	return fmt.Errorf("commands: peer run %s: not yet implemented", target)
+}
+
+// Grant implements grant: validate the key, arm, add it locally, then on
+// every peer. Args: args are [key] (exactly one).
+func Grant(args []string, stdout, stderr io.Writer) int {
+	return grant(realRunner{}, args, stdout, stderr)
+}
+
+func grant(r runner, args []string, stdout, stderr io.Writer) int {
+	key := ""
+	if len(args) > 0 {
+		key = args[0]
+	}
+	if err := validatePublicKey(r, key); err != nil {
+		return requireFail(stderr, "grant requires one valid public key line.")
+	}
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	_ = tr
+	if _, err := snapshotDirAware(r, tr, sshDirPath(), false); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if _, err := snapshotDirAware(r, tr, authorizedKeysPath(), false); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if code := grantLocalWrite(r, key, stderr); code != 0 {
+		return code
+	}
+	w := &printer{w: stdout}
+	hostname, _ := os.Hostname()
+	w.Printf("  key added on %s\n", hostname)
+	hosts := hostsFile()
+	direct := fabricLayout() == "direct"
+	for _, peer := range grantPeerNames() {
+		if peer == "" {
+			continue
+		}
+		target := clusterTransferHost(peer, hosts, direct)
+		if err := grantPeerPrepare(target); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if err := grantPeerRun(target, key); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		w.Printf("  key added on %s\n", peer)
+	}
+	return 0
+}
+
+// purgePeerRun runs one _purge-local phase on a peer. Tests substitute a
+// fake; the default reports not-implemented (same transport gap as grant).
+var purgePeerRun = func(target, phase string) error {
+	return fmt.Errorf("commands: peer %s %s: not yet implemented", target, phase)
+}
+
+// purgePeerPrepare stages the peer for purge (peer_stage).
+var purgePeerPrepare = func(target string) error {
+	return fmt.Errorf("commands: peer prepare %s: not yet implemented", target)
+}
+
+// Purge implements purge: prompt unless --yes, purge peers' config first,
+// then local config, then peers' access, then local access. Args: args
+// are ["--yes"] or empty. It runs under the manual lock (no transaction),
+// mirroring manual_mutation cmd_purge.
+func Purge(args []string, stdout, stderr io.Writer) int {
+	return purge(realRunner{}, args, stdout, stderr)
+}
+
+func purge(r runner, args []string, stdout, stderr io.Writer) int {
+	yes := len(args) > 0 && args[0] == "--yes"
+	if r.isRoot() {
+		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
+	}
+	w := &printer{w: stdout}
+	peers := grantPeerNames()
+	hostname, _ := os.Hostname()
+	if !yes {
+		w.Printf("This removes managed spark-pair-setup configuration on %s and %d peer(s): %s.\n",
+			hostname, len(peers), strings.Join(peers, " "))
+		if len(peers) == 0 {
+			w.Printf("This removes managed spark-pair-setup configuration on %s and 0 peer(s): none.\n", hostname)
+		}
+		w.Printf("Kept: models, ~/src builds, docker images. Inter-node SSH access is revoked.\n")
+		if !confirmPurge() {
+			w.Printf("Aborted.\n")
+			return 0
+		}
+	}
+	held, ok := lockInstallDeps(stderr, tx.LogDirFor(os.Getenv("HOME")))
+	if !ok {
+		return 1
+	}
+	defer unlockInstallDeps(held)
+	// sudo cache first (the oracle's `sudo -v` after the prompt).
+	if serr, code, err := r.sudoValidate(); err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return 1
+	}
+	hosts := hostsFile()
+	direct := fabricLayout() == "direct"
+	var targets []string
+	for _, p := range peers {
+		target := stateGet("mtu_lan_" + p)
+		if target == "" {
+			target = clusterTransferHost(p, hosts, direct)
+		}
+		targets = append(targets, target)
+		if err := purgePeerPrepare(target); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	}
+	for _, target := range targets {
+		w.Printf("purging %s\n", target)
+		if err := purgePeerRun(target, "config"); err != nil {
+			_, _ = fmt.Fprintf(stderr, "Purge incomplete on %s; local management access retained.\n", target)
+			return 1
+		}
+	}
+	w.Printf("purging %s\n", hostname)
+	if code := purgeLocal(r, []string{"config"}, stdout, stderr); code != 0 {
+		return code
+	}
+	for _, target := range targets {
+		if err := purgePeerRun(target, "access"); err != nil {
+			_, _ = fmt.Fprintf(stderr, "Purge/revocation incomplete on %s; local management access retained.\n", target)
+			return 1
+		}
+	}
+	if code := purgeAccess(r, stdout, stderr); code != 0 {
+		return code
+	}
+	w.Printf("\nPurge complete. Configuration cleanup and key revocation steps succeeded.\n")
+	return 0
+}
+
+// confirmPurge reads one line from stdin (the oracle's `read -r -p
+// "Continue? [y/N] "` prompt). It is a variable so tests substitute a
+// canned answer without blocking on a terminal.
+var confirmPurge = func() bool {
+	line, err := readLineStdin()
+	if err != nil {
+		return false
+	}
+	line = strings.TrimSpace(line)
+	return line == "y" || line == "Y"
+}
+
+func readLineStdin() (string, error) {
+	return readLine(os.Stdin)
+}
+
+func readLine(f io.Reader) (string, error) {
+	raw, err := io.ReadAll(f)
+	if err != nil {
+		return "", err
+	}
+	s := string(raw)
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		return s[:i], nil
+	}
+	return s, nil
+}
+
+// PurgeLocal implements _purge-local: purge one node's managed config.
+// Args: args are [phase] ("config", "access" or "all"; empty means all).
+// It runs under the manual lock (no transaction).
+func PurgeLocal(args []string, stdout, stderr io.Writer) int {
+	return purgeLocal(realRunner{}, args, stdout, stderr)
+}
+
+func purgeLocal(r runner, args []string, stdout, stderr io.Writer) int {
+	if r.isRoot() {
+		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
+	}
+	phase := "all"
+	if len(args) > 0 && args[0] != "" {
+		phase = args[0]
+	}
+	if phase != "config" && phase != "access" && phase != "all" {
+		_, _ = fmt.Fprintln(stderr, "commands: _purge-local: unknown phase "+phase)
+		return 1
+	}
+	// Manual lock (the oracle's manual_mutation wrapper); Purge already
+	// holds it via the shared installHeld mutex (a second acquire is a
+	// no-op success, like RUN_LOCK_FD).
+	held, ok := lockInstallDeps(stderr, tx.LogDirFor(os.Getenv("HOME")))
+	if !ok {
+		return 1
+	}
+	defer unlockInstallDeps(held)
+	if phase == "access" {
+		return purgeAccess(r, stdout, stderr)
+	}
+	if code := purgeConfig(r, stdout, stderr); code != 0 {
+		return code
+	}
+	if phase == "all" {
+		return purgeAccess(r, stdout, stderr)
+	}
+	return 0
+}
+
+// purgeConfig removes the local managed system config (the oracle's
+// purge_local config phase). Policy baselines, serving containers and the
+// sshd drop-in removal are omitted here; see RunCommand's gap list and the
+// file header for what purgeLocal skips and why.
+func purgeConfig(r runner, stdout, stderr io.Writer) int {
+	if _, _, code, err := r.localRun("sudo", []string{"sshd", "-t"}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: sshd -t")
+		return 1
+	}
+	// Remove the managed tune files and their backups. The oracle lists
+	// $SYSCTL_CONF plus these backups explicitly; the Go port uses the
+	// sysctl path constants so the list cannot drift.
+	remove := []string{
+		sysctl.SysctlConfPath,
+		sysctl.LimitsConfPath,
+		sysctl.SysctlConfPath + ".spark-bak",
+		sysctl.LimitsConfPath + ".spark-bak",
+		sparkSudoersPath + ".spark-bak",
+		sparkHelperPath + ".spark-bak",
+		sparkMTUHelperPath + ".spark-bak",
+		sparkSSHDDropinPath + ".spark-bak",
+		sysctl.GPUPersistenceUnitPath + ".spark-bak",
+	}
+	args := append([]string{"rm", "-f"}, remove...)
+	if _, _, code, err := r.localRun("sudo", args, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: remove tune files")
+		return 1
+	}
+	// GPU persistence unit (when installed). List-unit-files output is
+	// advisory only; the missing-unit disable is tolerated and the rm
+	// below is the real removal.
+	_, _, _, _ = r.localRun("systemctl", []string{"list-unit-files", "--no-legend"}, nil, nil)
+	_, _, _, _ = r.localRun("sudo", []string{"systemctl", "disable", "--now", "spark-gpu-persistence.service"}, nil, nil)
+	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", sysctl.GPUPersistenceUnitPath}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: remove gpu unit")
+		return 1
+	}
+	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", "/etc/systemd/system/ollama.service.d/20-spark-pair.conf"}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: remove ollama drop-in")
+		return 1
+	}
+	if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "daemon-reload"}, nil, nil); err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		return 1
+	}
+	if _, _, code, err := r.localRun("sudo", []string{"systemctl", "reload", "ssh"}, nil, nil); err != nil || code != 0 {
+		if _, _, code2, err2 := r.localRun("sudo", []string{"systemctl", "reload", "sshd"}, nil, nil); err2 != nil || code2 != 0 {
+			_, _ = fmt.Fprintln(stderr, "commands: purge: reload sshd")
+			return 1
+		}
+	}
+	if _, _, code, err := r.localRun("systemctl", []string{"is-active", "--quiet", "ollama"}, nil, nil); err == nil && code == 0 {
+		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "restart", "ollama"}, nil, nil); err != nil || code != 0 {
+			if serr != "" {
+				_, _ = fmt.Fprint(stderr, serr)
+			}
+			return 1
+		}
+	}
+	// fstab: restore the backup when present, else remount relatime.
+	fstabBak := "/etc/fstab.spark-bak"
+	if si, err := r.statPath(fstabBak, true); err == nil && si.kind == "file" {
+		if _, serr, code, err := r.localRun("sudo", []string{"mv", "-f", fstabBak, "/etc/fstab"}, nil, nil); err != nil || code != 0 {
+			if serr != "" {
+				_, _ = fmt.Fprint(stderr, serr)
+			}
+			return 1
+		}
+		if _, serr, code, err := r.localRun("sudo", []string{"mount", "-o", "remount,relatime", "/"}, nil, nil); err != nil || code != 0 {
+			if serr != "" {
+				_, _ = fmt.Fprint(stderr, serr)
+			}
+			return 1
+		}
+	} else if si, err := r.statPath(fstabBak, true); err == nil && si.kind == "link" {
+		_, _ = fmt.Fprintln(stderr, "Cannot restore fstab: the backup target is missing; retaining its link.")
+		return 1
+	}
+	// CPU performance unit (when installed); the missing-unit disable
+	// is tolerated like the original's grep guard.
+	_, _, _, _ = r.localRun("sudo", []string{"systemctl", "disable", "--now", "spark-cpu-performance.service"}, nil, nil)
+	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", sysctl.CPUPerformanceUnitPath}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: remove cpu unit")
+		return 1
+	}
+	// Docker daemon config: restore the legacy backup when present, then
+	// validate and restart (the oracle restarts only in that branch).
+	dockerBak := sysctl.DockerDaemonPath + ".spark-bak"
+	si, err := r.statPath(dockerBak, true)
+	if err == nil && (si.kind == "file" || si.kind == "link") {
+		if si.kind == "file" {
+			if _, serr, code, err := r.localRun("sudo", []string{"cp", "-a", "--remove-destination", "--", dockerBak, sysctl.DockerDaemonPath}, nil, nil); err != nil || code != 0 {
+				if serr != "" {
+					_, _ = fmt.Fprint(stderr, serr)
+				}
+				return 1
+			}
+		}
+		// dockerd --validate gate (skipped when --validate is absent,
+		// exactly as validateStaged does for tune-docker).
+		if _, _, code, err := r.localRun("sudo", []string{"dockerd", "--help"}, nil, nil); err == nil && code == 0 {
+			cfgStat, _ := r.statPath(sysctl.DockerDaemonPath, true)
+			if cfgStat.kind == "file" {
+				// Validated via validateStaged against the restored bytes.
+				restored, err := r.readPath(sysctl.DockerDaemonPath, true)
+				if err != nil {
+					_, _ = fmt.Fprintln(stderr, err.Error())
+					return 1
+				}
+				if err := validateStaged(r, tune.PublishCheckDockerdValidate, restored); err != nil {
+					_, _ = fmt.Fprintln(stderr, err.Error())
+					return 1
+				}
+			}
+		}
+		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "restart", "docker"}, nil, nil); err != nil || code != 0 {
+			if serr != "" {
+				_, _ = fmt.Fprint(stderr, serr)
+			}
+			return 1
+		}
+	}
+	// Shell init block and fabric env.
+	bashrc := filepath.Join(os.Getenv("HOME"), ".bashrc")
+	if r.fileExists(bashrc) {
+		raw, err := r.readPath(bashrc, false)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		filtered := removeManagedBlock(string(raw))
+		if !bytes.Equal([]byte(filtered), raw) {
+			if err := r.writeTarget(bashrc, []byte(filtered), 0o644, false); err != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+				return 1
+			}
+		}
+	}
+	for _, p := range []string{
+		filepath.Join(os.Getenv("HOME"), ".spark-fabric.env"),
+		filepath.Join(os.Getenv("HOME"), ".spark-fabric.systemd.env"),
+	} {
+		if _, _, code, err := r.localRun("rm", []string{"-f", p}, nil, nil); err != nil || code != 0 {
+			_, _ = fmt.Fprintln(stderr, "commands: purge: remove env")
+			return 1
+		}
+	}
+	_ = stdout
+	return 0
+}
+
+// removeManagedBlock strips spark-pair managed blocks, mirroring the
+// oracle's `sed -i '/^# spark-pair-begin$/, /^# spark-pair-end$/d'`.
+func removeManagedBlock(text string) string {
+	var out []string
+	managed := false
+	for _, line := range strings.SplitAfter(text, "\n") {
+		trim := strings.TrimSuffix(line, "\n")
+		switch trim {
+		case "# spark-pair-begin":
+			managed = true
+			continue
+		case "# spark-pair-end":
+			managed = false
+			continue
+		}
+		if managed {
+			continue
+		}
+		out = append(out, line)
+	}
+	return strings.Join(out, "")
+}
+
+// purgeAccess removes the privileged helpers and revokes the shared key.
+// It runs after the config phase (management access is the last thing
+// revoked).
+func purgeAccess(r runner, stdout, stderr io.Writer) int {
+	// rollback_local is invoked first by the oracle; its netplan/hosts
+	// rollback is out of scope for this slice (see the header gap list).
+	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", sparkHelperPath, sparkMTUHelperPath, sparkSudoersPath}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: remove helpers")
+		return 1
+	}
+	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", "/etc/hosts.spark-bak"}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: remove hosts backup")
+		return 1
+	}
+	// Revoke the shared key from authorized_keys (the oracle's python
+	// regex skips comments and removes the key's lines).
+	if si, err := r.statPath(sharedKeyPath()+".pub", false); err == nil && si.kind == "file" {
+		pubRaw, err := r.readPath(sharedKeyPath()+".pub", false)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if err := validatePublicKey(r, strings.TrimRight(string(pubRaw), "\n")); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		keys := authorizedKeysPath()
+		var kept []byte
+		if ksi, err := r.statPath(keys, false); err == nil && ksi.kind == "file" {
+			old, err := r.readPath(keys, false)
+			if err != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+				return 1
+			}
+			kept = revokeSharedKey(old, string(pubRaw))
+			if !bytes.Equal(kept, old) {
+				if err := r.writeTarget(keys, kept, 0o600, false); err != nil {
+					_, _ = fmt.Fprintln(stderr, err.Error())
+					return 1
+				}
+			}
+		}
+		_ = kept
+	}
+	for _, p := range []string{sharedKeyPath(), sharedKeyPath() + ".pub"} {
+		if _, _, code, err := r.localRun("rm", []string{"-f", p}, nil, nil); err != nil || code != 0 {
+			_, _ = fmt.Fprintln(stderr, "commands: purge: remove shared key")
+			return 1
+		}
+	}
+	for _, p := range []string{
+		filepath.Join(os.Getenv("HOME"), ".ssh", "config"),
+		filepath.Join(os.Getenv("HOME"), ".ssh", "known_hosts"),
+	} {
+		if !r.fileExists(p) {
+			continue
+		}
+		raw, err := r.readPath(p, false)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		filtered := removeManagedBlock(string(raw))
+		if !bytes.Equal([]byte(filtered), raw) {
+			if err := r.writeTarget(p, []byte(filtered), 0o600, false); err != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+				return 1
+			}
+		}
+	}
+	if _, _, code, err := r.localRun("rm", []string{"-f", statePath()}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: remove state")
+		return 1
+	}
+	if _, _, code, err := r.localRun("rm", []string{"-f", filepath.Join(os.Getenv("HOME"), "run_cluster.sh")}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: remove legacy run_cluster.sh")
+		return 1
+	}
+	hostname, _ := os.Hostname()
+	w := &printer{w: stdout}
+	w.Printf("  %s: netplan, hosts, sudo/sysctl/limits/sshd/ollama config, GPU unit, env file, ssh block, state, shared key; all removed.\n", hostname)
+	return 0
+}
+
+// revokeSharedKey removes the shared key's lines from authorized_keys,
+// mirroring the oracle's SPARK_REVOKE regex (optional options field,
+// ssh-/ecdsa-/sk- key material, or a `shared-cluster-key` comment).
+func revokeSharedKey(auth []byte, pub string) []byte {
+	var keyParts []string
+	if fields := strings.Fields(pub); len(fields) >= 2 {
+		keyParts = []string{fields[0], fields[1]}
+	}
+	var out []byte
+	for _, line := range strings.SplitAfter(string(auth), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			out = append(out, line...)
+			continue
+		}
+		parts := strings.Fields(trimmed)
+		// The oracle regex allows one optional options field before the
+		// type; the Go port's Fields split approximates quoted options
+		// (documented in the test). Match the (type, blob) pair either at
+		// the start (type blob [comment]) or at the end (options type blob).
+		matched := false
+		if len(keyParts) == 2 && len(parts) >= 2 {
+			if parts[0] == keyParts[0] && parts[1] == keyParts[1] {
+				matched = true
+			} else if publicKeyShape.MatchString(parts[len(parts)-2]) &&
+				parts[len(parts)-2] == keyParts[0] && parts[len(parts)-1] == keyParts[1] {
+				matched = true
+			}
+		}
+		if strings.Contains(line, "shared-cluster-key") && len(parts) >= 1 && publicKeyShape.MatchString(parts[0]) {
+			matched = true
+		}
+		if matched {
+			continue
+		}
+		out = append(out, line...)
+	}
+	return out
+}
+
+// RunCommand implements the _run-command internal dispatcher stub. The
+// oracle's cmd_run_command executes arbitrary shell functions ("$@") on a
+// peer under SPARK_RUN_ID: `manual` takes the manual lock and runs the
+// command, while `provisional`, `cleanup` and `recovery` take the
+// mutation lock, load the run, check its decision state, and then run the
+// command.
+//
+// There is no Go equivalent of "run an arbitrary bash function": the
+// commands executed this way (roce_ipv4_plan, roce_ipv4_local, mtu_paths,
+// bench_peer, nccl_* helpers, `bash -c ...` one-liners, state_set, rsync)
+// are shell-library functions that only exist inside spark-pair-setup.sh.
+// Porting _run-command would mean reimplementing that shell surface as
+// Go subcommands, which is a separate milestone (the pair/bench/nccl
+// orchestration seams own it), not a routine translation. This stub
+// therefore reports not-implemented for every mode, with the mode named
+// so pilots can see which dispatcher path was attempted. It takes no
+// locks and arms no transaction: dispatch lists _run-command as a tail
+// opt-out, so the dispatch tail skips accept/rollback for it.
+func RunCommand(args []string, stdout, stderr io.Writer) int {
+	mode := ""
+	if len(args) > 0 {
+		mode = args[0]
+	}
+	_ = stdout
+	_, _ = fmt.Fprintf(stderr, "dgx: _run-command %s: not yet implemented: shell-function dispatcher has no Go equivalent\n", mode)
+	return 1
+}

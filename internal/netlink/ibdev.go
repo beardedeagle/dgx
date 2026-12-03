@@ -25,6 +25,44 @@ import (
 	"github.com/beardedeagle/dgx/internal/fabric"
 )
 
+// lessName and caseRank compare interface names the same way `sort`
+// orders them under the original implementation's en_US locale:
+// case-insensitive first, then a lowercase-first case tie-break (so
+// "enp1..." precedes "enP2..." — byte order reverses them, putting 'P'
+// first). Digits and punctuation can never differ at a tie-break position
+// (case-folding would already have compared them equal), so they keep byte
+// order.
+//
+// These are byte-identical replicas of fabric.lessName/fabric.caseRank.
+// They live here instead of importing fabric (unexported there) so this
+// package can sort ParsedIfaces without touching fabric.go; any drift
+// between the two breaks detect_ifaces ordering and must be caught by the
+// equivalence test against fabric.ParseIdev2Netdev in this package.
+func lessName(a, b string) bool {
+	la, lb := strings.ToLower(a), strings.ToLower(b)
+	if la != lb {
+		return la < lb
+	}
+	for i := 0; i < len(a) && i < len(b); i++ {
+		if a[i] == b[i] {
+			continue
+		}
+		return caseRank(a[i]) < caseRank(b[i])
+	}
+	return len(a) < len(b)
+}
+
+func caseRank(c byte) int {
+	switch {
+	case c >= 'a' && c <= 'z':
+		return int(c-'a')*2 + 0
+	case c >= 'A' && c <= 'Z':
+		return int(c-'A')*2 + 1
+	default:
+		return int(c)
+	}
+}
+
 // Scan reads <root>/class/net (default /sys) and returns the Up HCA
 // mapping as fabric.ParsedIfaces: Ifaces (netdev) and Devs (ibdev) sorted
 // with the replica en_US comparator, Links in /sys/class/net readdir

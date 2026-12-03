@@ -94,6 +94,46 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		return commands.Check(argv[1:], stdout, stderr)
 	case "install-deps":
 		return commands.InstallDeps(argv[1:], stdout, stderr)
+	case "pair":
+		return commands.Pair(argv[1:], stdout, stderr)
+	case "self":
+		return commands.Self(argv[1:], stdout, stderr)
+	case "grant":
+		return commands.Grant(argv[1:], stdout, stderr)
+	case "_grant-local":
+		return commands.GrantLocal(os.Stdin, stdout, stderr)
+	case "_state-publish":
+		return commands.StatePublish(argv[1:], os.Stdin, stdout, stderr)
+	case "_run-command":
+		return commands.RunCommand(argv[1:], stdout, stderr)
+	case "bench":
+		return commands.Bench(argv[1:], stdout, stderr)
+	case "autotune":
+		return commands.Autotune(stdout, stderr)
+	case "build-nccl":
+		return commands.BuildNCCL(argv[1:], stdout, stderr)
+	case "test-nccl":
+		return commands.TestNCCL(argv[1:], stdout, stderr)
+	case "tune-nccl":
+		return commands.TuneNCCL(argv[1:], stdout, stderr)
+	case "clean-nccl":
+		return commands.CleanNCCL(argv[1:], stdout, stderr)
+	case "setup-vllm":
+		return commands.SetupVLLM(argv[1:], stdout, stderr)
+	case "vllm-up":
+		return commands.VLLMUp(argv[1:], stdout, stderr)
+	case "vllm-down":
+		return commands.VLLMDown(stdout, stderr)
+	case "sglang-up":
+		return commands.SGLangUp(argv[1:], stdout, stderr)
+	case "sglang-down":
+		return commands.SGLangDown(stdout, stderr)
+	case "purge":
+		return commands.Purge(argv[1:], stdout, stderr)
+	case "_purge-local":
+		return commands.PurgeLocal(argv[1:], stdout, stderr)
+	case "mac":
+		return commands.Mac(argv, stdout, stderr)
 	case "tune-sysctl":
 		return commands.TuneSysctl(stdout, stderr)
 	case "tune-limits":
@@ -110,6 +150,12 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		return commands.TuneFstab(stdout, stderr)
 	case "roce-ipv4-only":
 		return commands.RoCEIPv4Only(stdout, stderr)
+	case "harden-sudo":
+		return commands.HardenSudo(stdout, stderr)
+	case "harden-sshd":
+		return commands.HardenSSHD(stdout, stderr)
+	case "tune-docker":
+		return commands.TuneDocker(stdout, stderr)
 	case "_restore-snapshot":
 		return commands.RestoreSnapshot(argv[1:], stderr)
 	}

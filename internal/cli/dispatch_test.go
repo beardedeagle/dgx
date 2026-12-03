@@ -70,15 +70,11 @@ func TestNoArgumentsMirrorsCatchAll(t *testing.T) {
 }
 
 func TestCommandsReportNotImplemented(t *testing.T) {
-	for _, cmd := range []string{"pair", "self", "grant", "bench",
-		"autotune", "build-nccl", "test-nccl", "tune-nccl", "clean-nccl",
-		"tune-inference", "purge", "setup-vllm", "vllm-up", "vllm-down",
-		"sglang-up", "sglang-down", "tune-docker",
-		"harden-sudo", "harden-sshd", "sync-models",
-		"mac", "_run-command", "_client-serve", "_refresh-env",
+	for _, cmd := range []string{
+		"tune-inference", "sync-models",
+		"_client-serve", "_refresh-env",
 		"_register-existing", "_verify-existing", "_prepare-peer", "_prepare-commit",
-		"_commit-local", "_state-publish", "_grant-local", "_trust-local",
-		"_check-pair-network", "_purge-local", "_docker-group"} {
+		"_commit-local", "_trust-local", "_check-pair-network", "_docker-group"} {
 		code, stdout, stderr := run(cmd)
 		if code != 1 {
 			t.Errorf("%s: exit code = %d, want 1", cmd, code)
