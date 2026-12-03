@@ -13,8 +13,18 @@ import (
 )
 
 // Unit tests for tune-gpu, tune-oom and tune-cpu against fakeRunner (plus a
-// governor-reading wrapper for CPU) and a fresh HOME. No test executes a
-// real binary or touches a real config path.
+// governor-reading wrapper for CPU) and a fresh HOME. Service capture runs
+// through the newCapturer seam with a fake client that returns the same
+// verdicts the old fake runner's systemctl mocks served (not-found /
+// inactive). No test executes a real binary or touches a real config path.
+
+func init() {
+	newCapturer = func() (capturer, error) {
+		return fakeCapturer{capture: func(unit string) (string, string, error) {
+			return "not-found", "inactive", nil
+		}}, nil
+	}
+}
 
 func runTuneGPU(t *testing.T, f *fakeRunner) (code int, out, serr, runDir string) {
 	t.Helper()
@@ -194,21 +204,20 @@ func TestTuneGPUHappy(t *testing.T) {
 	if w.Mode != 0o644 || !w.Elevated {
 		t.Errorf("write mode = %o elevated = %v, want 644 true (absent file)", w.Mode, w.Elevated)
 	}
-	// Call order: pre-query, service capture, sudo execs, post-query.
+	// Call order: pre-query, sudo execs, post-query. Service capture
+	// runs via D-Bus (newCapturer fake in TestCaptureServiceVersions).
 	calls := f.calls
-	if len(calls) != 7 {
-		t.Fatalf("calls = %d (%v), want 7", len(calls), calls)
+	if len(calls) != 5 {
+		t.Fatalf("calls = %d (%v), want 5", len(calls), calls)
 	}
 	if calls[0].Name != "nvidia-smi" {
 		t.Errorf("call 0 = %s, want pre-query nvidia-smi", calls[0].Name)
 	}
-	assertArgv(t, f, "systemctl", 0, "is-enabled", "spark-gpu-persistence.service")
-	assertArgv(t, f, "systemctl", 1, "is-active", "spark-gpu-persistence.service")
 	assertArgv(t, f, "sudo", 0, "systemctl", "daemon-reload")
 	assertArgv(t, f, "sudo", 1, "systemctl", "enable", "spark-gpu-persistence.service")
 	assertArgv(t, f, "sudo", 2, "systemctl", "restart", "spark-gpu-persistence.service")
-	if calls[6].Name != "nvidia-smi" {
-		t.Errorf("call 6 = %s, want post-query nvidia-smi", calls[6].Name)
+	if calls[4].Name != "nvidia-smi" {
+		t.Errorf("call 4 = %s, want post-query nvidia-smi", calls[4].Name)
 	}
 	// Journal order: device inverse, service inverse, file inverse.
 	journal := readJournalFile(t, runDir)
@@ -418,17 +427,13 @@ func TestTuneOOMHappy(t *testing.T) {
 			t.Errorf("unexpected apt call with earlyoom present: %v", c.Args)
 		}
 	}
-	assertArgv(t, f, "systemctl", 0, "is-enabled", "earlyoom.service")
-	assertArgv(t, f, "systemctl", 1, "is-active", "earlyoom.service")
-	assertArgv(t, f, "systemctl", 2, "is-enabled", "systemd-oomd.service")
-	assertArgv(t, f, "systemctl", 3, "is-active", "systemd-oomd.service")
-	assertArgv(t, f, "systemctl", 4, "is-enabled", "systemd-oomd.socket")
-	assertArgv(t, f, "systemctl", 5, "is-active", "systemd-oomd.socket")
+	// Service capture runs via D-Bus (newCapturer fake); the sudo execs
+	// follow immediately after.
 	assertArgv(t, f, "sudo", 0, "mkdir", "-p", tune.EarlyoomDropInDir)
 	assertArgv(t, f, "sudo", 1, "systemctl", "daemon-reload")
 	assertArgv(t, f, "sudo", 2, "systemctl", "enable", "earlyoom")
 	assertArgv(t, f, "sudo", 3, "systemctl", "restart", "earlyoom")
-	assertArgv(t, f, "systemctl", 6, "is-active", "--quiet", "earlyoom")
+	assertArgv(t, f, "systemctl", 0, "is-active", "--quiet", "earlyoom")
 	// Journal: three service inverses then three file inverses in plan order.
 	journal := readJournalFile(t, runDir)
 	if n := strings.Count(journal, "restore_service"); n != 3 {
@@ -601,8 +606,6 @@ func TestTuneCPUHappy(t *testing.T) {
 	if f.writes[0].Mode != 0o644 || !f.writes[0].Elevated {
 		t.Errorf("write mode = %o elevated = %v, want 644 true", f.writes[0].Mode, f.writes[0].Elevated)
 	}
-	assertArgv(t, f.fakeRunner, "systemctl", 0, "is-enabled", "spark-cpu-performance.service")
-	assertArgv(t, f.fakeRunner, "systemctl", 1, "is-active", "spark-cpu-performance.service")
 	assertArgv(t, f.fakeRunner, "sudo", 0, "systemctl", "daemon-reload")
 	assertArgv(t, f.fakeRunner, "sudo", 1, "systemctl", "enable", "spark-cpu-performance.service")
 	assertArgv(t, f.fakeRunner, "sudo", 2, "systemctl", "restart", "spark-cpu-performance.service")
@@ -696,6 +699,24 @@ func TestTuneCPURoot(t *testing.T) {
 	}
 }
 
+// swapNewCapturer overrides newCapturer with a fake client for one test.
+func swapNewCapturer(t *testing.T, capture func(unit string) (string, string, error)) {
+	t.Helper()
+	old := newCapturer
+	newCapturer = func() (capturer, error) {
+		return fakeCapturer{capture: capture}, nil
+	}
+	t.Cleanup(func() { newCapturer = old })
+}
+
+// fakeCapturer is the test double for captureService.
+type fakeCapturer struct {
+	capture func(unit string) (string, string, error)
+}
+
+func (f fakeCapturer) Capture(unit string) (string, string, error) { return f.capture(unit) }
+func (f fakeCapturer) Release() error                              { return nil }
+
 func TestCaptureServiceVersions(t *testing.T) {
 	// not-found tolerance through the shared helper directly.
 	newTx := func(t *testing.T) *tx.Tx {
@@ -704,22 +725,11 @@ func TestCaptureServiceVersions(t *testing.T) {
 		}
 		return armTempTx(t)
 	}
+	swapNewCapturer(t, func(unit string) (string, string, error) {
+		return "not-found", "inactive", nil
+	})
 	tr := newTx(t)
-	f := &fakeRunner{
-		runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-			if name != "systemctl" || len(args) != 2 {
-				return "", "", 0, nil
-			}
-			switch args[0] {
-			case "is-enabled":
-				return "not-found\n", "", 1, nil
-			case "is-active":
-				return "inactive\n", "", 3, nil
-			}
-			return "", "", 0, nil
-		},
-	}
-	enabled, active, err := captureService(f, tr, "systemd-oomd.service")
+	enabled, active, err := captureService(tr, "systemd-oomd.service")
 	if err != nil || enabled != "not-found" || active != "inactive" {
 		t.Fatalf("capture = %q %q err %v", enabled, active, err)
 	}
@@ -728,13 +738,11 @@ func TestCaptureServiceVersions(t *testing.T) {
 	}
 
 	// Empty output on failure: error, nothing journaled.
+	swapNewCapturer(t, func(unit string) (string, string, error) {
+		return "", "", nil
+	})
 	tr2 := newTx(t)
-	f2 := &fakeRunner{
-		runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-			return "", "", 1, nil
-		},
-	}
-	if _, _, err := captureService(f2, tr2, "earlyoom.service"); err == nil {
+	if _, _, err := captureService(tr2, "earlyoom.service"); err == nil {
 		t.Fatal("empty-output capture succeeded, want error")
 	}
 	if _, err := os.Stat(filepath.Join(tr2.RunDir, "journal")); !os.IsNotExist(err) {
@@ -742,16 +750,11 @@ func TestCaptureServiceVersions(t *testing.T) {
 	}
 
 	// Unparseable verdict: allowlist error, nothing journaled.
+	swapNewCapturer(t, func(unit string) (string, string, error) {
+		return "garbage", "active", nil
+	})
 	tr3 := newTx(t)
-	f3 := &fakeRunner{
-		runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-			if len(args) == 2 && args[0] == "is-enabled" {
-				return "garbage\n", "", 0, nil
-			}
-			return "active\n", "", 0, nil
-		},
-	}
-	if _, _, err := captureService(f3, tr3, "earlyoom.service"); err == nil {
+	if _, _, err := captureService(tr3, "earlyoom.service"); err == nil {
 		t.Fatal("garbage verdict capture succeeded, want error")
 	}
 	if _, err := os.Stat(filepath.Join(tr3.RunDir, "journal")); !os.IsNotExist(err) {

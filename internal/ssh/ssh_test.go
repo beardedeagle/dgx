@@ -1,9 +1,11 @@
 package ssh
 
 import (
+	"bytes"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBaseArgsWithoutIdentity(t *testing.T) {
@@ -346,5 +348,230 @@ func TestShellQuoteInvalidUTF8(t *testing.T) {
 func TestShellQuoteNUL(t *testing.T) {
 	if _, err := shellQuote("a\x00b"); err == nil {
 		t.Error("shellQuote with NUL = nil error, want rejection")
+	}
+}
+
+func TestConfigFromArgsBaseWithoutIdentity(t *testing.T) {
+	base, err := BaseArgs("", false)
+	if err != nil {
+		t.Fatalf("BaseArgs: %v", err)
+	}
+	cfg, err := ConfigFromArgs(append(base, "sync-spark-1", "hostname"))
+	if err != nil {
+		t.Fatalf("ConfigFromArgs: %v", err)
+	}
+	if cfg.User != "" || cfg.Host != "sync-spark-1" || cfg.Port != 22 {
+		t.Errorf("dest = %q@%q:%d, want \"\"@\"sync-spark-1\":22", cfg.User, cfg.Host, cfg.Port)
+	}
+	if len(cfg.IdentityFiles) != 0 {
+		t.Errorf("IdentityFiles = %q, want empty", cfg.IdentityFiles)
+	}
+	if cfg.StrictHostKeyChecking != "yes" || !cfg.BatchMode {
+		t.Errorf("Strict=%q Batch=%v, want yes/true", cfg.StrictHostKeyChecking, cfg.BatchMode)
+	}
+	if cfg.ConnectTimeout != 8*time.Second || cfg.ServerAliveInterval != 5*time.Second || cfg.ServerAliveCountMax != 3 {
+		t.Errorf("timeouts = %v/%v/%d, want 8s/5s/3", cfg.ConnectTimeout, cfg.ServerAliveInterval, cfg.ServerAliveCountMax)
+	}
+	if cfg.ControlMaster || cfg.ControlPersist || cfg.Background || cfg.NoCommand {
+		t.Errorf("mux flags = %+v, want all false", cfg)
+	}
+	if !reflect.DeepEqual(cfg.RemoteCommand, []string{"hostname"}) {
+		t.Errorf("RemoteCommand = %q, want [hostname]", cfg.RemoteCommand)
+	}
+}
+
+func TestConfigFromArgsBaseWithIdentity(t *testing.T) {
+	base, err := BaseArgs("/home/spark/.ssh/id_ed25519_shared", true)
+	if err != nil {
+		t.Fatalf("BaseArgs: %v", err)
+	}
+	cfg, err := ConfigFromArgs(append(base, "spark@peer-1", "hostname"))
+	if err != nil {
+		t.Fatalf("ConfigFromArgs: %v", err)
+	}
+	if cfg.User != "spark" || cfg.Host != "peer-1" {
+		t.Errorf("dest = %q@%q, want spark@peer-1", cfg.User, cfg.Host)
+	}
+	if !reflect.DeepEqual(cfg.IdentityFiles, []string{"/home/spark/.ssh/id_ed25519_shared"}) {
+		t.Errorf("IdentityFiles = %q, want the -i path", cfg.IdentityFiles)
+	}
+}
+
+func TestConfigFromArgsConnect(t *testing.T) {
+	args, err := ConnectArgs("yes", "/tmp/spark-ssh.ABC/control")
+	if err != nil {
+		t.Fatalf("ConnectArgs: %v", err)
+	}
+	cfg, err := ConfigFromArgs(append(args, "spark@peer-1"))
+	if err != nil {
+		t.Fatalf("ConfigFromArgs: %v", err)
+	}
+	if !cfg.ControlMaster || !cfg.ControlPersist || cfg.ControlPersistDuration != 0 {
+		t.Errorf("master/persist = %v/%v/%v, want true/true/0", cfg.ControlMaster, cfg.ControlPersist, cfg.ControlPersistDuration)
+	}
+	if cfg.ControlSocketPath != "/tmp/spark-ssh.ABC/control" {
+		t.Errorf("ControlSocketPath = %q, want /tmp/spark-ssh.ABC/control", cfg.ControlSocketPath)
+	}
+	if !cfg.NoCommand || !cfg.Background {
+		t.Errorf("N/f = %v/%v, want true/true (from -MNf)", cfg.NoCommand, cfg.Background)
+	}
+	if cfg.StrictHostKeyChecking != "yes" || cfg.BatchMode {
+		t.Errorf("Strict/Batch = %q/%v, want yes/false (ConnectArgs sets no BatchMode)", cfg.StrictHostKeyChecking, cfg.BatchMode)
+	}
+	if len(cfg.RemoteCommand) != 0 {
+		t.Errorf("RemoteCommand = %q, want empty for master", cfg.RemoteCommand)
+	}
+	args2, err := ConnectArgs("accept-new", "/tmp/spark-ssh.XYZ/control")
+	if err != nil {
+		t.Fatalf("ConnectArgs accept-new: %v", err)
+	}
+	cfg2, err := ConfigFromArgs(append(args2, "peer-1"))
+	if err != nil {
+		t.Fatalf("ConfigFromArgs accept-new: %v", err)
+	}
+	if cfg2.StrictHostKeyChecking != "accept-new" {
+		t.Errorf("Strict = %q, want accept-new", cfg2.StrictHostKeyChecking)
+	}
+}
+
+func TestConfigFromArgsCallers(t *testing.T) {
+	// check.go style: explicit user, ConnectTimeout=5, no StrictHostKeyChecking.
+	checkCfg, err := ConfigFromArgs([]string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=5", "spark@peer", "hostname"})
+	if err != nil {
+		t.Fatalf("check style: %v", err)
+	}
+	if checkCfg.ConnectTimeout != 5*time.Second || checkCfg.StrictHostKeyChecking != "" {
+		t.Errorf("check timeout/strict = %v/%q, want 5s/empty", checkCfg.ConnectTimeout, checkCfg.StrictHostKeyChecking)
+	}
+	if !reflect.DeepEqual(checkCfg.RemoteCommand, []string{"hostname"}) {
+		t.Errorf("check RemoteCommand = %q, want [hostname]", checkCfg.RemoteCommand)
+	}
+	// doctor_peers.go style: bash -s probe keeps both words.
+	doctorCfg, err := ConfigFromArgs([]string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=8", "spark@target", "bash", "-s"})
+	if err != nil {
+		t.Fatalf("doctor style: %v", err)
+	}
+	if !reflect.DeepEqual(doctorCfg.RemoteCommand, []string{"bash", "-s"}) {
+		t.Errorf("doctor RemoteCommand = %q, want [bash -s]", doctorCfg.RemoteCommand)
+	}
+	if doctorCfg.User != "spark" || doctorCfg.Host != "target" {
+		t.Errorf("doctor dest = %q@%q, want spark@target", doctorCfg.User, doctorCfg.Host)
+	}
+}
+
+func TestConfigFromArgsPortAndUser(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		port int
+	}{
+		{"separate -p", []string{"-p", "2222", "user@host", "hostname"}, 2222},
+		{"attached -p", []string{"-p2222", "user@host", "hostname"}, 2222},
+		{"-o Port", []string{"-o", "Port=2223", "user@host", "hostname"}, 2223},
+		{"attached -o", []string{"-oPort=2224", "user@host", "hostname"}, 2224},
+	} {
+		cfg, err := ConfigFromArgs(tc.args)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if cfg.Port != tc.port {
+			t.Errorf("%s: Port = %d, want %d", tc.name, cfg.Port, tc.port)
+		}
+	}
+	cfg, err := ConfigFromArgs([]string{"-l", "alice", "host", "hostname"})
+	if err != nil {
+		t.Fatalf("-l: %v", err)
+	}
+	if cfg.User != "alice" || cfg.Host != "host" {
+		t.Errorf("-l dest = %q@%q, want alice@host", cfg.User, cfg.Host)
+	}
+}
+
+func TestConfigFromArgsRemoteDashWords(t *testing.T) {
+	// Words after the destination are remote words even with a
+	// leading dash; they are never options.
+	cfg, err := ConfigFromArgs([]string{"peer", "bash", "-c", "echo hi"})
+	if err != nil {
+		t.Fatalf("ConfigFromArgs: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.RemoteCommand, []string{"bash", "-c", "echo hi"}) {
+		t.Errorf("RemoteCommand = %q, want [bash -c echo hi]", cfg.RemoteCommand)
+	}
+	cfg2, err := ConfigFromArgs([]string{"--", "-badhost", "hostname"})
+	if err != nil {
+		t.Fatalf("ConfigFromArgs --: %v", err)
+	}
+	if cfg2.Host != "-badhost" || !reflect.DeepEqual(cfg2.RemoteCommand, []string{"hostname"}) {
+		t.Errorf("-- dest = %q remote=%q, want -badhost/[hostname]", cfg2.Host, cfg2.RemoteCommand)
+	}
+}
+
+func TestConfigFromArgsErrors(t *testing.T) {
+	connect, err := ConnectArgs("yes", "/tmp/c")
+	if err != nil {
+		t.Fatalf("ConnectArgs: %v", err)
+	}
+	cases := [][]string{
+		nil,
+		{},
+		{"-o", "BatchMode=yes"},
+		connect,
+		{"-o", "UnknownOpt=1", "host", "cmd"},
+		{"-z", "host", "cmd"},
+		{"-o", "BatchMode", "host", "cmd"},
+		{"-o"},
+		{"-i"},
+		{"-p", "abc", "host", "cmd"},
+		{"-p", "70000", "host", "cmd"},
+		{"-i", "", "host", "cmd"},
+		{"@host", "cmd"},
+		{"user@", "cmd"},
+		{"\x00"},
+		{"-o", "StrictHostKeyChecking=maybe", "host", "cmd"},
+		{"-o", "ConnectTimeout=-1", "host", "cmd"},
+		{"-o", "BatchMode=maybe", "host", "cmd"},
+	}
+	for _, args := range cases {
+		if _, err := ConfigFromArgs(args); err == nil {
+			t.Errorf("ConfigFromArgs(%q) = nil error, want rejection", args)
+		} else if !strings.HasPrefix(err.Error(), "ssh: parse args: ") {
+			t.Errorf("ConfigFromArgs(%q) error = %v, want ssh: parse args: prefix", args, err)
+		}
+	}
+}
+
+func TestRunParseErrorKeepsRunPrefix(t *testing.T) {
+	var stdout, stderr bytes.Buffer
+	code, err := Run([]string{"-o", "UnknownOpt=1", "host", "cmd"}, nil, &stdout, &stderr)
+	if err == nil {
+		t.Fatal("Run unknown option = nil error, want rejection")
+	}
+	if !strings.HasPrefix(err.Error(), "ssh: run: ") {
+		t.Errorf("Run error = %v, want ssh: run: prefix", err)
+	}
+	if code == 0 {
+		t.Error("Run unknown option exit 0, want non-zero")
+	}
+}
+
+func TestRunWithConfigHostname(t *testing.T) {
+	base, err := BaseArgs("", false)
+	if err != nil {
+		t.Fatalf("BaseArgs: %v", err)
+	}
+	cfg, err := ConfigFromArgs(append(base, "sync-spark-1", "hostname"))
+	if err != nil {
+		t.Fatalf("ConfigFromArgs: %v", err)
+	}
+	var stdout, stderr bytes.Buffer
+	code, err := RunWithConfig(cfg, nil, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("RunWithConfig hostname: %v", err)
+	}
+	if code != 0 {
+		t.Fatalf("RunWithConfig hostname: exit %d, want 0 (stderr: %s)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "spark-1") {
+		t.Errorf("RunWithConfig hostname stdout = %q, want substring spark-1", stdout.String())
 	}
 }
