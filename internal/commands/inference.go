@@ -143,7 +143,7 @@ const llamaCppBlock = "\n" +
 // value (127.0.0.1:11434 loopback, or 0.0.0.0:11434 with --lan).
 func ollamaDropInContent(host string) []byte {
 	var b strings.Builder
-	b.WriteString("# Installed by spark-pair-setup tune-inference. Remove file + daemon-reload + restart to undo.\n")
+	b.WriteString("# Installed by dgx tune-inference. Remove file + daemon-reload + restart to undo.\n")
 	b.WriteString("[Service]\n")
 	b.WriteString("Environment=\"OLLAMA_FLASH_ATTENTION=1\"\n")
 	b.WriteString("Environment=\"OLLAMA_KV_CACHE_TYPE=q8_0\"\n")

@@ -902,27 +902,6 @@ func PlanPeerConnect(alias, trust, controlPath string) (PeerPlan, error) {
 	return PeerPlan{Alias: alias, ControlPath: controlPath, Trust: trust, ConnectArgs: args}, nil
 }
 
-// PlanPeerRun builds the peer_run remote command (RUN_ID plus BASE plus the
-// peer script plus quoted arguments).
-func PlanPeerRun(runID, base, scriptPath string, args ...string) (string, error) {
-	return sshkit.RunCommand(runID, base, scriptPath, args...)
-}
-
-// PlanPeerRollback builds the rollback_peer remote command.
-func PlanPeerRollback(scriptPath, runID string) (string, error) {
-	return sshkit.RollbackPeerCommand(scriptPath, runID)
-}
-
-// PlanPeerRsync builds the peer_rsync_path remote command.
-func PlanPeerRsync(runID, scriptPath string) (string, error) {
-	return sshkit.RsyncPath(runID, scriptPath)
-}
-
-// PlanPeerStage builds the peer_stage staging command for a peer log dir.
-func PlanPeerStage(dir string) (string, error) {
-	return sshkit.StageSetupCommand(dir)
-}
-
 // RollbackPlan is the first-stage removal selector, mirroring
 // rollback_pair/rollback_local: a direct fabric skips the local rollback
 // until every peer has rolled back; otherwise the local node rolls back

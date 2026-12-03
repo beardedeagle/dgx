@@ -136,10 +136,10 @@ func macSSHEnv() map[string]string {
 	return env
 }
 
-// stopRemote mirrors spark-mac's stop command string:
-// `exec "$HOME/scripts/spark-pair-setup.sh" <engine>-down`.
+// stopRemote mirrors spark-mac's stop command string: run the same
+// dgx binary (from PATH on the head) with <engine>-down.
 func stopRemote(engine string) string {
-	return `exec "$HOME/scripts/spark-pair-setup.sh" ` + engine + "-down"
+	return `exec dgx ` + engine + "-down"
 }
 
 // deployArgv assembles the _client-serve argv from the parsed launch
@@ -175,7 +175,7 @@ func hasSetting(settings []string, key string) bool {
 }
 
 // deployRemote wraps the _client-serve argv in spark-mac's remote string:
-// `exec "$HOME/scripts/spark-pair-setup.sh" <argv...>` with an optional
+// `exec dgx <argv...>` with an optional
 // `exec env SPARK_API_CLIENT_CERT=... SPARK_API_CLIENT_KEY=...` head-certs
 // prefix.
 func deployRemote(argv []string, headCert, headKey string) string {
@@ -183,7 +183,7 @@ func deployRemote(argv []string, headCert, headKey string) string {
 	if headCert != "" && headKey != "" {
 		prefix = "exec " + shellJoinWords([]string{"env", "SPARK_API_CLIENT_CERT=" + headCert, "SPARK_API_CLIENT_KEY=" + headKey}) + " "
 	}
-	return prefix + `"$HOME/scripts/spark-pair-setup.sh" ` + shellJoinWords(argv)
+	return prefix + "dgx " + shellJoinWords(argv)
 }
 
 // controlRequest sends one byte to the tunnel control socket and returns

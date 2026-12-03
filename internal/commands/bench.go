@@ -392,14 +392,14 @@ func checkMtuHelperVersion(r runner, peer string, direct bool) error {
 	if peer == "local" {
 		o, _, c, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/spark-apply-mtu", "version"}, nil, nil)
 		if err != nil || c != 0 {
-			return fmt.Errorf("refresh the local MTU helper: bash spark-pair-setup.sh harden-sudo")
+			return fmt.Errorf("refresh the local MTU helper: dgx harden-sudo")
 		}
 		out = strings.TrimSpace(o)
 		code = c
 	} else {
 		o, _, c, err := r.localRun("ssh", []string{"-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "sudo", "-n", "/usr/local/sbin/spark-apply-mtu", "version"}, nil, nil)
 		if err != nil || c != 0 {
-			return fmt.Errorf("refresh the MTU helper on %s: bash spark-pair-setup.sh harden-sudo", peer)
+			return fmt.Errorf("refresh the MTU helper on %s: dgx harden-sudo", peer)
 		}
 		out = strings.TrimSpace(o)
 		code = c
@@ -407,9 +407,9 @@ func checkMtuHelperVersion(r runner, peer string, direct bool) error {
 	_ = code
 	if out != want {
 		if peer == "local" {
-			return fmt.Errorf("refresh the local MTU helper: bash spark-pair-setup.sh harden-sudo")
+			return fmt.Errorf("refresh the local MTU helper: dgx harden-sudo")
 		}
-		return fmt.Errorf("refresh the MTU helper on %s: bash spark-pair-setup.sh harden-sudo", peer)
+		return fmt.Errorf("refresh the MTU helper on %s: dgx harden-sudo", peer)
 	}
 	return nil
 }

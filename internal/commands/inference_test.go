@@ -308,7 +308,7 @@ const expectedLlamaBlock = "\n" +
 	"use different flags; check the installed server's help.\n"
 
 func wantDropIn(host string) []byte {
-	return []byte("# Installed by spark-pair-setup tune-inference. Remove file + daemon-reload + restart to undo.\n" +
+	return []byte("# Installed by dgx tune-inference. Remove file + daemon-reload + restart to undo.\n" +
 		"[Service]\n" +
 		"Environment=\"OLLAMA_FLASH_ATTENTION=1\"\n" +
 		"Environment=\"OLLAMA_KV_CACHE_TYPE=q8_0\"\n" +

@@ -497,13 +497,35 @@ func newServingTX() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// servingLabels is the oracle's SERVING_LABELS for one service/transaction:
+// Container ownership labels: new labels write dgx values; the old
+// oracle-written labels are still read (inspect fallback + dual filters)
+// so containers from an oracle-managed cluster stay visible.
+const (
+	dgxOwnerLabel   = "io.dgx.owner"
+	dgxServiceLabel = "io.dgx.service"
+	dgxTXLabel      = "io.dgx.transaction"
+	oldOwnerLabel   = "io.spark-pair.owner"
+	oldServiceLabel = "io.spark-pair.service"
+)
+
+// servingLabels is the SERVING_LABELS for one service/transaction:
 // three --label flags pinning owner, service and transaction.
 func servingLabels(service, transaction string) []string {
 	return []string{
-		"--label", "io.spark-pair.owner=spark-pair-setup",
-		"--label", "io.spark-pair.service=" + service,
-		"--label", "io.spark-pair.transaction=" + transaction,
+		"--label", dgxOwnerLabel + "=dgx",
+		"--label", dgxServiceLabel + "=" + service,
+		"--label", dgxTXLabel + "=" + transaction,
+	}
+}
+
+// ownerServiceFilters finds managed containers across both label
+// generations (same-key filters OR in docker, so this matches either).
+func ownerServiceFilters(service string) []string {
+	return []string{
+		"--filter", "label=" + dgxOwnerLabel + "=dgx",
+		"--filter", "label=" + oldOwnerLabel + "=spark-pair-setup",
+		"--filter", "label=" + dgxServiceLabel + "=" + service,
+		"--filter", "label=" + oldServiceLabel + "=" + service,
 	}
 }
 
@@ -1226,19 +1248,29 @@ func servingID(r runner, env serveEnv, host, target, service string) (string, er
 
 // servingOwned mirrors serving_owned: the labels identify the owner, the
 // service and a 32-hex transaction, optionally pinned to one transaction.
+// Both label generations are accepted (old oracle-written containers stay
+// owned); new containers write the dgx generation.
 func servingOwned(r runner, env serveEnv, host, target, id, service, wantTX string) error {
+	if servingOwnedWith(r, env, host, target, id, service, wantTX, dgxOwnerLabel, dgxServiceLabel, dgxTXLabel, "dgx") {
+		return nil
+	}
+	if servingOwnedWith(r, env, host, target, id, service, wantTX, oldOwnerLabel, oldServiceLabel, "io.spark-pair.transaction", "spark-pair-setup") {
+		return nil
+	}
+	return fmt.Errorf("Refusing unowned or unexpected container: %s/%s", host, id) //nolint:staticcheck // verbatim oracle diagnostic
+}
+
+// servingOwnedWith checks ownership under one label generation.
+func servingOwnedWith(r runner, env serveEnv, host, target, id, service, wantTX, ownerKey, svcKey, txKey, ownerValue string) bool {
 	out, _, code, err := servingDocker(r, env, target, host, "inspect", "-f",
-		`{{index .Config.Labels "io.spark-pair.owner"}} {{index .Config.Labels "io.spark-pair.service"}} {{index .Config.Labels "io.spark-pair.transaction"}}`, id)
+		`{{index .Config.Labels "`+ownerKey+`"}} {{index .Config.Labels "`+svcKey+`"}} {{index .Config.Labels "`+txKey+`"}}`, id)
 	if err != nil || code != 0 {
-		return fmt.Errorf("serving: owned check %s", id)
+		return false
 	}
 	fields := strings.Fields(out)
-	if len(fields) != 3 || fields[0] != "spark-pair-setup" || fields[1] != service ||
-		!regexp.MustCompile(`^[a-f0-9]{32}$`).MatchString(fields[2]) ||
-		(wantTX != "" && fields[2] != wantTX) {
-		return fmt.Errorf("Refusing unowned or unexpected container: %s/%s", host, id) //nolint:staticcheck // verbatim oracle diagnostic
-	}
-	return nil
+	return len(fields) == 3 && fields[0] == ownerValue && fields[1] == service &&
+		regexp.MustCompile(`^[a-f0-9]{32}$`).MatchString(fields[2]) &&
+		(wantTX == "" || fields[2] == wantTX)
 }
 
 // servingRetain records and shelves every previous container for one
@@ -1272,10 +1304,9 @@ func servingRetain(r runner, h serveHost, env serveEnv, tr *tx.Tx, service strin
 		if host != "local" {
 			target = transferTarget(h, host)
 		}
-		pending, _, code, err := servingDocker(r, env, target, host, "ps", "-a",
-			"--filter", "label=io.spark-pair.owner=spark-pair-setup",
-			"--filter", "label=io.spark-pair.service="+svc,
-			"--filter", "name=^/spark-"+svc+`\.previous-`, "--format", "{{.Names}}")
+		pendingArgs := append([]string{"ps", "-a"}, ownerServiceFilters(svc)...)
+		pendingArgs = append(pendingArgs, "--filter", "name=^/spark-"+svc+`\.previous-`, "--format", "{{.Names}}")
+		pending, _, code, err := servingDocker(r, env, target, host, pendingArgs...)
 		if err != nil || code != 0 {
 			return nil, fmt.Errorf("serving: previous-container scan on %s failed", host)
 		}
@@ -1337,10 +1368,9 @@ func servingRemove(r runner, h serveHost, env serveEnv, host, service string, st
 	if host != "local" {
 		target = transferTarget(h, host)
 	}
-	idsOut, _, code, err := servingDocker(r, env, target, host, "ps", "-a", "--no-trunc",
-		"--filter", "label=io.spark-pair.owner=spark-pair-setup",
-		"--filter", "label=io.spark-pair.service="+service,
-		"--format", "{{.ID}}")
+	idsArgs := append([]string{"ps", "-a", "--no-trunc"}, ownerServiceFilters(service)...)
+	idsArgs = append(idsArgs, "--format", "{{.ID}}")
+	idsOut, _, code, err := servingDocker(r, env, target, host, idsArgs...)
 	if err != nil || code != 0 {
 		// The oracle's `ids=$(...) || return` fails the host on an
 		// unreadable listing; only an empty listing is a clean no-op.
@@ -1548,9 +1578,9 @@ func gatewayRunArgs(st rayGatewayState, user string, transaction string) []strin
 		"--security-opt", "no-new-privileges",
 		"--tmpfs", "/tmp", "--tmpfs", "/data", "--tmpfs", "/config",
 		"--mount", st.mount,
-		"--label", "io.spark-pair.owner=spark-pair-setup",
-		"--label", "io.spark-pair.service=ray-gateway",
-		"--label", "io.spark-pair.transaction=" + transaction,
+		"--label", dgxOwnerLabel + "=dgx",
+		"--label", dgxServiceLabel + "=ray-gateway",
+		"--label", dgxTXLabel + "=" + transaction,
 		"-e", "SPARK_RAY_CONFIG=" + st.caddyJSON,
 		"--entrypoint", "sh", st.imageID, "-ec",
 		`umask 077; printf "%s" "$SPARK_RAY_CONFIG" > /tmp/caddy.json; exec caddy run --config /tmp/caddy.json`}

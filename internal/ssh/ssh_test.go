@@ -125,119 +125,65 @@ func TestConnectArgsErrors(t *testing.T) {
 	}
 }
 
-func TestRunCommandExact(t *testing.T) {
-	got, err := RunCommand("0123456789abcdef0123456789abcdef", "192.168",
-		"/home/spark/.spark-pair-logs/peer.Abc123/setup.sh",
+func TestExecutorCommandExact(t *testing.T) {
+	got, err := ExecutorCommand("0123456789abcdef0123456789abcdef", "192.168",
+		"/home/spark/.spark-pair-logs/peer.Abc123/dgx",
 		"_prepare-peer", "spark-1.local", "/home/spark/.spark-pair-logs", "spark-1-cx0")
 	if err != nil {
-		t.Fatalf("RunCommand: %v", err)
+		t.Fatalf("ExecutorCommand: %v", err)
 	}
-	want := "SPARK_RUN_ID=0123456789abcdef0123456789abcdef SPARK_BASE=192.168 bash /home/spark/.spark-pair-logs/peer.Abc123/setup.sh _prepare-peer spark-1.local /home/spark/.spark-pair-logs spark-1-cx0 "
+	want := "SPARK_RUN_ID=0123456789abcdef0123456789abcdef SPARK_BASE=192.168 /home/spark/.spark-pair-logs/peer.Abc123/dgx _prepare-peer spark-1.local /home/spark/.spark-pair-logs spark-1-cx0 "
 	if got != want {
-		t.Errorf("RunCommand\ngot:  %q\nwant: %q", got, want)
+		t.Errorf("ExecutorCommand\ngot:  %q\nwant: %q", got, want)
 	}
 }
 
-func TestRunCommandNoArgs(t *testing.T) {
-	got, err := RunCommand("abc", "10.0", "/x/setup.sh")
+func TestExecutorCommandNoArgs(t *testing.T) {
+	got, err := ExecutorCommand("abc", "10.0", "/x/dgx")
 	if err != nil {
-		t.Fatalf("RunCommand: %v", err)
+		t.Fatalf("ExecutorCommand: %v", err)
 	}
-	want := "SPARK_RUN_ID=abc SPARK_BASE=10.0 bash /x/setup.sh "
+	want := "SPARK_RUN_ID=abc SPARK_BASE=10.0 /x/dgx "
 	if got != want {
-		t.Errorf("RunCommand no args\ngot:  %q\nwant: %q", got, want)
+		t.Errorf("ExecutorCommand no args\ngot:  %q\nwant: %q", got, want)
 	}
 }
 
-func TestRunCommandShellSnippetArg(t *testing.T) {
-	got, err := RunCommand("r1", "b1", "/p/setup.sh",
-		"_run-command", "provisional", "bash", "-c", `cat > "$1" && chmod 600 "$1"`, "spark-key")
-	if err != nil {
-		t.Fatalf("RunCommand: %v", err)
-	}
-	// printf %q of the snippet: spaces, double-quotes, $ and & escaped.
-	want := "SPARK_RUN_ID=r1 SPARK_BASE=b1 bash /p/setup.sh _run-command provisional bash -c cat\\ \\>\\ \\\"\\$1\\\"\\ \\&\\&\\ chmod\\ 600\\ \\\"\\$1\\\" spark-key "
-	if got != want {
-		t.Errorf("RunCommand snippet\ngot:  %q\nwant: %q", got, want)
-	}
-}
-
-func TestRunCommandErrors(t *testing.T) {
+func TestExecutorCommandErrors(t *testing.T) {
 	cases := []struct {
-		runID, base, script string
+		runID, base, binary string
 		args                []string
 	}{
-		{"", "b", "/p/setup.sh", nil},
-		{"r", "", "/p/setup.sh", nil},
+		{"", "b", "/p/dgx", nil},
+		{"r", "", "/p/dgx", nil},
 		{"r", "b", "", nil},
-		{"r\x00", "b", "/p/setup.sh", nil},
-		{"r", "b\x00", "/p/setup.sh", nil},
-		{"r", "b", "/p/setup.sh\x00", nil},
-		{"r", "b", "/p/setup.sh", []string{"a\x00b"}},
+		{"r\x00", "b", "/p/dgx", nil},
+		{"r", "b\x00", "/p/dgx", nil},
+		{"r", "b", "/p/dgx\x00", nil},
+		{"r", "b", "/p/dgx", []string{"a\x00b"}},
 	}
 	for _, tc := range cases {
-		if _, err := RunCommand(tc.runID, tc.base, tc.script, tc.args...); err == nil {
-			t.Errorf("RunCommand(%q, %q, %q, %q) = nil error, want rejection", tc.runID, tc.base, tc.script, tc.args)
-		}
-	}
-	if _, err := RunCommand("", "b", "/p/setup.sh"); err == nil || !strings.Contains(err.Error(), "ssh: run command: ") {
-		t.Errorf("RunCommand empty run id error = %v, want ssh: run command: prefix", err)
-	}
-}
-
-func TestRsyncPathExact(t *testing.T) {
-	got, err := RsyncPath("0123456789abcdef0123456789abcdef", "/home/spark/.spark-pair-logs/peer.Abc123/setup.sh")
-	if err != nil {
-		t.Fatalf("RsyncPath: %v", err)
-	}
-	want := "SPARK_RUN_ID=0123456789abcdef0123456789abcdef bash /home/spark/.spark-pair-logs/peer.Abc123/setup.sh _run-command provisional rsync"
-	if got != want {
-		t.Errorf("RsyncPath\ngot:  %q\nwant: %q", got, want)
-	}
-}
-
-func TestRsyncPathErrors(t *testing.T) {
-	for _, tc := range [][2]string{{"", "/p/setup.sh"}, {"r", ""}, {"r\x00", "/p/setup.sh"}} {
-		if _, err := RsyncPath(tc[0], tc[1]); err == nil {
-			t.Errorf("RsyncPath(%q, %q) = nil error, want rejection", tc[0], tc[1])
+		if _, err := ExecutorCommand(tc.runID, tc.base, tc.binary, tc.args...); err == nil {
+			t.Errorf("ExecutorCommand(%q, %q, %q, %q) = nil error, want rejection", tc.runID, tc.base, tc.binary, tc.args)
 		}
 	}
 }
 
-func TestRollbackPeerCommandExact(t *testing.T) {
-	got, err := RollbackPeerCommand("/home/spark/.spark-pair-logs/peer.Abc123/setup.sh", "0123456789abcdef0123456789abcdef")
+func TestStageBinaryCommandExact(t *testing.T) {
+	got, err := StageBinaryCommand("/home/spark/.spark-pair-logs/peer.Abc123")
 	if err != nil {
-		t.Fatalf("RollbackPeerCommand: %v", err)
+		t.Fatalf("StageBinaryCommand: %v", err)
 	}
-	want := "bash /home/spark/.spark-pair-logs/peer.Abc123/setup.sh recover 0123456789abcdef0123456789abcdef --coordinator"
+	want := "cat > /home/spark/.spark-pair-logs/peer.Abc123/dgx; chmod 700 /home/spark/.spark-pair-logs/peer.Abc123/dgx"
 	if got != want {
-		t.Errorf("RollbackPeerCommand\ngot:  %q\nwant: %q", got, want)
+		t.Errorf("StageBinaryCommand\ngot:  %q\nwant: %q", got, want)
 	}
 }
 
-func TestRollbackPeerCommandErrors(t *testing.T) {
-	for _, tc := range [][2]string{{"", "r"}, {"/p/setup.sh", ""}, {"/p/setup.sh\x00", "r"}} {
-		if _, err := RollbackPeerCommand(tc[0], tc[1]); err == nil {
-			t.Errorf("RollbackPeerCommand(%q, %q) = nil error, want rejection", tc[0], tc[1])
-		}
-	}
-}
-
-func TestStageSetupCommandExact(t *testing.T) {
-	got, err := StageSetupCommand("/home/spark/.spark-pair-logs/peer.Abc123")
-	if err != nil {
-		t.Fatalf("StageSetupCommand: %v", err)
-	}
-	want := "cat > /home/spark/.spark-pair-logs/peer.Abc123/setup.sh; chmod 700 /home/spark/.spark-pair-logs/peer.Abc123/setup.sh"
-	if got != want {
-		t.Errorf("StageSetupCommand\ngot:  %q\nwant: %q", got, want)
-	}
-}
-
-func TestStageSetupCommandErrors(t *testing.T) {
+func TestStageBinaryCommandErrors(t *testing.T) {
 	for _, dir := range []string{"", "relative/peer.Abc", "/tmp/\nbad", "/tmp/\x00bad"} {
-		if _, err := StageSetupCommand(dir); err == nil {
-			t.Errorf("StageSetupCommand(%q) = nil error, want rejection", dir)
+		if _, err := StageBinaryCommand(dir); err == nil {
+			t.Errorf("StageBinaryCommand(%q) = nil error, want rejection", dir)
 		}
 	}
 }

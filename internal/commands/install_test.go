@@ -120,7 +120,7 @@ func TestInstallDepsMissingBranch(t *testing.T) {
 			switch name {
 			case "dpkg-query":
 				switch args[2] {
-				case "rsync", "fio":
+				case "fio":
 					return "", "", 0, nil
 				}
 				return "installed\n", "", 0, nil
@@ -134,7 +134,7 @@ func TestInstallDepsMissingBranch(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code = %d stderr %q", code, serr)
 	}
-	if !strings.HasPrefix(out, "Installing on "+hostname+": rsync fio\n") {
+	if !strings.HasPrefix(out, "Installing on "+hostname+": fio\n") {
 		t.Errorf("stdout = %q, want Installing line first", out)
 	}
 	if !strings.Contains(out, "APT OUTPUT\n") || !strings.Contains(serr, "apt progress\n") {
@@ -151,7 +151,7 @@ func TestInstallDepsMissingBranch(t *testing.T) {
 	if env := sudo[0].Env; env != nil {
 		t.Errorf("update env = %v, want nil (no env on update)", env)
 	}
-	assertArgv(t, f, "sudo", 1, "apt-get", "install", "-y", "--no-install-recommends", "--no-remove", "rsync", "fio")
+	assertArgv(t, f, "sudo", 1, "apt-get", "install", "-y", "--no-install-recommends", "--no-remove", "fio")
 	if got := sudo[1].Env["DEBIAN_FRONTEND"]; got != "noninteractive" {
 		t.Errorf("install env DEBIAN_FRONTEND = %q, want noninteractive", got)
 	}
@@ -172,7 +172,7 @@ func TestInstallDepsUpdateFailure(t *testing.T) {
 		look:  map[string]bool{"apt-get": true, "dpkg-query": true},
 		files: map[string]bool{},
 		runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-			if name == "dpkg-query" && args[2] == "rsync" {
+			if name == "dpkg-query" && args[2] == "fio" {
 				return "", "", 0, nil
 			}
 			if name == "dpkg-query" {
@@ -198,7 +198,7 @@ func TestInstallDepsInstallFailure(t *testing.T) {
 		look:  map[string]bool{"apt-get": true, "dpkg-query": true},
 		files: map[string]bool{},
 		runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-			if name == "dpkg-query" && args[2] == "rsync" {
+			if name == "dpkg-query" && args[2] == "fio" {
 				return "", "", 0, nil
 			}
 			if name == "dpkg-query" {

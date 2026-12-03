@@ -297,7 +297,7 @@ func TestVerifyManaged(t *testing.T) {
 	libResolved, _ := filepath.EvalSymlinks(filepath.Join(libdir, "libnccl.so"))
 	fp := fingerprintFor(t, libResolved, binary)
 	// Owner marker.
-	if err := os.WriteFile(filepath.Join(root, ".spark-owner"), []byte("spark-pair-nccl-v1 "+id+"\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(root, ".spark-owner"), []byte("dgx-nccl-v1 "+id+"\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	// Manifest shape identical to the original implementation seal record.
@@ -365,7 +365,7 @@ func TestVerifyManagedManifestMismatch(t *testing.T) {
 	verifyWrite(t, binary, []byte("y"), 0o755)
 	libResolved, _ := filepath.EvalSymlinks(filepath.Join(libdir, "libnccl.so"))
 	fp := fingerprintFor(t, libResolved, binary)
-	_ = os.WriteFile(filepath.Join(root, ".spark-owner"), []byte("spark-pair-nccl-v1 "+id+"\n"), 0o644)
+	_ = os.WriteFile(filepath.Join(root, ".spark-owner"), []byte("dgx-nccl-v1 "+id+"\n"), 0o644)
 	// Manifest digest differs from fingerprint.
 	badManifest := Manifest{Version: 1, ID: id, Refs: []string{"a", "b"}, Commits: []string{strings.Repeat("e", 40), strings.Repeat("e", 40)}, Digest: strings.Repeat("0", 64), Tree: strings.Repeat("f", 64)}
 	badBytes, _ := json.Marshal(badManifest)
@@ -382,6 +382,25 @@ func TestVerifyManagedManifestMismatch(t *testing.T) {
 	in.ManifestBytes = badBytes
 	if _, err := VerifyBuild(in); err == nil {
 		t.Fatal("manifest id mismatch = nil error")
+	}
+}
+
+func TestValidateOwnerBothGenerations(t *testing.T) {
+	id := strings.Repeat("a", 32)
+	for _, token := range []string{"dgx-nccl-v1", "spark-pair-nccl-v1"} {
+		root, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(root, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".spark-owner"), []byte(token+" "+id+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := validateOwner(root, id); err != nil {
+			t.Errorf("validateOwner with %q stamp: %v", token, err)
+		}
 	}
 }
 

@@ -281,7 +281,7 @@ func TestNetplanPaths(t *testing.T) {
 	if err != nil {
 		t.Fatalf("direct err = %v", err)
 	}
-	if !strings.HasPrefix(direct, "# Managed by spark-pair-setup direct mesh\n") {
+	if !strings.HasPrefix(direct, "# Managed by dgx direct mesh\n") {
 		t.Errorf("direct header = %q", direct)
 	}
 	if !strings.Contains(direct, "10.160.0.1/30") {
@@ -494,30 +494,6 @@ func TestPeerPlans(t *testing.T) {
 	joined := strings.Join(plan.ConnectArgs, " ")
 	if !strings.Contains(joined, "-MNf") || !strings.Contains(joined, "-S /tmp/ctl") {
 		t.Errorf("connect args = %v", plan.ConnectArgs)
-	}
-	run, err := PlanPeerRun("0123456789abcdef0123456789abcdef", "192.168", "/logs/setup.sh", "-t", "self", "2")
-	if err != nil {
-		t.Fatalf("run err = %v", err)
-	}
-	if !strings.HasPrefix(run, "SPARK_RUN_ID=0123456789abcdef0123456789abcdef SPARK_BASE=192.168 bash /logs/setup.sh ") {
-		t.Errorf("run = %q", run)
-	}
-	if !strings.Contains(run, "self 2 ") && !strings.Contains(run, "self 2$\n") && !strings.HasSuffix(strings.TrimSpace(run), "2") {
-		t.Errorf("run args missing: %q", run)
-	}
-	if got, _ := PlanPeerRollback("/logs/setup.sh", "0123456789abcdef0123456789abcdef"); got !=
-		"bash /logs/setup.sh recover 0123456789abcdef0123456789abcdef --coordinator" {
-		t.Errorf("rollback = %q", got)
-	}
-	if got, _ := PlanPeerRsync("0123456789abcdef0123456789abcdef", "/logs/setup.sh"); got !=
-		"SPARK_RUN_ID=0123456789abcdef0123456789abcdef bash /logs/setup.sh _run-command provisional rsync" {
-		t.Errorf("rsync = %q", got)
-	}
-	if got, _ := PlanPeerStage("/logs/abc"); got != "cat > /logs/abc/setup.sh; chmod 700 /logs/abc/setup.sh" {
-		t.Errorf("stage = %q", got)
-	}
-	if _, err := PlanPeerRun("", "192.168", "/logs/setup.sh"); err == nil {
-		t.Errorf("empty run id must fail")
 	}
 }
 

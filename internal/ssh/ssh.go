@@ -81,131 +81,6 @@ func ConnectArgs(trust, controlPath string) ([]string, error) {
 	}, nil
 }
 
-// RunCommand builds the remote command for peer_run: the SPARK_RUN_ID and
-// SPARK_BASE assignments plus bash and the peer script, followed by each
-// argument (%q-quoted, trailing space after each, as the original implementation's printf).
-//
-// Args: runID is the run identifier; base is the fabric base; scriptPath is
-// the peer script; args are the peer command arguments.
-//
-// Returns: the command string for ssh (ends with a space), or an error when
-// runID/base/scriptPath is empty. NUL never reaches the quoter because bash
-// variables truncate at NUL.
-func RunCommand(runID, base, scriptPath string, args ...string) (string, error) {
-	if runID == "" {
-		return "", fmt.Errorf("ssh: run command: run id is empty")
-	}
-	if base == "" {
-		return "", fmt.Errorf("ssh: run command: base is empty")
-	}
-	if scriptPath == "" {
-		return "", fmt.Errorf("ssh: run command: script path is empty")
-	}
-	qRunID, err := shellQuote(runID)
-	if err != nil {
-		return "", fmt.Errorf("ssh: run command: run id: %w", err)
-	}
-	qBase, err := shellQuote(base)
-	if err != nil {
-		return "", fmt.Errorf("ssh: run command: base: %w", err)
-	}
-	qScript, err := shellQuote(scriptPath)
-	if err != nil {
-		return "", fmt.Errorf("ssh: run command: script path: %w", err)
-	}
-	var b strings.Builder
-	b.WriteString("SPARK_RUN_ID=")
-	b.WriteString(qRunID)
-	b.WriteString(" SPARK_BASE=")
-	b.WriteString(qBase)
-	b.WriteString(" bash ")
-	b.WriteString(qScript)
-	b.WriteString(" ")
-	for _, arg := range args {
-		q, err := shellQuote(arg)
-		if err != nil {
-			return "", fmt.Errorf("ssh: run command: argument: %w", err)
-		}
-		b.WriteString(q)
-		b.WriteString(" ")
-	}
-	return b.String(), nil
-}
-
-// RsyncPath builds the rsync-path payload for peer_rsync_path: the run
-// assignment plus bash and the peer script invoking _run-command.
-//
-// Args: runID is the run identifier; scriptPath is the peer script.
-//
-// Returns: the command string, or an error when either value is empty.
-func RsyncPath(runID, scriptPath string) (string, error) {
-	if runID == "" {
-		return "", fmt.Errorf("ssh: rsync path: run id is empty")
-	}
-	if scriptPath == "" {
-		return "", fmt.Errorf("ssh: rsync path: script path is empty")
-	}
-	qRunID, err := shellQuote(runID)
-	if err != nil {
-		return "", fmt.Errorf("ssh: rsync path: run id: %w", err)
-	}
-	qScript, err := shellQuote(scriptPath)
-	if err != nil {
-		return "", fmt.Errorf("ssh: rsync path: script path: %w", err)
-	}
-	return "SPARK_RUN_ID=" + qRunID + " bash " + qScript + " _run-command provisional rsync", nil
-}
-
-// RollbackPeerCommand builds the remote command for rollback_peer: bash and
-// the peer script invoking recover for one run as coordinator.
-//
-// Args: scriptPath is the peer script; runID is the run identifier.
-//
-// Returns: the command string, or an error when either value is empty.
-func RollbackPeerCommand(scriptPath, runID string) (string, error) {
-	if scriptPath == "" {
-		return "", fmt.Errorf("ssh: rollback peer command: script path is empty")
-	}
-	if runID == "" {
-		return "", fmt.Errorf("ssh: rollback peer command: run id is empty")
-	}
-	qScript, err := shellQuote(scriptPath)
-	if err != nil {
-		return "", fmt.Errorf("ssh: rollback peer command: script path: %w", err)
-	}
-	qRunID, err := shellQuote(runID)
-	if err != nil {
-		return "", fmt.Errorf("ssh: rollback peer command: run id: %w", err)
-	}
-	return "bash " + qScript + " recover " + qRunID + " --coordinator", nil
-}
-
-// StageSetupCommand builds the remote staging command for peer_stage: write
-// the original implementation payload to <dir>/setup.sh and make it executable.
-//
-// Args: dir is the peer log directory (absolute, e.g. the mktemp result).
-//
-// Returns: the command string, or an error when dir is empty, relative, or
-// contains a forbidden byte. The original implementation rejects newline directories before
-// staging, so the builder fails closed on the same bytes.
-func StageSetupCommand(dir string) (string, error) {
-	if dir == "" {
-		return "", fmt.Errorf("ssh: stage setup command: directory is empty")
-	}
-	if !strings.HasPrefix(dir, "/") {
-		return "", fmt.Errorf("ssh: stage setup command: directory is not absolute")
-	}
-	if strings.ContainsAny(dir, "\x00\n") {
-		return "", fmt.Errorf("ssh: stage setup command: directory contains a forbidden byte")
-	}
-	path := dir + "/setup.sh"
-	q, err := shellQuote(path)
-	if err != nil {
-		return "", fmt.Errorf("ssh: stage setup command: %w", err)
-	}
-	return "cat > " + q + "; chmod 700 " + q, nil
-}
-
 // StageBinaryCommand builds the remote staging command for the Go port's
 // peer_stage: write the dgx binary payload to <dir>/dgx and make it
 // executable. It mirrors StageSetupCommand with the binary name; the port
@@ -235,9 +110,8 @@ func StageBinaryCommand(dir string) (string, error) {
 
 // ExecutorCommand builds the remote command for peer_run against a staged
 // binary: the SPARK_RUN_ID and SPARK_BASE assignments plus the binary path,
-// followed by each argument (%q-quoted, trailing space after each, like
-// RunCommand). Unlike RunCommand it invokes the binary directly, never
-// through bash.
+// followed by each argument (%q-quoted, trailing space after each). It
+// invokes the binary directly, never through bash.
 //
 // Args: runID is the run identifier; base is the fabric base; binaryPath is
 // the staged dgx path on the peer; args are the command arguments.
@@ -533,7 +407,7 @@ type Config struct {
 	// RemoteCommand holds the argv words after the destination, in
 	// order. The transport joins them with single spaces into the
 	// exec string, exactly as the ssh binary joins them before the
-	// remote shell runs them. A single RunCommand string passed as
+	// remote shell runs them. A single command string passed as
 	// one element is therefore preserved verbatim. A "bash -s" probe
 	// is ["bash", "-s"] joined to "bash -s" with stdin as the script.
 	RemoteCommand []string

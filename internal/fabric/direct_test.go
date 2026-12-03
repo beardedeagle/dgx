@@ -17,7 +17,7 @@ func TestRenderDirectNetplanFreshByteExact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RenderDirectNetplan: %v", err)
 	}
-	want := "# Managed by spark-pair-setup direct mesh\n" +
+	want := "# Managed by dgx direct mesh\n" +
 		"network:\n" +
 		"  version: 2\n" +
 		"  ethernets:\n" +
@@ -39,7 +39,7 @@ func TestRenderDirectNetplanFreshByteExact(t *testing.T) {
 func TestRenderDirectNetplanWithPriorByteExact(t *testing.T) {
 	// Mirrors the live spark-1 file: renderer NetworkManager, four rails,
 	// sorted by (peer, network) as mesh_plan emitted them.
-	priorData := []byte("# Managed by spark-pair-setup direct mesh\n" +
+	priorData := []byte("# Managed by dgx direct mesh\n" +
 		"network:\n" +
 		"  version: 2\n" +
 		"  renderer: NetworkManager\n" +
@@ -290,12 +290,12 @@ func TestParseDirectRows(t *testing.T) {
 }
 
 func TestDirectNetplanSameOwned(t *testing.T) {
-	base := []byte("# Managed by spark-pair-setup direct mesh\nnetwork:\n  version: 2\n  ethernets:\n    rail0:\n      dhcp4: no\n      mtu: 9000\n      addresses:\n        - 10.160.0.1/30\n")
-	mtuTuned := []byte("# Managed by spark-pair-setup direct mesh\nnetwork:\n  version: 2\n  ethernets:\n    rail0:\n      dhcp4: no\n      mtu: 8500\n      addresses:\n        - 10.160.0.1/30\n")
+	base := []byte("# Managed by dgx direct mesh\nnetwork:\n  version: 2\n  ethernets:\n    rail0:\n      dhcp4: no\n      mtu: 9000\n      addresses:\n        - 10.160.0.1/30\n")
+	mtuTuned := []byte("# Managed by dgx direct mesh\nnetwork:\n  version: 2\n  ethernets:\n    rail0:\n      dhcp4: no\n      mtu: 8500\n      addresses:\n        - 10.160.0.1/30\n")
 	if !DirectNetplanSameOwned(mtuTuned, base) {
 		t.Error("mtu-only edit must be owned")
 	}
-	changed := []byte("# Managed by spark-pair-setup direct mesh\nnetwork:\n  version: 2\n  ethernets:\n    rail0:\n      dhcp4: no\n      mtu: 9000\n      addresses:\n        - 10.160.0.9/30\n")
+	changed := []byte("# Managed by dgx direct mesh\nnetwork:\n  version: 2\n  ethernets:\n    rail0:\n      dhcp4: no\n      mtu: 9000\n      addresses:\n        - 10.160.0.9/30\n")
 	if DirectNetplanSameOwned(changed, base) {
 		t.Error("address edit must not be owned")
 	}

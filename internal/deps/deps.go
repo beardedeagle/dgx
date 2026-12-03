@@ -29,7 +29,6 @@ var BasePackages = []string{
 	"iputils-ping",
 	"netcat-openbsd",
 	"ethtool",
-	"rsync",
 	"iperf3",
 	"fio",
 	"openssl",

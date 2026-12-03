@@ -216,7 +216,9 @@ func validateOwner(root, buildID string) error {
 	if err != nil {
 		return fmt.Errorf("nccl: verify: Unrecognized NCCL build directory: %s", root)
 	}
-	if string(content) != "spark-pair-nccl-v1 "+buildID+"\n" {
+	// New builds stamp "dgx-nccl-v1"; oracle-written builds carry
+	// "spark-pair-nccl-v1" and must still verify.
+	if c := string(content); c != "dgx-nccl-v1 "+buildID+"\n" && c != "spark-pair-nccl-v1 "+buildID+"\n" {
 		return fmt.Errorf("nccl: verify: Unrecognized NCCL build directory: %s", root)
 	}
 	return nil

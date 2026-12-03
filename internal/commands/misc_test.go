@@ -262,7 +262,7 @@ func TestHelperByteIdentity(t *testing.T) {
 		"if [[ $# -eq 1 && $1 == --ownership ]]; then printf '%s\\n' \"$ownership\"; exit 0; fi\n" +
 		"[[ $# -eq 0 ]] || exit 2\n" +
 		"if [[ \"$ownership\" == direct ]]; then\n" +
-		"    echo \"Use spark-pair-setup.sh self --rollback to restore this direct mesh.\" >&2\n" +
+		"    echo \"Use dgx self --rollback to restore this direct mesh.\" >&2\n" +
 		"    exit 1\n" +
 		"fi\n" +
 		"rm -f /etc/netplan/40-cx7.yaml\n" +

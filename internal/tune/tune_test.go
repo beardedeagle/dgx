@@ -13,21 +13,21 @@ import (
 
 var wantDGXWithMlnx = []string{
 	"python3", "openssh-client", "openssh-server", "netplan.io", "iproute2",
-	"iputils-ping", "netcat-openbsd", "ethtool", "rsync", "iperf3", "fio",
+	"iputils-ping", "netcat-openbsd", "ethtool", "iperf3", "fio",
 	"openssl", "build-essential", "git", "libopenmpi-dev", "openmpi-bin",
 	"libibverbs-dev", "librdmacm-dev", "nvidia-mlnx-tools",
 }
 
 var wantDGXWithoutMlnx = []string{
 	"python3", "openssh-client", "openssh-server", "netplan.io", "iproute2",
-	"iputils-ping", "netcat-openbsd", "ethtool", "rsync", "iperf3", "fio",
+	"iputils-ping", "netcat-openbsd", "ethtool", "iperf3", "fio",
 	"openssl", "build-essential", "git", "libopenmpi-dev", "openmpi-bin",
 	"libibverbs-dev", "librdmacm-dev",
 }
 
 var wantNonDGX = []string{
 	"python3", "openssh-client", "openssh-server", "netplan.io", "iproute2",
-	"iputils-ping", "netcat-openbsd", "ethtool", "rsync", "iperf3", "fio",
+	"iputils-ping", "netcat-openbsd", "ethtool", "iperf3", "fio",
 	"openssl", "build-essential", "git", "libopenmpi-dev", "openmpi-bin",
 }
 

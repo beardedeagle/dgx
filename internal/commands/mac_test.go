@@ -149,7 +149,7 @@ func TestMACSSHShapes(t *testing.T) {
 	if got := masterExitArgs("spark-1", "master"); !reflect.DeepEqual(got, want) {
 		t.Errorf("exit argv\n got: %q\n want: %q", got, want)
 	}
-	if got := stopRemote("vllm"); got != `exec "$HOME/scripts/spark-pair-setup.sh" vllm-down` {
+	if got := stopRemote("vllm"); got != `exec dgx vllm-down` {
 		t.Errorf("stop = %q", got)
 	}
 	argv := deployArgv("tok", "vllm", "m", nil, serving.MacArgs{ServerConfig: "/c.yaml", APIName: "alias", APIRoot: "/api", RemotePort: 8001})
@@ -160,11 +160,11 @@ func TestMACSSHShapes(t *testing.T) {
 		}
 	}
 	remote := deployRemote(argv, "/cert", "/key")
-	if !strings.Contains(remote, `exec env SPARK_API_CLIENT_CERT=/cert SPARK_API_CLIENT_KEY=/key `) || !strings.Contains(remote, `"$HOME/scripts/spark-pair-setup.sh"`) {
+	if !strings.Contains(remote, `exec env SPARK_API_CLIENT_CERT=/cert SPARK_API_CLIENT_KEY=/key `) || !strings.Contains(remote, `dgx`) {
 		t.Errorf("remote = %q", remote)
 	}
 	remote = deployRemote(argv, "", "")
-	if remote != `exec "$HOME/scripts/spark-pair-setup.sh" `+shellJoinWords(argv) {
+	if remote != `exec dgx `+shellJoinWords(argv) {
 		t.Errorf("remote no-certs = %q", remote)
 	}
 	t.Setenv("SPARK_MAC_API_KEY", "secret")

@@ -307,7 +307,7 @@ func ParseDirectRows(rows string) ([]DirectLink, error) {
 //
 // The output is byte-identical to the guard's candidate file:
 //
-//	# Managed by spark-pair-setup direct mesh
+//	# Managed by dgx direct mesh
 //	network:
 //	  version: 2
 //	  renderer: NetworkManager   # only when the prior had one
@@ -344,7 +344,7 @@ func RenderDirectNetplan(links []DirectLink, prior DirectPrior, takingSync bool,
 	}
 	wanted := make(map[string]struct{}, len(links))
 	var b strings.Builder
-	b.WriteString("# Managed by spark-pair-setup direct mesh\n")
+	b.WriteString("# Managed by dgx direct mesh\n")
 	b.WriteString("network:\n")
 	b.WriteString("  version: 2\n")
 	if prior.RendererPresent && prior.Renderer != "" {

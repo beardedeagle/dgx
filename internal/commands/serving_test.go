@@ -151,7 +151,7 @@ func (f *fakeServeRunner) labelsFor(id string) string {
 	if txID == "" {
 		txID = testTxID
 	}
-	return "spark-pair-setup " + serviceFromID(id) + " " + txID + "\n"
+	return "dgx " + serviceFromID(id) + " " + txID + "\n"
 }
 
 // serviceFromID inverts the removal listing's "id-<service>" shape; run
@@ -210,9 +210,9 @@ func (f *fakeServeRunner) docker(args []string) (string, string, int, error) {
 				}
 				return "", "", 0, nil
 			}
-			if strings.HasPrefix(a, "label=io.spark-pair.service=") {
+			if strings.HasPrefix(a, "label=io.dgx.service=") {
 				if f.removeIDs {
-					svc := strings.TrimPrefix(a, "label=io.spark-pair.service=")
+					svc := strings.TrimPrefix(a, "label=io.dgx.service=")
 					return "id-" + svc + "\n", "", 0, nil
 				}
 				return "", "", 0, nil
@@ -224,8 +224,8 @@ func (f *fakeServeRunner) docker(args []string) (string, string, int, error) {
 		defer f.mu.Unlock()
 		id := testNewID
 		for i, a := range args {
-			if a == "--label" && i+1 < len(args) && strings.HasPrefix(args[i+1], "io.spark-pair.transaction=") {
-				f.seenTX = strings.TrimPrefix(args[i+1], "io.spark-pair.transaction=")
+			if a == "--label" && i+1 < len(args) && strings.HasPrefix(args[i+1], "io.dgx.transaction=") {
+				f.seenTX = strings.TrimPrefix(args[i+1], "io.dgx.transaction=")
 			}
 			if a == "--name" && i+1 < len(args) {
 				svc := strings.TrimPrefix(args[i+1], "spark-")
@@ -276,9 +276,9 @@ func (f *fakeServeRunner) ssh(args []string, stdin []byte) (string, string, int,
 				}
 				return "", "", 0, nil
 			}
-			if strings.HasPrefix(a, "label=io.spark-pair.service=") {
+			if strings.HasPrefix(a, "label=io.dgx.service=") {
 				if f.removeIDs {
-					svc := strings.TrimPrefix(a, "label=io.spark-pair.service=")
+					svc := strings.TrimPrefix(a, "label=io.dgx.service=")
 					return "id-" + svc + "\n", "", 0, nil
 				}
 				return "", "", 0, nil
@@ -308,8 +308,8 @@ func (f *fakeServeRunner) ssh(args []string, stdin []byte) (string, string, int,
 		f.mu.Lock()
 		id := testNewID
 		for i, a := range fields {
-			if a == "--label" && i+1 < len(fields) && strings.HasPrefix(fields[i+1], "io.spark-pair.transaction=") {
-				f.seenTX = strings.TrimPrefix(fields[i+1], "io.spark-pair.transaction=")
+			if a == "--label" && i+1 < len(fields) && strings.HasPrefix(fields[i+1], "io.dgx.transaction=") {
+				f.seenTX = strings.TrimPrefix(fields[i+1], "io.dgx.transaction=")
 			}
 			if a == "--name" && i+1 < len(fields) {
 				id = "id-" + strings.TrimPrefix(fields[i+1], "spark-")
@@ -521,7 +521,7 @@ func TestVLLMUpRayHappy(t *testing.T) {
 	want := []string{"run", "-d", "--name", "spark-vllm", "--privileged", "--gpus", "all", "--network", "host", "--ipc=host",
 		"--ulimit", "nofile=1048576:1048576",
 		"-e", "NCCL_SOCKET_IFNAME=enp1s0f0", "-e", "NCCL_IB_HCA=", "-e", "NCCL_IB_MERGE_NICS=1", "-e", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
-		"--label", "io.spark-pair.owner=spark-pair-setup", "--label", "io.spark-pair.service=vllm", "--label", "io.spark-pair.transaction=" + f.seenTX,
+		"--label", "io.dgx.owner=dgx", "--label", "io.dgx.service=vllm", "--label", "io.dgx.transaction=" + f.seenTX,
 		"-e", "VLLM_HOST_IP=192.168.100.10", "-v", home + "/.cache/huggingface:/root/.cache/huggingface",
 		"--entrypoint", "bash", testImageID, "-c", rayHeadScript, "spark-ray", "192.168.100.10", "2", "900", "bash", "-c",
 		"exec vllm serve org/model --tensor-parallel-size 2 --distributed-executor-backend ray --gpu-memory-utilization 0.7 --enable-prefix-caching --host 0.0.0.0 --port 8000 --port 8001 --max-model-len 8192"}
@@ -645,8 +645,8 @@ func TestVLLMDownRemoves(t *testing.T) {
 	for _, c := range f.calls {
 		if c.Name == "docker" && len(c.Args) > 0 && c.Args[0] == "ps" {
 			joined := strings.Join(c.Args, " ")
-			if strings.Contains(joined, "label=io.spark-pair.service=vllm") {
-				found = strings.Contains(joined, "label=io.spark-pair.owner=spark-pair-setup") && strings.Contains(joined, "{{.ID}}")
+			if strings.Contains(joined, "label=io.dgx.service=vllm") {
+				found = strings.Contains(joined, "label=io.dgx.owner=dgx") && strings.Contains(joined, "{{.ID}}")
 			}
 		}
 	}
@@ -668,7 +668,7 @@ func TestVLLMDownListFails(t *testing.T) {
 	f.runFn = func(name string, args []string, env map[string]string, stdin []byte) (string, string, int, error) {
 		if name == "docker" && len(args) > 0 && args[0] == "ps" {
 			joined := strings.Join(args, " ")
-			if strings.Contains(joined, "label=io.spark-pair.service=vllm") {
+			if strings.Contains(joined, "label=io.dgx.service=vllm") {
 				return "", "docker down", 1, nil
 			}
 		}

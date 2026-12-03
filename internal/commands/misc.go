@@ -122,7 +122,7 @@ func sparkNetResetHelper() []byte {
 	b.WriteString("if [[ $# -eq 1 && $1 == --ownership ]]; then printf '%s\\n' \"$ownership\"; exit 0; fi\n")
 	b.WriteString("[[ $# -eq 0 ]] || exit 2\n")
 	b.WriteString("if [[ \"$ownership\" == direct ]]; then\n")
-	b.WriteString("    echo \"Use spark-pair-setup.sh self --rollback to restore this direct mesh.\" >&2\n")
+	b.WriteString("    echo \"Use dgx self --rollback to restore this direct mesh.\" >&2\n")
 	b.WriteString("    exit 1\n")
 	b.WriteString("fi\n")
 	b.WriteString("rm -f /etc/netplan/40-cx7.yaml\n")
@@ -276,7 +276,7 @@ const mtuHelperScript = "#!/usr/bin/env bash\n" +
 	"        stage=$(mktemp -d \"$D/preparing.XXXXXXXX\")\n" +
 	"        if [[ -e \"$direct\" || -L \"$direct\" ]]; then\n" +
 	"            [[ ! -e \"$F\" && ! -L \"$F\" && ! -L \"$direct\" && -f \"$direct\" ]] &&\n" +
-	"                grep -Fxq '# Managed by spark-pair-setup direct mesh' \"$direct\" || exit 1\n" +
+	"                grep -Fxq -e '# Managed by dgx direct mesh' -e '# Managed by spark-pair-setup direct mesh' \"$direct\" || exit 1\n" +
 	"            F=\"$direct\"\n" +
 	"            touch \"$stage/direct\"\n" +
 	"        fi\n" +
@@ -1132,10 +1132,10 @@ func purge(r runner, args []string, stdout, stderr io.Writer) int {
 	peers := grantPeerNames()
 	hostname, _ := os.Hostname()
 	if !yes {
-		w.Printf("This removes managed spark-pair-setup configuration on %s and %d peer(s): %s.\n",
+		w.Printf("This removes managed dgx configuration on %s and %d peer(s): %s.\n",
 			hostname, len(peers), strings.Join(peers, " "))
 		if len(peers) == 0 {
-			w.Printf("This removes managed spark-pair-setup configuration on %s and 0 peer(s): none.\n", hostname)
+			w.Printf("This removes managed dgx configuration on %s and 0 peer(s): none.\n", hostname)
 		}
 		w.Printf("Kept: models, ~/src builds, docker images. Inter-node SSH access is revoked.\n")
 		if !confirmPurge() {
