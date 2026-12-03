@@ -99,7 +99,7 @@ func tuneOOM(r runner, stdout, stderr io.Writer) int {
 	// Journal every service state and file snapshot BEFORE any PreExec
 	// mutation (no mutation before journaling).
 	for _, svc := range plan.Services {
-		if _, _, err := captureService(r, tr, svc.Unit); err != nil {
+		if _, _, err := captureService(tr, svc.Unit); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}

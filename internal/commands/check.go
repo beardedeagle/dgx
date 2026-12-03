@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/beardedeagle/dgx/internal/doctor"
 	"github.com/beardedeagle/dgx/internal/fabric"
 	"github.com/beardedeagle/dgx/internal/ssh"
 )
@@ -108,11 +109,11 @@ func Check(peersArg []string, stdout, stderr io.Writer) int {
 			ok("%s: reachable, key auth works, remote user '%s'", peer, user)
 			continue
 		}
-		if _, code := runLocal("nc", "-z", "-w", "2", peer, "22"); code == 0 {
+		if ok, _ := doctor.SocketProbe(peer, 22, doctor.DefaultSocketTimeout); ok {
 			warn("%s: sshd reachable but no key auth yet; 'pair' will prompt for its password once (normal)", peer)
 			continue
 		}
-		if _, code := runLocal("ping", "-c", "1", "-W", "2", peer); code == 0 {
+		if ok, _ := doctor.Ping(peer, doctor.DefaultPingTimeout, 0, false); ok {
 			warn("%s: host up but port 22 closed/filtered; is sshd running?", peer)
 			continue
 		}

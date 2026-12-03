@@ -1,6 +1,7 @@
 package commands
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/beardedeagle/dgx/internal/doctor"
 	"github.com/beardedeagle/dgx/internal/fabric"
 )
 
@@ -114,22 +116,23 @@ func isEnabledLine(unit string) string {
 	return strings.TrimSpace(out)
 }
 
-// dockerInfoField runs one docker info --format probe with the ? fallback.
-func dockerInfoField(format string) string {
-	out, code := runLocal("docker", "info", "--format", format)
-	if code != 0 {
+// dockerInfoField mirrors docker info --format {{.Field}} through the
+// engine socket, or "?" when the engine is unreachable.
+func dockerInfoField(key string) string {
+	out, err := doctor.NewDockerClient("").InfoField(context.Background(), key)
+	if err != nil {
 		return "?"
 	}
-	return strings.TrimSpace(out)
+	return out
 }
 
-// dockerHasVLLM mirrors the vLLM image presence grep.
+// dockerHasVLLM mirrors the vLLM image presence grep through the engine.
 func dockerHasVLLM() bool {
-	out, code := runLocal("docker", "images", "--format", "{{.Repository}}:{{.Tag}}")
-	if code != 0 {
+	ok, err := doctor.NewDockerClient("").HasVLLM(context.Background())
+	if err != nil {
 		return false
 	}
-	return strings.Contains(out, "vllm")
+	return ok
 }
 
 // doctorTelemetryWarns reuses the block-level verdict of the original implementation's

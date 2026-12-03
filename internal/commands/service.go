@@ -18,26 +18,59 @@ package commands
 
 import (
 	"fmt"
-	"strings"
 
+	"github.com/beardedeagle/dgx/internal/systemd"
 	"github.com/beardedeagle/dgx/internal/tune"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
-// captureService records one unit's enablement and activity verdicts
-// (unprivileged systemctl) and journals the restore inverse via tr.Journal.
-//
-// Returns the observed verdicts, or an error naming the failure (query
-// failure, empty output, invalid verdict, or journal failure); nothing is
-// journaled when capture fails.
-func captureService(r runner, tr *tx.Tx, unit string) (enabled, active string, err error) {
-	enabled, err = captureServiceVerdict(r, unit, "is-enabled")
+// capturer is the systemd cut of captureService; tests override
+// newCapturer with a fake client.
+type capturer interface {
+	Capture(unit string) (enabled string, active string, err error)
+	Release() error
+}
+
+// systemdCapturer adapts systemd.Client to capturer.
+type systemdCapturer struct{ client systemd.Client }
+
+func (s systemdCapturer) Capture(unit string) (string, string, error) {
+	return s.client.Capture(unit)
+}
+
+func (s systemdCapturer) Release() error { return s.client.Release() }
+
+// newCapturer constructs the capturer for capture. Tests override it;
+// production uses systemd.New (the system bus).
+var newCapturer = func() (capturer, error) {
+	client, err := systemd.New()
 	if err != nil {
-		return "", "", err
+		return nil, err
 	}
-	active, err = captureServiceVerdict(r, unit, "is-active")
+	return systemdCapturer{client: client}, nil
+}
+
+// captureService records one unit's enablement and activity verdicts
+// (unprivileged DBus queries) and journals the restore inverse via
+// tr.Journal.
+//
+// Returns the observed verdicts, or an error naming the failure (bus
+// failure, empty output, invalid verdict, or journal failure); nothing
+// is journaled when capture fails.
+func captureService(tr *tx.Tx, unit string) (enabled, active string, err error) {
+	client, err := newCapturer()
 	if err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("commands: capture service %s: %w", unit, err)
+	}
+	defer client.Release()
+	enabled, active, err = client.Capture(unit)
+	if err != nil {
+		return "", "", fmt.Errorf("commands: capture service %s: %w", unit, err)
+	}
+	// Errors (bus failure, invalid name) journal nothing; missing units
+	// capture as not-found/inactive and journal normally.
+	if enabled == "" || active == "" {
+		return "", "", fmt.Errorf("commands: capture service %s: no output", unit)
 	}
 	inverse, err := tune.ServiceInverse(unit, enabled, active)
 	if err != nil {
@@ -47,20 +80,4 @@ func captureService(r runner, tr *tx.Tx, unit string) (enabled, active string, e
 		return "", "", fmt.Errorf("commands: capture service %s: journal: %w", unit, err)
 	}
 	return enabled, active, nil
-}
-
-// captureServiceVerdict runs one unprivileged systemctl verdict query and
-// returns its single-token output (command-substitution trimming). A failed
-// query that still produced output is kept (not-found); one with no output
-// is an error, mirroring the oracle's `|| [[ -n ... ]] || return` guard.
-func captureServiceVerdict(r runner, unit, sub string) (string, error) {
-	stdout, _, code, err := r.localRun("systemctl", []string{sub, unit}, nil, nil)
-	if err != nil {
-		return "", fmt.Errorf("commands: capture service %s: %s: %w", unit, sub, err)
-	}
-	verdict := strings.TrimSpace(stdout)
-	if code != 0 && verdict == "" {
-		return "", fmt.Errorf("commands: capture service %s: %s: no output", unit, sub)
-	}
-	return verdict, nil
 }

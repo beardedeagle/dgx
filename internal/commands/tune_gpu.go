@@ -104,7 +104,7 @@ func tuneGPU(r runner, stdout, stderr io.Writer) int {
 		}
 	}
 
-	if _, _, err := captureService(r, tr, plan.Services[0].Unit); err != nil {
+	if _, _, err := captureService(tr, plan.Services[0].Unit); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}

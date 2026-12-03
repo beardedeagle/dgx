@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/beardedeagle/dgx/internal/doctor"
 	"github.com/beardedeagle/dgx/internal/fabric"
 	"github.com/beardedeagle/dgx/internal/ssh"
 )
@@ -48,12 +49,12 @@ func (w *printer) doctorPeers(ifaces []string, localDrv string) {
 			if targetIP == "" {
 				continue
 			}
-			if _, code := runLocal("ping", "-c", "1", "-W", "2", targetIP); code != 0 {
+			if ok, _ := doctor.Ping(targetIP, doctor.DefaultPingTimeout, 0, false); !ok {
 				w.Printf("  %s unreachable\n", targetIP)
 				continue
 			}
 			w.Printf("  %s reachable\n", targetIP)
-			if _, code := runLocal("ping", "-M", "do", "-s", "8972", "-c", "1", "-W", "2", targetIP); code == 0 {
+			if ok, _ := doctor.Ping(targetIP, doctor.DefaultPingTimeout, doctor.DefaultJumboPayload, true); ok {
 				w.Printf("  %s jumbo-frame path OK (9000 MTU end to end)\n", targetIP)
 			} else {
 				w.Printf("  %s small-packet ping passed; jumbo-frame ping failed. Check the selected MTU.\n", targetIP)

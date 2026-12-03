@@ -118,8 +118,8 @@ func Doctor(stdout, stderr io.Writer) int {
 	w.Printf("  swap: %s | swappiness=%s | zswap=%s\n", swapLine(), readFileOr("/proc/sys/vm/swappiness", ""), readFileOr("/sys/module/zswap/parameters/enabled", "n/a"))
 	w.Printf("  systemd-oomd: %s (should be disabled once earlyoom is active)\n", isEnabledLine("systemd-oomd"))
 	if probeHas("docker") {
-		driver := dockerInfoField("{{.LoggingDriver}}")
-		live := dockerInfoField("{{.LiveRestoreEnabled}}")
+		driver := dockerInfoField("LoggingDriver")
+		live := dockerInfoField("LiveRestoreEnabled")
 		w.Printf("  docker: log-driver=%s live-restore=%s\n", driver, live)
 	}
 
