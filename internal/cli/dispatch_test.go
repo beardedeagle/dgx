@@ -131,7 +131,7 @@ func TestDoctorWithoutFabric(t *testing.T) {
 	if stdout != "" {
 		t.Errorf("doctor stdout = %q, want empty on failure (die precedes output)", stdout)
 	}
-	if !strings.Contains(stderr, "Error: ibdev2netdev missing") {
+	if !strings.Contains(stderr, "Error: no interfaces Up per ibdev2netdev") {
 		t.Errorf("stderr = %q, want the detect_ifaces die message", stderr)
 	}
 }
