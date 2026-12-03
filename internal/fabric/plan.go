@@ -7,11 +7,11 @@ import (
 	"strings"
 )
 
-// lessName compares interface names the way `sort` orders them under the
+// Less compares interface names the way `sort` orders them under the
 // original implementation's en_US locale: case-insensitive first, then a lowercase-first
 // case tie-break (so "enp1..." precedes "enP2..." — byte order reverses
 // them, putting 'P' first).
-func lessName(a, b string) bool {
+func Less(a, b string) bool {
 	la, lb := strings.ToLower(a), strings.ToLower(b)
 	if la != lb {
 		return la < lb
@@ -87,8 +87,8 @@ func ParseIdev2Netdev(output string) (ParsedIfaces, error) {
 			parsed.Links = append(parsed.Links, IfaceLink{Dev: fields[0], Iface: fields[4]})
 		}
 	}
-	sort.Slice(parsed.Ifaces, func(i, j int) bool { return lessName(parsed.Ifaces[i], parsed.Ifaces[j]) })
-	sort.Slice(parsed.Devs, func(i, j int) bool { return lessName(parsed.Devs[i], parsed.Devs[j]) })
+	sort.Slice(parsed.Ifaces, func(i, j int) bool { return Less(parsed.Ifaces[i], parsed.Ifaces[j]) })
+	sort.Slice(parsed.Devs, func(i, j int) bool { return Less(parsed.Devs[i], parsed.Devs[j]) })
 	if len(parsed.Ifaces) == 0 {
 		return ParsedIfaces{}, fmt.Errorf("fabric: parse ibdev2netdev: no interfaces Up")
 	}

@@ -9,18 +9,20 @@ import (
 	"github.com/NVIDIA/go-nvml/pkg/nvml"
 )
 
-// NVML-backed GPU telemetry (Linux + cgo). Docker-style runtime loading
-// happens inside go-nvml; a missing driver or library makes every call
-// report an error and the caller reports the shell tool's unavailable
-// verdict, exactly as a missing nvidia-smi would.
+// NVML-backed GPU telemetry (Linux + cgo). Every query goes through the
+// libnvidia-ml handle; when the library or driver is unavailable each
+// method reports an error and the caller falls back the way it did when
+// nvidia-smi was missing.
 type realtimeHost struct{}
 
 // NewGPUProvider returns the NVML-backed provider.
 func NewGPUProvider() GPUProvider { return realtimeHost{} }
 
 func (r realtimeHost) DriverVersion() (string, error) {
-	lib := nvml.New()
-	version, ret := lib.SystemGetDriverVersion()
+	if ret := nvml.Init(); ret != nvml.SUCCESS {
+		return "", fmt.Errorf("driver: %s", nvml.ErrorString(ret))
+	}
+	version, ret := nvml.SystemGetDriverVersion()
 	if ret != nvml.SUCCESS {
 		return "", fmt.Errorf("driver: %s", nvml.ErrorString(ret))
 	}
@@ -28,8 +30,10 @@ func (r realtimeHost) DriverVersion() (string, error) {
 }
 
 func (r realtimeHost) TelemetryRows() ([]string, error) {
-	lib := nvml.New()
-	count, ret := lib.DeviceGetCount()
+	if ret := nvml.Init(); ret != nvml.SUCCESS {
+		return nil, fmt.Errorf("init: %s", nvml.ErrorString(ret))
+	}
+	count, ret := nvml.DeviceGetCount()
 	if ret != nvml.SUCCESS {
 		return nil, fmt.Errorf("device count: %s", nvml.ErrorString(ret))
 	}
@@ -38,11 +42,11 @@ func (r realtimeHost) TelemetryRows() ([]string, error) {
 	}
 	rows := make([]string, 0, count)
 	for i := 0; i < count; i++ {
-		handle, ret := lib.DeviceGetHandleByIndex(i)
+		handle, ret := nvml.DeviceGetHandleByIndex(i)
 		if ret != nvml.SUCCESS {
 			return nil, fmt.Errorf("handle %d: %s", i, nvml.ErrorString(ret))
 		}
-		row, err := telemetryRow(lib, handle)
+		row, err := telemetryRow(handle)
 		if err != nil {
 			return nil, err
 		}
@@ -52,12 +56,14 @@ func (r realtimeHost) TelemetryRows() ([]string, error) {
 }
 
 func (r realtimeHost) PersistenceMode(index int) (string, error) {
-	lib := nvml.New()
-	handle, ret := lib.DeviceGetHandleByIndex(index)
+	if ret := nvml.Init(); ret != nvml.SUCCESS {
+		return "", fmt.Errorf("init: %s", nvml.ErrorString(ret))
+	}
+	handle, ret := nvml.DeviceGetHandleByIndex(index)
 	if ret != nvml.SUCCESS {
 		return "", fmt.Errorf("handle %d: %s", index, nvml.ErrorString(ret))
 	}
-	mode, ret := lib.DeviceGetPersistenceMode(handle)
+	mode, ret := nvml.DeviceGetPersistenceMode(handle)
 	if ret != nvml.SUCCESS {
 		return "", fmt.Errorf("persistence %d: %s", index, nvml.ErrorString(ret))
 	}
@@ -68,20 +74,20 @@ func (r realtimeHost) PersistenceMode(index int) (string, error) {
 }
 
 // telemetryRow formats one handle's telemetry using formatTelemetryRow.
-func telemetryRow(lib nvml.Interface, handle nvml.Device) (string, error) {
-	temp, ret := lib.DeviceGetTemperature(handle, nvml.TEMPERATURE_GPU)
+func telemetryRow(handle nvml.Device) (string, error) {
+	temp, ret := nvml.DeviceGetTemperature(handle, nvml.TEMPERATURE_GPU)
 	if ret != nvml.SUCCESS {
 		return "", fmt.Errorf("temperature: %s", nvml.ErrorString(ret))
 	}
-	powerMW, ret := lib.DeviceGetPowerUsage(handle)
+	powerMW, ret := nvml.DeviceGetPowerUsage(handle)
 	if ret != nvml.SUCCESS {
 		return "", fmt.Errorf("power: %s", nvml.ErrorString(ret))
 	}
-	clock, ret := lib.DeviceGetClockInfo(handle, nvml.CLOCK_SM)
+	clock, ret := nvml.DeviceGetClockInfo(handle, nvml.CLOCK_SM)
 	if ret != nvml.SUCCESS {
 		return "", fmt.Errorf("clock: %s", nvml.ErrorString(ret))
 	}
-	throttle, ret := lib.DeviceGetCurrentClocksThrottleReasons(handle)
+	throttle, ret := nvml.DeviceGetCurrentClocksThrottleReasons(handle)
 	if ret != nvml.SUCCESS {
 		return "", fmt.Errorf("throttle: %s", nvml.ErrorString(ret))
 	}

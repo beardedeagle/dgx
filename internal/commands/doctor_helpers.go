@@ -13,7 +13,7 @@ import (
 	"syscall"
 
 	"github.com/beardedeagle/dgx/internal/doctor"
-	"github.com/beardedeagle/dgx/internal/fabric"
+	"github.com/beardedeagle/dgx/internal/netlink"
 )
 
 // printer writes formatted lines to a writer, discarding the error (a
@@ -24,17 +24,10 @@ func (p *printer) Printf(format string, args ...any) {
 	_, _ = fmt.Fprintf(p.w, format, args...)
 }
 
-// detectIfaces runs ibdev2netdev and parses its Up interfaces, dying the
-// original implementation way when the tool or the Up set is missing. The error texts are
-// byte-verbatim original implementation die strings, punctuation included.
-//
-//nolint:staticcheck // original implementation-verbatim die strings, punctuation included
+// detectIfaces reads the Up RDMA interfaces from sysfs, dying the
+// original implementation way when the set is empty.
 func detectIfaces() ([]string, error) {
-	if _, err := exec.LookPath("ibdev2netdev"); err != nil {
-		return nil, dieError("ibdev2netdev missing; run 'install-deps' on the DGX Spark.")
-	}
-	out, _ := runLocal("ibdev2netdev")
-	parsed, err := fabric.ParseIdev2Netdev(out)
+	parsed, err := netlink.ScanSys()
 	if err != nil {
 		return nil, dieError("no interfaces Up per ibdev2netdev. Check the QSFP cable, reboot, retry.")
 	}
@@ -63,21 +56,6 @@ func memlockLimit() string {
 		return "unlimited"
 	}
 	return strconv.FormatUint(rlim.Cur/1024, 10)
-}
-
-// firstAddr extracts the IPv4 of the first line's fourth field
-// (awk '{split($4,a,"/"); print a[1]; exit}'): the first output line
-// decides, and a short first line yields empty.
-func firstAddr(out string) string {
-	lines := outputLines(out)
-	if len(lines) == 0 {
-		return ""
-	}
-	fields := strings.Fields(lines[0])
-	if len(fields) < 4 {
-		return ""
-	}
-	return strings.SplitN(fields[3], "/", 2)[0]
 }
 
 // probeHas mirrors command -v: the binary is on PATH.

@@ -62,7 +62,7 @@ func captureService(tr *tx.Tx, unit string) (enabled, active string, err error) 
 	if err != nil {
 		return "", "", fmt.Errorf("commands: capture service %s: %w", unit, err)
 	}
-	defer client.Release()
+	defer func() { _ = client.Release() }()
 	enabled, active, err = client.Capture(unit)
 	if err != nil {
 		return "", "", fmt.Errorf("commands: capture service %s: %w", unit, err)

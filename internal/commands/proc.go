@@ -145,7 +145,8 @@ func formatSwaponSize(kib int64) string {
 	return "0B"
 }
 
-// swapLine renders /proc/swaps rows as "NAME SIZE" pairs joined by spaces,
+// swapLine renders /proc/swaps rows as "NAME  SIZE" pairs (the swapon
+// display column spacing) joined by single spaces,
 // in file order (the same shape swapon --show=NAME,SIZE --noheadings gives
 // doctor). A missing or unreadable file yields the empty line, matching the
 // command substitution's silent empty verdict.
@@ -157,7 +158,7 @@ func swapLine() string {
 	rows := parseSwapsSpec(string(raw))
 	parts := make([]string, 0, len(rows))
 	for _, row := range rows {
-		parts = append(parts, row.name+" "+formatSwaponSize(row.kib))
+		parts = append(parts, row.name+"  "+formatSwaponSize(row.kib))
 	}
 	return strings.Join(parts, " ")
 }

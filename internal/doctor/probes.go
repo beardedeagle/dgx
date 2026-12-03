@@ -151,7 +151,7 @@ func Ping(host string, timeout time.Duration, size int, jumbo bool) (bool, error
 	if err != nil {
 		return false, nil
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	id := uint16(os.Getpid() & 0xffff)
 	req := encodeICMPEcho(id, 1, make([]byte, payloadSize))
 	return pingOnce(conn, dst, id, 1, req, timeout), nil
@@ -287,7 +287,7 @@ func (c *DockerClient) getJSON(ctx context.Context, path string) ([]byte, error)
 	if err != nil {
 		return nil, fmt.Errorf("doctor: docker: %w: %v", ErrDockerUnavailable, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
 		return nil, fmt.Errorf("doctor: docker: read %s: %w", path, err)

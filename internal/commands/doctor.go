@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/beardedeagle/dgx/internal/doctor"
+	"github.com/beardedeagle/dgx/internal/netlink"
 )
 
 // Doctor implements cmd_doctor: read-only host and peer diagnostics.
@@ -47,36 +48,34 @@ func Doctor(stdout, stderr io.Writer) int {
 	w.Printf("  memlock: %s   (want: unlimited; see --tune-limits)\n", memlockLimit())
 
 	for _, iface := range ifaces {
-		ipOut, _ := runLocal("ip", "-4", "-o", "addr", "show", "dev", iface)
-		ip := firstAddr(ipOut)
-		if ip == "" {
+		ip, err := netlink.AddressQuery(iface)
+		if err != nil {
 			ip = "NONE"
 		}
-		speedOut, _ := runLocal("ethtool", iface)
-		speed, err := doctor.ParseEthtoolSpeed(speedOut)
+		speed, err := netlink.Speed(iface)
 		if err != nil {
 			speed = "unknown"
 		}
 		w.Printf("  %s: ip=%s speed=%s\n", iface, ip, speed)
-		infoOut, _ := runLocal("ethtool", "-i", iface)
-		if info, err := doctor.ParseEthtoolInfo(infoOut); err == nil {
+		if info, err := netlink.Info(iface); err == nil {
 			w.Printf("    driver: %s\n", info.Driver)
 			w.Printf("    version: %s\n", info.Version)
 			w.Printf("    firmware-version: %s\n", info.FirmwareVersion)
 		}
-		ringsOut, _ := runLocal("ethtool", "-g", iface)
-		chansOut, _ := runLocal("ethtool", "-l", iface)
-		offOut, _ := runLocal("ethtool", "-k", iface)
-		if rings, err1 := doctor.ParseEthtoolRings(ringsOut); err1 == nil {
-			if chans, err2 := doctor.ParseEthtoolChannels(chansOut); err2 == nil {
-				off, err3 := doctor.ParseEthtoolOffloads(offOut)
-				if err3 != nil {
-					off = 0
-				}
-				w.Printf("    rings: rx %s->%s, tx %s->%s | channels: %s->%s | offloads on: %d\n",
-					rings.RXCurrent, rings.RXMax, rings.TXCurrent, rings.TXMax,
-					chans.Current, chans.Max, off)
+		rings, err1 := netlink.Rings(iface)
+		chans, err2 := netlink.Channels(iface)
+		if err1 == nil && err2 == nil {
+			// Offloads have no byte-exact kernel equivalent on this
+			// stack (netlink feature index space differs from the
+			// userspace alias table), so they stay on the binary.
+			offOut, _ := runLocal("ethtool", "-k", iface)
+			off, err3 := doctor.ParseEthtoolOffloads(offOut)
+			if err3 != nil {
+				off = 0
 			}
+			w.Printf("    rings: rx %s->%s, tx %s->%s | channels: %s->%s | offloads on: %d\n",
+				rings.RXCurrent, rings.RXMax, rings.TXCurrent, rings.TXMax,
+				chans.Current, chans.Max, off)
 		}
 	}
 
