@@ -15,6 +15,7 @@ import (
 
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/crypto/ssh/knownhosts"
+	"golang.org/x/term"
 )
 
 // Run executes one ssh invocation with args and returns the remote
@@ -86,7 +87,7 @@ func RunWithConfig(cfg Config, stdin io.Reader, stdout, stderr io.Writer) (int, 
 	if effUser == "" {
 		return -1, fmt.Errorf("ssh: run: empty user")
 	}
-	auth, err := authMethodsFor(identityFiles)
+	auth, err := authMethodsFor(cfg, effUser, dialHost, identityFiles)
 	if err != nil {
 		return -1, fmt.Errorf("ssh: run: %w", err)
 	}
@@ -265,15 +266,14 @@ func resolveConnection(cfg Config) (user, dialHost string, port int, identityFil
 	return user, dialHost, port, identityFiles, policy
 }
 
-// authMethodsFor builds the publickey-only auth methods (BatchMode
-// never prompts: no password, no keyboard-interactive, and a
-// passphrase-protected key is skipped, never prompted for). Explicit
-// files (CLI -i plus ssh_config IdentityFile) are tried first; when
-// neither names a file the default ~/.ssh/id_* files are appended,
-// matching the binary's default-appended identities. ssh-agent is not
-// consulted (a key that lives only in an agent therefore fails
-// closed, unlike the binary).
-func authMethodsFor(identityFiles []string) ([]ssh.AuthMethod, error) {
+// authMethodsFor builds the auth methods: publickey first (explicit files,
+// then ssh_config identity files, then the default ~/.ssh/id_* files,
+// matching the binary), then — unless BatchMode is set — keyboard-
+// interactive prompting on /dev/tty (the oracle's first-pair password
+// prompt). BatchMode never prompts, and passphrase-protected keys are
+// skipped, never prompted for. ssh-agent is not consulted (a key that
+// lives only in an agent therefore fails closed, unlike the binary).
+func authMethodsFor(cfg Config, user, host string, identityFiles []string) ([]ssh.AuthMethod, error) {
 	files := append([]string(nil), identityFiles...)
 	if len(files) == 0 {
 		files = defaultIdentityFiles()
@@ -288,6 +288,19 @@ func authMethodsFor(identityFiles []string) ([]ssh.AuthMethod, error) {
 		}
 		methods = append(methods, ssh.PublicKeys(signer))
 	}
+	if !cfg.BatchMode {
+		methods = append(methods, ssh.KeyboardInteractive(func(userName, instructions string, questions []string, echos []bool) (answers []string, err error) {
+			password, err := ttyPassword(user, host)
+			if err != nil {
+				return nil, err
+			}
+			answers = make([]string, len(questions))
+			for i := range answers {
+				answers[i] = password
+			}
+			return answers, nil
+		}))
+	}
 	if len(methods) == 0 {
 		if lastErr != nil {
 			return nil, fmt.Errorf("no usable identity (%v)", lastErr)
@@ -295,6 +308,36 @@ func authMethodsFor(identityFiles []string) ([]ssh.AuthMethod, error) {
 		return nil, fmt.Errorf("no usable identity")
 	}
 	return methods, nil
+}
+
+// openTTY opens /dev/tty read/write (the interactive prompt channel).
+// readPassword reads one password with echo disabled.
+var openTTY = func() (*os.File, error) { return os.OpenFile("/dev/tty", os.O_RDWR, 0) }
+
+func readPassword(fd int) ([]byte, error) { return term.ReadPassword(fd) }
+
+// ttyPassword reads one password line from /dev/tty with echo disabled,
+// printing "<user>@<host>'s password: " first (the ssh binary's prompt).
+// It is a seam so tests can substitute a canned reader. Without a tty it
+// fails closed: BatchMode callers never reach here, and interactive
+// callers without a terminal get an error instead of a hang.
+var ttyPassword = func(user, host string) (string, error) {
+	tty, err := openTTY()
+	if err != nil {
+		return "", fmt.Errorf("no usable identity (password prompt unavailable: %v)", err)
+	}
+	defer func() { _ = tty.Close() }()
+	if _, err := fmt.Fprintf(tty, "%s@%s's password: ", user, host); err != nil {
+		return "", err
+	}
+	password, err := readPassword(int(tty.Fd()))
+	if err != nil {
+		return "", err
+	}
+	if _, err := fmt.Fprint(tty, "\n"); err != nil {
+		return "", err
+	}
+	return string(password), nil
 }
 
 // defaultIdentityFiles lists the ssh default private keys under

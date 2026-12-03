@@ -6,6 +6,8 @@ package commands
 
 import (
 	"bytes"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -237,6 +239,46 @@ func TestVerifyPeersIdentityMismatch(t *testing.T) {
 	code := verifyPeers(f, "spark-2=2", "192.168", []string{"enP1p2s0"}, &out, &serr)
 	if code != 1 || !strings.Contains(serr.String(), "SSH identity at 192.168.100.11 changed from spark-2 to spark-9") {
 		t.Errorf("code = %d, stderr = %q, want identity die", code, serr.String())
+	}
+}
+
+func TestSSHHostnameFirstPairFallback(t *testing.T) {
+	// First attempt (strict BatchMode) fails; the fallback must switch to
+	// accept-new interactive (no BatchMode) and succeed.
+	var attempts [][]string
+	orig := sshRun
+	sshRun = func(args []string, _ io.Reader, stdout, stderr io.Writer) (int, error) {
+		attempts = append(attempts, append([]string(nil), args...))
+		if len(attempts) == 1 {
+			return -1, fmt.Errorf("strict dial failed")
+		}
+		if stdout != nil {
+			_, _ = stdout.Write([]byte("spark-9\n"))
+		}
+		return 0, nil
+	}
+	t.Cleanup(func() { sshRun = orig })
+	name, ok := sshHostname("spark", "spark-9")
+	if !ok || name != "spark-9" {
+		t.Fatalf("name = %q, ok = %v, want spark-9", name, ok)
+	}
+	if len(attempts) != 2 {
+		t.Fatalf("attempts = %d, want 2", len(attempts))
+	}
+	joined := strings.Join(attempts[1], " ")
+	if !strings.Contains(joined, "accept-new") || strings.Contains(joined, "BatchMode") {
+		t.Errorf("second attempt = %q, want accept-new interactive (no BatchMode)", joined)
+	}
+}
+
+func TestSSHHostnameBothFail(t *testing.T) {
+	orig := sshRun
+	sshRun = func(args []string, _ io.Reader, stdout, stderr io.Writer) (int, error) {
+		return -1, fmt.Errorf("unreachable")
+	}
+	t.Cleanup(func() { sshRun = orig })
+	if _, ok := sshHostname("spark", "nope"); ok {
+		t.Error("ok = true, want false when both attempts fail")
 	}
 }
 

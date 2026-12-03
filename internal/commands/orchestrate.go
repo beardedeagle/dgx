@@ -602,6 +602,15 @@ func pairOrchestrate(r runner, flags PairFlags, tr *tx.Tx, stdout, stderr io.Wri
 	k := 1
 	for _, peer := range flags.Positional {
 		k++
+		// peer_connect snapshots the ssh paths before first contact
+		// (accept-new may append known_hosts; rollback must restore it).
+		home := os.Getenv("HOME")
+		for _, path := range []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".ssh", "known_hosts")} {
+			if _, err := snapshotDirAware(r, tr, path, false); err != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+				return 1
+			}
+		}
 		name, ok := sshHostname(peerUser(), peer)
 		if !ok {
 			return requireFail(stderr, "cannot reach "+peer+"; check the name/IP and key auth")

@@ -1,12 +1,13 @@
 // Tests for sync-models and tune-inference against fakeRunner (no live
-// hosts, no real rsync/systemctl/ssh). The sync peer-prepare seam and the
-// runner record every call so the exact argv vectors and output bytes can be
-// asserted.
+// hosts, no real systemctl/ssh). The sync peer-prepare and copy seams are
+// substituted per test; the runner records every call so exact argv vectors
+// and output bytes can be asserted.
 package commands
 
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -64,8 +65,24 @@ func swapSyncPeerPrepare(t *testing.T, fn func(target string) error) *[]string {
 	return &got
 }
 
+// swapSyncCopyPeer replaces syncCopyPeer for one test and records calls.
+func swapSyncCopyPeer(t *testing.T, fn func(target, src, destParent string, tr *tx.Tx, stderr io.Writer) error) *[][]string {
+	t.Helper()
+	var got [][]string
+	old := syncCopyPeer
+	syncCopyPeer = func(target, src, destParent string, tr *tx.Tx, stderr io.Writer) error {
+		got = append(got, []string{target, src, destParent})
+		if fn != nil {
+			return fn(target, src, destParent, tr, stderr)
+		}
+		return nil
+	}
+	t.Cleanup(func() { syncCopyPeer = old })
+	return &got
+}
+
 // syncModelDir creates a models directory under a temp root and returns the
-// untrimmed source and its parent (the rsync destination prefix dirname).
+// untrimmed source and its parent (the sync destination prefix dirname).
 func syncModelDir(t *testing.T) (src, parent string) {
 	t.Helper()
 	parent = t.TempDir()
@@ -77,7 +94,7 @@ func syncModelDir(t *testing.T) (src, parent string) {
 }
 
 func TestSyncModelsUsage(t *testing.T) {
-	f := &fakeRunner{look: map[string]bool{"rsync": true}}
+	f := &fakeRunner{}
 	code, _, serr, _ := runInference(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		return syncModels(r, nil, switchedHosts, "spark-1", false, out, serr)
 	})
@@ -90,7 +107,7 @@ func TestSyncModelsUsage(t *testing.T) {
 }
 
 func TestSyncModelsEmptyArg(t *testing.T) {
-	f := &fakeRunner{look: map[string]bool{"rsync": true}}
+	f := &fakeRunner{}
 	code, _, serr, _ := runInference(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		return syncModels(r, []string{""}, switchedHosts, "spark-1", false, out, serr)
 	})
@@ -103,7 +120,7 @@ func TestSyncModelsEmptyArg(t *testing.T) {
 }
 
 func TestSyncModelsNotADirectory(t *testing.T) {
-	f := &fakeRunner{look: map[string]bool{"rsync": true}}
+	f := &fakeRunner{}
 	file := filepath.Join(t.TempDir(), "afile")
 	if err := os.WriteFile(file, []byte("x\n"), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
@@ -120,7 +137,7 @@ func TestSyncModelsNotADirectory(t *testing.T) {
 }
 
 func TestSyncModelsMissingPath(t *testing.T) {
-	f := &fakeRunner{look: map[string]bool{"rsync": true}}
+	f := &fakeRunner{}
 	missing := filepath.Join(t.TempDir(), "nope")
 	code, _, serr, _ := runInference(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		return syncModels(r, []string{missing}, switchedHosts, "spark-1", false, out, serr)
@@ -135,7 +152,7 @@ func TestSyncModelsMissingPath(t *testing.T) {
 
 func TestSyncModelsRoot(t *testing.T) {
 	src, _ := syncModelDir(t)
-	f := &fakeRunner{isRootVal: true, look: map[string]bool{"rsync": true}}
+	f := &fakeRunner{isRootVal: true}
 	code, _, serr, _ := runInference(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		return syncModels(r, []string{src}, switchedHosts, "spark-1", false, out, serr)
 	})
@@ -147,23 +164,23 @@ func TestSyncModelsRoot(t *testing.T) {
 	}
 }
 
-func TestSyncModelsMissingRsync(t *testing.T) {
+func TestSyncModelsNoRsyncBinaryNeeded(t *testing.T) {
+	// No rsync on PATH: sync needs no external copy tool.
 	src, _ := syncModelDir(t)
-	f := &fakeRunner{look: map[string]bool{}}
+	f := &fakeRunner{}
+	swapSyncPeerPrepare(t, nil)
+	swapSyncCopyPeer(t, nil)
 	code, _, serr, _ := runInference(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		return syncModels(r, []string{src}, switchedHosts, "spark-1", false, out, serr)
 	})
-	if code != 1 {
-		t.Fatalf("code = %d, want 1", code)
-	}
-	if want := "Error: rsync missing; run 'install-deps' on each Spark.\n"; serr != want {
-		t.Errorf("stderr = %q, want %q", serr, want)
+	if code != 0 {
+		t.Fatalf("code = %d, want 0 (stderr %q)", code, serr)
 	}
 }
 
 func TestSyncModelsNoPeers(t *testing.T) {
 	src, _ := syncModelDir(t)
-	f := &fakeRunner{look: map[string]bool{"rsync": true}}
+	f := &fakeRunner{}
 	code, _, serr, _ := runInference(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		return syncModels(r, []string{src}, "127.0.0.1 localhost\n", "spark-1", false, out, serr)
 	})
@@ -177,7 +194,7 @@ func TestSyncModelsNoPeers(t *testing.T) {
 
 func TestSyncModelsPeerPrepareFailure(t *testing.T) {
 	src, parent := syncModelDir(t)
-	f := &fakeRunner{look: map[string]bool{"rsync": true}}
+	f := &fakeRunner{}
 	swapSyncPeerPrepare(t, func(target string) error {
 		return fmt.Errorf("commands: peer prepare %s: not yet implemented", target)
 	})
@@ -194,17 +211,18 @@ func TestSyncModelsPeerPrepareFailure(t *testing.T) {
 	if want := "commands: peer prepare spark-2-cx0: not yet implemented\n"; serr != want {
 		t.Errorf("stderr = %q, want %q", serr, want)
 	}
-	if len(f.callsTo("rsync")) != 0 {
-		t.Errorf("rsync calls = %d, want none after prepare failure", len(f.callsTo("rsync")))
+	if len(f.calls) != 0 {
+		t.Errorf("runner calls = %d, want none after prepare failure", len(f.calls))
 	}
 }
 
 func TestSyncModelsHappy(t *testing.T) {
 	src, parent := syncModelDir(t)
-	f := &fakeRunner{look: map[string]bool{"rsync": true}}
+	f := &fakeRunner{}
 	prepared := swapSyncPeerPrepare(t, nil)
+	copied := swapSyncCopyPeer(t, nil)
 	code, out, serr, _ := runInference(t, f, func(r runner, out, serr *bytes.Buffer) int {
-		// Trailing slash: trimmed before the rsync argv and the echo lines.
+		// Trailing slash: trimmed before the echo lines.
 		return syncModels(r, []string{src + "/"}, switchedHosts, "spark-1", false, out, serr)
 	})
 	if code != 0 {
@@ -219,18 +237,21 @@ func TestSyncModelsHappy(t *testing.T) {
 	if len(*prepared) != 2 || (*prepared)[0] != "spark-2-cx0" || (*prepared)[1] != "spark-3-cx0" {
 		t.Errorf("prepared targets = %q, want [spark-2-cx0 spark-3-cx0]", *prepared)
 	}
-	assertArgv(t, f, "rsync", 0, "-aH", "--partial", "--inplace", "--info=progress2",
-		"--rsync-path=rsync", "-e", "ssh -o BatchMode=yes -o ControlPersist=no",
-		src, "spark-test@spark-2-cx0:"+parent+"/")
-	assertArgv(t, f, "rsync", 1, "-aH", "--partial", "--inplace", "--info=progress2",
-		"--rsync-path=rsync", "-e", "ssh -o BatchMode=yes -o ControlPersist=no",
-		src, "spark-test@spark-3-cx0:"+parent+"/")
+	if len(*copied) != 2 || (*copied)[0][0] != "spark-2-cx0" || (*copied)[1][0] != "spark-3-cx0" {
+		t.Errorf("copy targets = %q, want spark-2-cx0/spark-3-cx0", *copied)
+	}
+	for _, call := range *copied {
+		if call[1] != src || call[2] != parent {
+			t.Errorf("copy argv = %q, want [target src parent]", call)
+		}
+	}
 }
 
 func TestSyncModelsDirect(t *testing.T) {
 	src, parent := syncModelDir(t)
-	f := &fakeRunner{look: map[string]bool{"rsync": true}}
+	f := &fakeRunner{}
 	prepared := swapSyncPeerPrepare(t, nil)
+	copied := swapSyncCopyPeer(t, nil)
 	code, out, serr, _ := runInference(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		return syncModels(r, []string{src}, directHosts, "spark-1", true, out, serr)
 	})
@@ -246,31 +267,25 @@ func TestSyncModelsDirect(t *testing.T) {
 	if len(*prepared) != 1 || (*prepared)[0] != "spark-2-mgmt" {
 		t.Errorf("prepared targets = %q, want [spark-2-mgmt]", *prepared)
 	}
-	assertArgv(t, f, "rsync", 0, "-aH", "--partial", "--inplace", "--info=progress2",
-		"--rsync-path=rsync", "-e", "ssh -o BatchMode=yes -o ControlPersist=no",
-		src, "spark-test@spark-2-mgmt:"+parent+"/")
+	if len(*copied) != 1 || (*copied)[0][0] != "spark-2-mgmt" {
+		t.Errorf("copy targets = %q, want [spark-2-mgmt]", *copied)
+	}
 }
 
-func TestSyncModelsRsyncFailure(t *testing.T) {
+func TestSyncModelsCopyFailure(t *testing.T) {
 	src, _ := syncModelDir(t)
-	f := &fakeRunner{look: map[string]bool{"rsync": true}}
-	f.runFn = func(name string, _ []string, _ map[string]string, _ []byte) (string, string, int, error) {
-		if name == "rsync" {
-			return "", "rsync: link_stat failed\n", 23, nil
-		}
-		return "", "", 0, nil
-	}
+	f := &fakeRunner{}
 	swapSyncPeerPrepare(t, nil)
+	swapSyncCopyPeer(t, func(target, srcArg, destParent string, tr *tx.Tx, stderr io.Writer) error {
+		return fmt.Errorf("commands: sync-models: peer %s: boom", target)
+	})
 	code, _, serr, _ := runInference(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		return syncModels(r, []string{src}, switchedHosts, "spark-1", false, out, serr)
 	})
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
-	if !strings.Contains(serr, "rsync: link_stat failed") {
-		t.Errorf("stderr = %q, want forwarded rsync stderr", serr)
-	}
-	if !strings.Contains(serr, "commands: rsync "+src+" to spark-2-cx0: exit 23") {
+	if !strings.Contains(serr, "commands: sync-models: peer spark-2-cx0: boom") {
 		t.Errorf("stderr = %q, want operation + target context", serr)
 	}
 }

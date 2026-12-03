@@ -1,7 +1,8 @@
 // sync-models and tune-inference (cmd_sync_models, cmd_tune_inference).
 //
-// sync-models copies a local model directory to every pair peer with rsync
-// over the fabric. tune-inference installs an ollama systemd drop-in (flash
+// sync-models streams a local model directory to every pair peer in pure
+// Go over the ssh SDK (archive modes, symlink targets, hard links, file
+// mtimes; see sync.go). tune-inference installs an ollama systemd drop-in (flash
 // attention, quantized KV cache, OLLAMA_HOST) when ollama is present and
 // always prints the llama.cpp example. Both mirror the oracle command shape:
 // arm the transaction, require a regular user, then run the plan (sync-models
@@ -11,15 +12,14 @@
 // tx.Release.
 //
 // Deliberate divergences from the oracle:
-//   - rsync-path is the plain "rsync" binary on the peer. The oracle resolves
-//     it through peer_rsync_path, which dispatches through _run-command (and
-//     therefore peer_stage) — a shell-function dispatcher with no Go
-//     equivalent yet. Plain "rsync" is the honest fallback until that
-//     transport lands (see RunCommand in misc.go).
+//   - The copy is a full tree stream, not rsync's delta transfer: identical
+//     trees cost full bytes (no rolling checksums), device/socket nodes are
+//     skipped, and progress is a per-peer file/byte summary on stderr
+//     instead of --info=progress2 (whose text is dynamic anyway).
 //   - peer_prepare rides the syncPeerPrepare seam (tests substitute a fake);
-//     its default reports not-implemented, matching the grant/purge seams.
-//     The oracle additionally journals rollback_peer from inside
-//     peer_prepare; the port's hook journals nothing yet.
+//     the default stages the running binary and runs _prepare-peer on it
+//     (see peertransport.go), journaling the peer rollback inverse like the
+//     oracle's rollback_peer journal.
 //   - The drop-in's EnvironmentFile keeps the literal "$HOME" path. The
 //     oracle's unquoted heredoc would expand it to the invoking shell's home
 //     at write time; systemd EnvironmentFile does not expand $HOME, so the
@@ -63,14 +63,15 @@ var syncPeerPrepare = func(target string) error {
 }
 
 // SyncModels implements sync-models: copy one local model directory to every
-// pair peer with rsync over the fabric.
+// pair peer, streamed in pure Go over the ssh SDK to the peer's staged
+// _sync-receive (no rsync binary, no ssh binary).
 //
 // Args: args carry the local model directory (exactly one; extras ignored).
 // stdout and stderr receive the command's output.
 //
-// Returns: 0 on success; 1 after a die (usage, not-a-directory, root, missing
-// rsync, no peers) or an operational failure (arm, peer prepare, rsync). The
-// held transaction is left for the dispatch tail (accept on 0, rollback on 1).
+// Returns: 0 on success; 1 after a die (usage, not-a-directory, root, no
+// peers) or an operational failure (arm, peer prepare, sync). The held
+// transaction is left for the dispatch tail (accept on 0, rollback on 1).
 func SyncModels(args []string, stdout, stderr io.Writer) int {
 	hostname, _ := os.Hostname()
 	return syncModels(realRunner{}, args, hostsFile(), hostname, fabricLayout() == "direct", stdout, stderr)
@@ -84,22 +85,19 @@ func syncModels(r runner, args []string, hosts, hostname string, direct bool, st
 	if info, err := os.Stat(src); err != nil || !info.IsDir() {
 		return requireFail(stderr, "not a directory: "+src)
 	}
-	if _, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID")); err != nil {
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
 	if r.isRoot() {
 		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
 	}
-	if !r.lookPath("rsync") {
-		return requireFail(stderr, "rsync missing; run 'install-deps' on each Spark.")
-	}
 	peers := peerNames(hosts, hostname, direct)
 	if len(peers) == 0 {
 		return requireFail(stderr, "no pair peers found in /etc/hosts; run 'pair' first.")
 	}
 	w := &printer{w: stdout}
-	user := os.Getenv("USER")
 	dir := filepath.Dir(src)
 	for _, peer := range peers {
 		target := clusterTransferHost(peer, hosts, direct)
@@ -108,25 +106,8 @@ func syncModels(r runner, args []string, hosts, hostname string, direct bool, st
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
-		argv := []string{
-			"-aH", "--partial", "--inplace", "--info=progress2",
-			"--rsync-path=rsync",
-			"-e", "ssh -o BatchMode=yes -o ControlPersist=no",
-			src, user + "@" + target + ":" + dir + "/",
-		}
-		out, serr, code, err := r.localRun("rsync", argv, nil, nil)
-		if out != "" {
-			_, _ = fmt.Fprint(stdout, out)
-		}
-		if serr != "" {
-			_, _ = fmt.Fprint(stderr, serr)
-		}
-		if err != nil {
-			_, _ = fmt.Fprintf(stderr, "commands: rsync %s to %s: %v\n", src, target, err)
-			return 1
-		}
-		if code != 0 {
-			_, _ = fmt.Fprintf(stderr, "commands: rsync %s to %s: exit %d\n", src, target, code)
+		if err := syncCopyPeer(target, src, dir, tr, stderr); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
 	}

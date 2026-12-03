@@ -19,7 +19,9 @@ and `ibdev2netdev` parsing, `doctor`, `check`, host tuning, `install-deps`,
 `bench`/`autotune`, the NCCL workflow, serving setup (`setup-vllm`,
 `vllm-up`/`vllm-down`, `sglang-up`/`sglang-down`, `_client-serve`), the
 `mac` client commands, `grant`/`purge` with peer staging over the ssh SDK,
-`sync-models`, `tune-inference`, and the transaction-context internal
+`sync-models` (pure-Go tree stream over the ssh SDK, no rsync binary),
+`tune-inference`, first-pair password prompting over /dev/tty
+(keyboard-interactive auth, no ssh binary), and the transaction-context internal
 commands (`_prepare-peer`, `_prepare-commit`, `_commit-local`,
 `_trust-local`, `_check-pair-network`, `_register-existing`,
 `_verify-existing`, `_docker-group`, `_refresh-env`). `pair`/`self` fully

@@ -23,6 +23,7 @@ var commandNames = map[string]bool{
 	"_commit-local": true, "_state-publish": true, "_grant-local": true,
 	"_trust-local": true, "_check-pair-network": true, "_register-existing": true,
 	"_verify-existing": true, "_docker-group": true, "_refresh-env": true,
+	"_sync-receive": true,
 	// User-facing commands:
 	"install-deps": true, "pair": true, "self": true, "grant": true,
 	"bench": true, "harden-sudo": true, "harden-sshd": true,
@@ -157,6 +158,12 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		return commands.DockerGroup(stdout, stderr)
 	case "_refresh-env":
 		return commands.RefreshEnv(stdout, stderr)
+	case "_sync-receive":
+		dest := ""
+		if len(argv) > 1 {
+			dest = argv[1]
+		}
+		return commands.SyncReceive(dest, os.Stdin, stdout, stderr)
 	case "tune-sysctl":
 		return commands.TuneSysctl(stdout, stderr)
 	case "tune-limits":

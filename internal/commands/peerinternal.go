@@ -620,15 +620,37 @@ func ensureSharedKey(r runner, home string, stdout io.Writer) error {
 	return nil
 }
 
-// sshHostname runs ssh hostname against host through the ssh SDK seam
-// (BaseArgs head plus <user>@<host>). It returns the trimmed hostname and
-// whether the dial succeeded.
+// sshHostname runs ssh hostname against host through the ssh SDK seam.
+// It first tries the strict publickey path (BaseArgs head); on failure it
+// falls back to the oracle's first-pair path: accept-new host key with
+// interactive password prompting (no BatchMode), which prompts on /dev/tty.
+// It returns the trimmed hostname and whether the dial succeeded.
 func sshHostname(user, host string) (string, bool) {
-	base, err := sshkit.BaseArgs("", false)
-	if err != nil {
-		return "", false
+	if name, ok := sshHostnameOnce(user, host, false); ok {
+		return name, true
 	}
-	args := append(append([]string{}, base...), user+"@"+host, "hostname")
+	return sshHostnameOnce(user, host, true)
+}
+
+// sshHostnameOnce runs one ssh hostname attempt: interactive selects the
+// first-pair argument shape (accept-new, no BatchMode => password prompt).
+func sshHostnameOnce(user, host string, interactive bool) (string, bool) {
+	var args []string
+	if interactive {
+		args = []string{
+			"-o", "StrictHostKeyChecking=accept-new",
+			"-o", "ConnectTimeout=8",
+			"-o", "ServerAliveInterval=5",
+			"-o", "ServerAliveCountMax=3",
+			user + "@" + host, "hostname",
+		}
+	} else {
+		base, err := sshkit.BaseArgs("", false)
+		if err != nil {
+			return "", false
+		}
+		args = append(append([]string{}, base...), user+"@"+host, "hostname")
+	}
 	var out, serr bytes.Buffer
 	code, runErr := sshRun(args, nil, &out, &serr)
 	if runErr != nil || code != 0 {

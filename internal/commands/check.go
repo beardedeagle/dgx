@@ -58,7 +58,7 @@ func Check(peersArg []string, stdout, stderr io.Writer) int {
 	} else {
 		warn("nvidia-smi problem")
 	}
-	checkTool("rsync", "rsync", "rsync missing; run 'install-deps' for sync-models")
+	// No rsync probe: sync-models streams in pure Go (sync.go).
 	checkTool("iperf3", "iperf3", "iperf3 missing; run 'install-deps' for bench/autotune")
 	checkTool("mpirun", "Open MPI", "mpirun missing; run 'install-deps' for NCCL tests")
 	checkTool("docker", "docker", "docker missing; needed by the vllm commands")

@@ -149,7 +149,7 @@ func peerRollbackInverse(target, dgxPath, runID string) string {
 func peerPrepareReal(r runner, tr *tx.Tx, target, runID, base string) (string, error) {
 	home := os.Getenv("HOME")
 	for _, path := range []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".ssh", "known_hosts")} {
-		if _, err := snapshotAndJournal(r, tr, path, false); err != nil {
+		if _, err := snapshotDirAware(r, tr, path, false); err != nil {
 			return "", err
 		}
 	}
