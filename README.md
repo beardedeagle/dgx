@@ -15,10 +15,19 @@ Retry with `_rollback-local <run-id>` (see `dgx --help`).
 
 Implemented: dispatch, help/version, state publishing with checksum
 validation, the transaction journal with `_rollback-local` recovery, netplan
-and `ibdev2netdev` parsing, `doctor`, `check`, and the pure layers behind
-the remaining commands (host-tuning contents, NCCL routing and
-verification, SSH transport). Commands without an implementation yet print
-a "not yet implemented" diagnostic naming the area that owns them.
+and `ibdev2netdev` parsing, `doctor`, `check`, host tuning, `install-deps`,
+`bench`/`autotune`, the NCCL workflow, serving setup (`setup-vllm`,
+`vllm-up`/`vllm-down`, `sglang-up`/`sglang-down`, `_client-serve`), the
+`mac` client commands, `grant`/`purge` with peer staging over the ssh SDK,
+`sync-models`, `tune-inference`, and the transaction-context internal
+commands (`_prepare-peer`, `_prepare-commit`, `_commit-local`,
+`_trust-local`, `_check-pair-network`, `_register-existing`,
+`_verify-existing`, `_docker-group`, `_refresh-env`). `pair`/`self` fully
+validate flags, arm the transaction, and detect interfaces; live mesh
+orchestration (peer bootstrap, netplan/hosts application, direct-mesh
+ownership, existing-fabric registration) is still pending hardware
+verification. Anything without an implementation prints a
+"not yet implemented" diagnostic naming the area that owns it.
 
 ## Build and test
 

@@ -60,8 +60,7 @@ var tailOptOuts = map[string]bool{
 //     (the original implementation's `*)` branch);
 //   - version/--version/-v: the version line on stdout, exit 0;
 //   - help/--help/-h: the usage body on stdout, exit 0;
-//   - any other known original implementation command: recognized but not yet ported —
-//     a clear "not yet implemented" on stderr, exit 1.
+//   - any other known command: dispatched to its implementation.
 //
 // When a command arms a transaction (runs that do), the original implementation's transaction
 // tail runs: the run is accepted on success and rolled back on failure. The
@@ -134,6 +133,30 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		return commands.PurgeLocal(argv[1:], stdout, stderr)
 	case "mac":
 		return commands.Mac(argv, stdout, stderr)
+	case "_client-serve":
+		return commands.ClientServe(argv[1:], os.Stdin, stdout, stderr)
+	case "sync-models":
+		return commands.SyncModels(argv[1:], stdout, stderr)
+	case "tune-inference":
+		return commands.TuneInference(argv[1:], stdout, stderr)
+	case "_prepare-peer":
+		return commands.PreparePeer(argv[1:], stdout, stderr)
+	case "_prepare-commit":
+		return commands.PrepareCommit(stdout, stderr)
+	case "_commit-local":
+		return commands.CommitLocal(stdout, stderr)
+	case "_trust-local":
+		return commands.TrustLocal(os.Stdin, stdout, stderr)
+	case "_check-pair-network":
+		return commands.CheckPairNetwork(argv[1:], stdout, stderr)
+	case "_register-existing":
+		return commands.RegisterExisting(argv[1:], stdout, stderr)
+	case "_verify-existing":
+		return commands.VerifyExisting(stdout, stderr)
+	case "_docker-group":
+		return commands.DockerGroup(stdout, stderr)
+	case "_refresh-env":
+		return commands.RefreshEnv(stdout, stderr)
 	case "tune-sysctl":
 		return commands.TuneSysctl(stdout, stderr)
 	case "tune-limits":

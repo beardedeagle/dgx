@@ -952,24 +952,19 @@ func SelfRollbackPlan(ownership string) (string, bool) {
 	return "reset netplan; remove_hosts_block", false
 }
 
-// errPendingMesh is returned after the local validation gates when the
-// remaining peer/mesh phases need live hardware. It is the honest M3 marker:
-// callers on a non-DGX host never see it (detection fails first), and on a
-// DGX the operator runs the hardware slice next rather than claiming a
-// success the port has not yet verified.
-var errPendingMesh = errors.New("pair: live mesh orchestration (peer SSH / mesh guard apply) is pending hardware verification")
-
-// Pair implements cmd_pair's validation surface and local gates. It parses,
-// expands, validates, checks root, arms the transaction, validates sudo and
-// (for non-direct) detects interfaces, then stops at the pending peer/mesh
-// boundary. Direct provisioning skips interface detection like the oracle.
-// The held transaction is left for the dispatch tail (accept on 0, rollback
-// on 1); the pending path returns 1 so it rolls back the local arm.
+// Pair implements cmd_pair: validation surface, transaction, interface
+// detection, peer discovery, and the switched orchestration (node-1
+// configuration, peer bootstrap, peer node configuration, host names,
+// verification, state publication). Direct provisioning and existing-fabric
+// registration stop at their pending hardware-verification boundaries after
+// peer discovery. Direct provisioning skips interface detection like the
+// oracle. The held transaction is left for the dispatch tail (accept on 0,
+// rollback on 1).
 //
 // Args: args are the arguments after "pair"; stdout/stderr receive output.
 //
-// Returns: 0 only if the whole orchestration ever ran (currently never —
-// the peer phases are pending); 1 after a die-style message.
+// Returns: 0 on a complete switched run; 1 after a die-style message or a
+// pending-mode boundary.
 func Pair(args []string, stdout, stderr io.Writer) int {
 	return pair(realRunner{}, args, stdout, stderr)
 }
@@ -1001,7 +996,8 @@ func pair(r runner, args []string, stdout, stderr io.Writer) int {
 		w.Printf("Note: SSH keys, ~/.ssh/config, sudo/sysctl/sshd changes left in place.\n")
 		return 1
 	}
-	if _, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID")); err != nil {
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
@@ -1022,20 +1018,17 @@ func pair(r runner, args []string, stdout, stderr io.Writer) int {
 	}
 	_ = NetplanKindForPair(flags)
 	_ = MeshGuardSequence(NetplanKindForPair(flags))
-	_, _ = fmt.Fprintln(stderr, errPendingMesh.Error())
-	return 1
+	return pairOrchestrate(r, flags, tr, stdout, stderr)
 }
 
-// Self implements cmd_self's validation surface and local gates: parse,
-// expand, node gate, roster gate, root, transaction arm, sudo validation,
-// interface detection and switched-netplan render. With --roster it would
-// also install the hosts block through the elevated path; peer mesh phases
-// stop at the same pending boundary as Pair.
+// Self implements cmd_self: parse, expand, node/roster gates, root,
+// transaction, sudo validation, interface detection, and the local node
+// configuration (netplan, optional installs, shared key, fabric env, hosts
+// block). It is also the peer-side workhorse pair's Step 3 invokes.
 //
 // Args: args are the arguments after "self"; stdout/stderr receive output.
 //
-// Returns: 0 only on a full run (currently never — peer phases pending); 1
-// after a die-style message.
+// Returns: 0 on a complete run; 1 after a die-style message.
 func Self(args []string, stdout, stderr io.Writer) int {
 	return self(realRunner{}, args, stdout, stderr)
 }
@@ -1073,7 +1066,8 @@ func self(r runner, args []string, stdout, stderr io.Writer) int {
 	if recommendedLine != "" {
 		sw.Printf("%s\n", recommendedLine)
 	}
-	if _, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID")); err != nil {
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
@@ -1090,18 +1084,10 @@ func self(r runner, args []string, stdout, stderr io.Writer) int {
 	if err != nil || code != 0 {
 		return requireFail(stderr, "ibdev2netdev missing; run 'install-deps' on the DGX Spark.")
 	}
-	ifaces, _, err := DetectIdev2Netdev(outBytes, true)
+	ifaces, devs, err := DetectIdev2Netdev(outBytes, true)
 	if err != nil {
 		return requireFail(stderr, err.Error())
 	}
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
-	if err := ValidateSparkBase(base); err != nil {
-		return requireFail(stderr, err.Error())
-	}
-	if _, err := PlanSwitchedNetplan(base, node, ifaces, flags.MTU); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
-		return 1
-	}
-	_, _ = fmt.Fprintln(stderr, errPendingMesh.Error())
-	return 1
+	parsed := fabric.ParsedIfaces{Ifaces: ifaces, Devs: devs}
+	return selfOrchestrate(r, flags, node, parsed, tr, stdout, stderr)
 }

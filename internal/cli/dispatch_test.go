@@ -69,21 +69,18 @@ func TestNoArgumentsMirrorsCatchAll(t *testing.T) {
 	}
 }
 
-func TestCommandsReportNotImplemented(t *testing.T) {
+// TestNoStubbedCommands pins that every command in the dispatch table has
+// a real implementation: running one with no arguments must never report
+// the not-implemented diagnostic. Commands that validate before acting die
+// with usage/validation output; the point here is the diagnostic itself.
+func TestNoStubbedCommands(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	for _, cmd := range []string{
-		"tune-inference", "sync-models",
-		"_client-serve", "_refresh-env",
-		"_register-existing", "_verify-existing", "_prepare-peer", "_prepare-commit",
-		"_commit-local", "_trust-local", "_check-pair-network", "_docker-group"} {
-		code, stdout, stderr := run(cmd)
-		if code != 1 {
-			t.Errorf("%s: exit code = %d, want 1", cmd, code)
-		}
-		if !strings.Contains(stderr, "not yet implemented") {
-			t.Errorf("%s: stderr = %q, want it to contain 'not yet implemented'", cmd, stderr)
-		}
-		if stdout != "" {
-			t.Errorf("%s: stdout = %q, want empty", cmd, stdout)
+		"sync-models", "_client-serve", "_prepare-commit", "_commit-local",
+		"_check-pair-network"} {
+		_, _, stderr := run(cmd)
+		if strings.Contains(stderr, "not yet implemented") {
+			t.Errorf("%s: stderr = %q, want a real implementation (no stub diagnostic)", cmd, stderr)
 		}
 	}
 }
@@ -110,7 +107,7 @@ func TestHelpMatchesReferenceUsage(t *testing.T) {
 	}
 	want := strings.NewReplacer(
 		"bash spark-pair-setup.sh ", "dgx ",
-		"Run with the spark-mac companion next to this file.", "(Integrated here; not yet implemented.)",
+		"Run with the spark-mac companion next to this file.", "(Integrated here.)",
 	).Replace(string(out))
 	if want != Usage() {
 		t.Error("embedded help text drifted from the reference usage output")

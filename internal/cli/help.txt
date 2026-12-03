@@ -36,7 +36,7 @@ Commands:
   sglang-up <model> [flags]  Start native distributed SGLang from node 1.
   sglang-down                Stop managed SGLang containers on all nodes.
   mac <command>              Mac SSH tunnels, model launch and workload tuning.
-                             (Integrated here; not yet implemented.)
+                             (Integrated here.)
   tune-inference [--lan]     Configure Ollama and print llama.cpp guidance.
                              --lan exposes Ollama without authentication.
   harden-sudo                Install scoped passwordless sudo helpers.

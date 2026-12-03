@@ -206,6 +206,85 @@ func StageSetupCommand(dir string) (string, error) {
 	return "cat > " + q + "; chmod 700 " + q, nil
 }
 
+// StageBinaryCommand builds the remote staging command for the Go port's
+// peer_stage: write the dgx binary payload to <dir>/dgx and make it
+// executable. It mirrors StageSetupCommand with the binary name; the port
+// stages the running binary itself where the oracle stages the script.
+//
+// Args: dir is the peer log directory (absolute, e.g. the mktemp result).
+//
+// Returns: the command string, or an error when dir is empty, relative, or
+// contains a forbidden byte.
+func StageBinaryCommand(dir string) (string, error) {
+	if dir == "" {
+		return "", fmt.Errorf("ssh: stage binary command: directory is empty")
+	}
+	if !strings.HasPrefix(dir, "/") {
+		return "", fmt.Errorf("ssh: stage binary command: directory is not absolute")
+	}
+	if strings.ContainsAny(dir, "\x00\n") {
+		return "", fmt.Errorf("ssh: stage binary command: directory contains a forbidden byte")
+	}
+	path := dir + "/dgx"
+	q, err := shellQuote(path)
+	if err != nil {
+		return "", fmt.Errorf("ssh: stage binary command: %w", err)
+	}
+	return "cat > " + q + "; chmod 700 " + q, nil
+}
+
+// ExecutorCommand builds the remote command for peer_run against a staged
+// binary: the SPARK_RUN_ID and SPARK_BASE assignments plus the binary path,
+// followed by each argument (%q-quoted, trailing space after each, like
+// RunCommand). Unlike RunCommand it invokes the binary directly, never
+// through bash.
+//
+// Args: runID is the run identifier; base is the fabric base; binaryPath is
+// the staged dgx path on the peer; args are the command arguments.
+//
+// Returns: the command string for ssh (ends with a space), or an error when
+// runID/base/binaryPath is empty.
+func ExecutorCommand(runID, base, binaryPath string, args ...string) (string, error) {
+	if runID == "" {
+		return "", fmt.Errorf("ssh: executor command: run id is empty")
+	}
+	if base == "" {
+		return "", fmt.Errorf("ssh: executor command: base is empty")
+	}
+	if binaryPath == "" {
+		return "", fmt.Errorf("ssh: executor command: binary path is empty")
+	}
+	qRunID, err := shellQuote(runID)
+	if err != nil {
+		return "", fmt.Errorf("ssh: executor command: run id: %w", err)
+	}
+	qBase, err := shellQuote(base)
+	if err != nil {
+		return "", fmt.Errorf("ssh: executor command: base: %w", err)
+	}
+	qBinary, err := shellQuote(binaryPath)
+	if err != nil {
+		return "", fmt.Errorf("ssh: executor command: binary path: %w", err)
+	}
+	var b strings.Builder
+	b.WriteString("SPARK_RUN_ID=")
+	b.WriteString(qRunID)
+	b.WriteString(" SPARK_BASE=")
+	b.WriteString(qBase)
+	b.WriteString(" ")
+	b.WriteString(qBinary)
+	b.WriteString(" ")
+	for _, arg := range args {
+		q, err := shellQuote(arg)
+		if err != nil {
+			return "", fmt.Errorf("ssh: executor command: argument: %w", err)
+		}
+		b.WriteString(q)
+		b.WriteString(" ")
+	}
+	return b.String(), nil
+}
+
 // shellQuote is the bash printf %q equivalent under a UTF-8 locale: the
 // empty string is quoted as two single quotes, printable safe strings are
 // verbatim, other printable strings use backslash escaping, and anything

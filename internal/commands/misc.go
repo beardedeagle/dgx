@@ -994,17 +994,38 @@ var grantPeerNames = func() []string {
 }
 
 // grantPeerPrepare stages the peer recovery entry point (peer_prepare).
-// Tests substitute a fake; the default reports not-implemented because
-// peer_stage's script upload needs the peer transport below.
+// Tests substitute a fake; the default stages the running binary and runs
+// _prepare-peer on it (see peertransport.go).
 var grantPeerPrepare = func(target string) error {
-	return fmt.Errorf("commands: peer prepare %s: not yet implemented", target)
+	tr := tx.HeldTx()
+	if tr == nil {
+		return fmt.Errorf("commands: peer prepare %s: no transaction", target)
+	}
+	dgxPath, err := peerPrepareReal(realRunner{}, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+	if err != nil {
+		return err
+	}
+	peerStaged[target] = dgxPath
+	return nil
 }
 
 // grantPeerRun runs one _grant-local on a peer with the key on stdin.
-// Tests substitute a fake; the default is not yet implemented (the ssh
-// SDK transport for peer _grant-local is follow-up work).
+// Tests substitute a fake.
 var grantPeerRun = func(target, key string) error {
-	return fmt.Errorf("commands: peer run %s: not yet implemented", target)
+	tr := tx.HeldTx()
+	if tr == nil {
+		return fmt.Errorf("commands: peer run %s: no transaction", target)
+	}
+	dgxPath := peerStaged[target]
+	if dgxPath == "" {
+		return fmt.Errorf("commands: peer run %s: not prepared", target)
+	}
+	code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
+		strings.NewReader(key+"\n"), io.Discard, nil, dgxPath, "_grant-local")
+	if err != nil || code != 0 {
+		return fmt.Errorf("commands: peer run %s: _grant-local (exit %d): %w", target, code, err)
+	}
+	return nil
 }
 
 // Grant implements grant: validate the key, arm, add it locally, then on
@@ -1062,14 +1083,36 @@ func grant(r runner, args []string, stdout, stderr io.Writer) int {
 }
 
 // purgePeerRun runs one _purge-local phase on a peer. Tests substitute a
-// fake; the default reports not-implemented (same transport gap as grant).
+// fake.
 var purgePeerRun = func(target, phase string) error {
-	return fmt.Errorf("commands: peer %s %s: not yet implemented", target, phase)
+	tr := tx.HeldTx()
+	if tr == nil {
+		return fmt.Errorf("commands: peer %s %s: no transaction", target, phase)
+	}
+	dgxPath := peerStaged[target]
+	if dgxPath == "" {
+		return fmt.Errorf("commands: peer %s %s: not prepared", target, phase)
+	}
+	code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
+		nil, io.Discard, nil, dgxPath, "_purge-local", phase)
+	if err != nil || code != 0 {
+		return fmt.Errorf("commands: peer %s %s (exit %d): %w", target, phase, code, err)
+	}
+	return nil
 }
 
 // purgePeerPrepare stages the peer for purge (peer_stage).
 var purgePeerPrepare = func(target string) error {
-	return fmt.Errorf("commands: peer prepare %s: not yet implemented", target)
+	tr := tx.HeldTx()
+	if tr == nil {
+		return fmt.Errorf("commands: peer prepare %s: no transaction", target)
+	}
+	dgxPath, err := peerPrepareReal(realRunner{}, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+	if err != nil {
+		return err
+	}
+	peerStaged[target] = dgxPath
+	return nil
 }
 
 // Purge implements purge: prompt unless --yes, purge peers' config first,
