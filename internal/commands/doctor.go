@@ -27,8 +27,14 @@ func Doctor(stdout, stderr io.Writer) int {
 	hostname, _ := os.Hostname()
 	w.Printf("%s (this box)\n", hostname)
 
-	drvOut, _ := runLocal("nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader")
-	drv := firstLine(drvOut)
+	provider := doctor.NewGPUProvider()
+	drv := ""
+	if version, err := provider.DriverVersion(); err == nil {
+		drv = strings.TrimSpace(version)
+	}
+	// Telemetry is fetched once; the rows gate the section shape below.
+	telemRows, telemErr := provider.TelemetryRows()
+	providerWorks := drv != "" || len(telemRows) > 0
 	shown := drv
 	if shown == "" {
 		shown = "unknown"
@@ -74,18 +80,21 @@ func Doctor(stdout, stderr io.Writer) int {
 		}
 	}
 
-	if probeHas("nvidia-smi") {
-		telem, _ := runLocal("nvidia-smi",
-			"--query-gpu=temperature.gpu,power.draw,clocks.current.sm,clocks_throttle_reasons.active",
-			"--format=csv,noheader")
-		// Command substitution trims trailing newlines; keep the same cut
-		// so a single-GPU capture prints as one tight line.
-		telem = strings.TrimRight(telem, "\n")
-		shownTelem := telem
-		if shownTelem == "" {
-			shownTelem = "unavailable"
+	// Telemetry comes from NVML (typed values, never parsed text); the
+	// rendered rows are byte-identical to the shell tool's nvidia-smi
+	// lines, and the warning predicate reads the same block shape. The
+	// whole section is omitted when the library is unavailable, matching
+	// the shell tool's missing-tool gate.
+	if providerWorks {
+		telem := ""
+		if telemErr == nil {
+			telem = strings.Join(telemRows, "\n")
 		}
-		w.Printf("  gpu: %s\n", shownTelem)
+		shown := telem
+		if shown == "" {
+			shown = "unavailable"
+		}
+		w.Printf("  gpu: %s\n", shown)
 		if doctorTelemetryWarns(telem) {
 			w.Printf("  Warning: throttle reasons active; check thermals/power before trusting benchmarks.\n")
 		}

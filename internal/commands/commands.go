@@ -100,11 +100,3 @@ func runLocalErr(name string, args ...string) (string, int, error) {
 	}
 	return buf.String(), 0, nil
 }
-
-// firstLine takes the first line of text: head -1 semantics without a pipe.
-func firstLine(text string) string {
-	if i := strings.IndexByte(text, '\n'); i >= 0 {
-		return text[:i]
-	}
-	return text
-}
