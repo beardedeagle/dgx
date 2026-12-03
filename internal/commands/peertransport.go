@@ -134,10 +134,10 @@ func peerBash(target, script string, stdin io.Reader, stdout, stderr io.Writer, 
 
 // peerRollbackInverse builds the coordinator-side rollback inverse for one
 // staged peer (oracle rollback_peer): ssh to the peer and run its staged
-// binary's _rollback-local as coordinator. The inverse runs through the
+// binary's recover as coordinator. The inverse runs through the
 // local rollback's bash replay, so it is a plain shell word string.
 func peerRollbackInverse(target, dgxPath, runID string) string {
-	remote := shellJoinWords([]string{dgxPath, "_rollback-local", runID, "--coordinator"})
+	remote := shellJoinWords([]string{dgxPath, "recover", runID, "--coordinator"})
 	return shellJoinWords([]string{"ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 		"-o", "ConnectTimeout=8", peerUser() + "@" + target, remote})
 }

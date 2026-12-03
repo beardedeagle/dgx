@@ -56,7 +56,7 @@
 //   - "harden-sshd" -> HardenSSHD(stdout, stderr)
 //   - "purge" -> Purge(argv[1:], stdout, stderr)  (manual mutation; the
 //     dispatch tail must skip accept/rollback for it, like it skips
-//     _run-command/_rollback-local; copy InstallDeps' treatment)
+//     _run-command/recover; copy InstallDeps' treatment)
 //   - "_purge-local" -> PurgeLocal(argv[1:], stdout, stderr) (manual;
 //     tail opt-out)
 //   - "grant" -> Grant(argv[1:], stdout, stderr)

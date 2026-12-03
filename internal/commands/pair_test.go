@@ -506,7 +506,7 @@ func TestPeerPlans(t *testing.T) {
 		t.Errorf("run args missing: %q", run)
 	}
 	if got, _ := PlanPeerRollback("/logs/setup.sh", "0123456789abcdef0123456789abcdef"); got !=
-		"bash /logs/setup.sh _rollback-local 0123456789abcdef0123456789abcdef --coordinator" {
+		"bash /logs/setup.sh recover 0123456789abcdef0123456789abcdef --coordinator" {
 		t.Errorf("rollback = %q", got)
 	}
 	if got, _ := PlanPeerRsync("0123456789abcdef0123456789abcdef", "/logs/setup.sh"); got !=

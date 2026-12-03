@@ -157,7 +157,7 @@ func RsyncPath(runID, scriptPath string) (string, error) {
 }
 
 // RollbackPeerCommand builds the remote command for rollback_peer: bash and
-// the peer script invoking _rollback-local for one run as coordinator.
+// the peer script invoking recover for one run as coordinator.
 //
 // Args: scriptPath is the peer script; runID is the run identifier.
 //
@@ -177,7 +177,7 @@ func RollbackPeerCommand(scriptPath, runID string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("ssh: rollback peer command: run id: %w", err)
 	}
-	return "bash " + qScript + " _rollback-local " + qRunID + " --coordinator", nil
+	return "bash " + qScript + " recover " + qRunID + " --coordinator", nil
 }
 
 // StageSetupCommand builds the remote staging command for peer_stage: write

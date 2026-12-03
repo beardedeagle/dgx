@@ -209,7 +209,7 @@ func TestRollbackPeerCommandExact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RollbackPeerCommand: %v", err)
 	}
-	want := "bash /home/spark/.spark-pair-logs/peer.Abc123/setup.sh _rollback-local 0123456789abcdef0123456789abcdef --coordinator"
+	want := "bash /home/spark/.spark-pair-logs/peer.Abc123/setup.sh recover 0123456789abcdef0123456789abcdef --coordinator"
 	if got != want {
 		t.Errorf("RollbackPeerCommand\ngot:  %q\nwant: %q", got, want)
 	}
@@ -290,7 +290,7 @@ func TestShellQuote(t *testing.T) {
 		{" a", `\ a`},
 		{"a ", `a\ `},
 		{"192.168.100.10", "192.168.100.10"},
-		{"_rollback-local", "_rollback-local"},
+		{"recover", "recover"},
 		{"--coordinator", "--coordinator"},
 		{"/home/spark/.spark-pair-logs/peer.Abc123/setup.sh", "/home/spark/.spark-pair-logs/peer.Abc123/setup.sh"},
 		{"ControlMaster=yes", "ControlMaster=yes"},

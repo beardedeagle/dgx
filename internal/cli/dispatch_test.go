@@ -162,7 +162,7 @@ func TestRecoverInvalidID(t *testing.T) {
 
 func TestRollbackLocalNoRunID(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	code, _, stderr := run("_rollback-local")
+	code, _, stderr := run("recover")
 	if code != 1 {
 		t.Errorf("exit code = %d, want 1", code)
 	}
@@ -173,7 +173,7 @@ func TestRollbackLocalNoRunID(t *testing.T) {
 
 func TestRollbackLocalMissingRun(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	code, _, stderr := run("_rollback-local", "0123456789abcdef0123456789abcdef")
+	code, _, stderr := run("recover", "0123456789abcdef0123456789abcdef")
 	if code != 1 {
 		t.Errorf("exit code = %d, want 1", code)
 	}
@@ -183,7 +183,7 @@ func TestRollbackLocalMissingRun(t *testing.T) {
 }
 
 // TestRollbackLocalEndToEnd exercises the real recovery path: arm a fixture
-// run (journaling a file delete), then dispatch `_rollback-local <id>`
+// run (journaling a file delete), then dispatch `recover <id>`
 // through Run, exactly as the binary does.
 func TestRollbackLocalEndToEnd(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -205,7 +205,7 @@ func TestRollbackLocalEndToEnd(t *testing.T) {
 	runID := txFixture.RunID
 	txFixture.Release()
 
-	code, _, stderr := run("_rollback-local", runID)
+	code, _, stderr := run("recover", runID)
 	if code != 0 {
 		t.Errorf("exit code = %d, want 0", code)
 	}
@@ -244,7 +244,7 @@ func TestRollbackLocalFailureReportsError(t *testing.T) {
 	runID := txFixture.RunID
 	txFixture.Release()
 
-	code, _, _ := run("_rollback-local", runID)
+	code, _, _ := run("recover", runID)
 	if code != 1 {
 		t.Errorf("exit code = %d, want 1", code)
 	}

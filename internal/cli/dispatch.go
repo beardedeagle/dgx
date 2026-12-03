@@ -19,15 +19,14 @@ import (
 var commandNames = map[string]bool{
 	// Transaction-context internals (run with SPARK_RUN_ID set, not by users):
 	"_client-serve": true, "_purge-local": true, "_run-command": true,
-	"_rollback-local": true, "_prepare-peer": true, "_prepare-commit": true,
+	"recover": true, "_prepare-peer": true, "_prepare-commit": true,
 	"_commit-local": true, "_state-publish": true, "_grant-local": true,
 	"_trust-local": true, "_check-pair-network": true, "_register-existing": true,
 	"_verify-existing": true, "_docker-group": true, "_refresh-env": true,
 	"_sync-receive": true,
 	// User-facing commands:
 	"install-deps": true, "pair": true, "self": true, "grant": true,
-	"recover": true,
-	"bench":   true, "harden-sudo": true, "harden-sshd": true,
+	"bench": true, "harden-sudo": true, "harden-sshd": true,
 	"roce-ipv4-only": true, "tune-sysctl": true, "tune-limits": true,
 	"tune-gpu": true, "tune-oom": true, "tune-fstab": true, "tune-swap": true,
 	"tune-cpu": true, "tune-docker": true, "sync-models": true, "doctor": true,
@@ -49,7 +48,7 @@ func writef(w io.Writer, format string, args ...any) {
 // never run the transaction tail. Everything else runs the tail when a
 // transaction was armed (in the original implementation, transaction_commit).
 var tailOptOuts = map[string]bool{
-	"_run-command": true, "_rollback-local": true, "_prepare-commit": true,
+	"_run-command": true, "recover": true, "_prepare-commit": true,
 	"_commit-local": true, "_check-pair-network": true,
 	"_restore-snapshot": true,
 }
@@ -66,7 +65,7 @@ var tailOptOuts = map[string]bool{
 //
 // When a command arms a transaction (runs that do), the original implementation's transaction
 // tail runs: the run is accepted on success and rolled back on failure. The
-// transaction-context internals (_run-command, _rollback-local, ...) skip
+// transaction-context internals (_run-command, recover, ...) skip
 // the tail, like the original implementation does.
 func Run(argv []string, stdout, stderr io.Writer) int {
 	if len(argv) == 0 {
@@ -84,7 +83,7 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	if cmd == "recover" || cmd == "_rollback-local" {
+	if cmd == "recover" {
 		return cliRollbackLocal(argv[1:], stderr)
 	}
 
@@ -261,10 +260,10 @@ func stubHint(cmd string) string {
 	}
 }
 
-// cliRollbackLocal implements the original implementation's `_rollback-local <run-id>` path:
+// cliRollbackLocal implements the original implementation's `recover <run-id>` path:
 // validate the id, load the run, and replay the journal in fresh shells.
 //
-// Args: args are the positional arguments after `_rollback-local`
+// Args: args are the positional arguments after `recover`
 // ([run-id, [--coordinator]]).
 //
 // Returns: the exit code — 0 on success, 1 on error.
@@ -295,7 +294,7 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 	logDir := tx.LogDirFor(os.Getenv("HOME"))
 	tr, err := tx.Load(logDir, runID)
 	if err != nil {
-		writef(stderr, "dgx: _rollback-local: %s\n", err.Error())
+		writef(stderr, "dgx: recover: %s\n", err.Error())
 		return 1
 	}
 	defer tr.Release()
@@ -306,12 +305,12 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 		if _, err := os.Stat(filepath.Join(tr.RunDir, "rolled-back")); err == nil {
 			active, err := activeRunFor(logDir)
 			if err != nil {
-				writef(stderr, "dgx: _rollback-local: %s\n", err.Error())
+				writef(stderr, "dgx: recover: %s\n", err.Error())
 				return 1
 			}
 			if active == runID {
 				if err := os.Remove(filepath.Join(logDir, "active")); err != nil && !os.IsNotExist(err) {
-					writef(stderr, "dgx: _rollback-local: %s\n", err.Error())
+					writef(stderr, "dgx: recover: %s\n", err.Error())
 					return 1
 				}
 			}
@@ -333,7 +332,7 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 		logPath = filepath.Join(logDir, "recovery-"+runID+".log")
 	}
 	if err := tr.Rollback(logPath, stderr); err != nil {
-		writef(stderr, "dgx: _rollback-local: %s\n", err.Error())
+		writef(stderr, "dgx: recover: %s\n", err.Error())
 		return 1
 	}
 	return 0
