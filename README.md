@@ -58,7 +58,7 @@ succeeds. If a run fails partway, it rolls back newest-first and keeps
 the snapshots needed to retry. To finish an interrupted recovery by hand:
 
 ```
-dgx _rollback-local <run-id>
+dgx recover <run-id>
 ```
 
 ## Environment

@@ -149,7 +149,7 @@ func lockInstallDeps(stderr io.Writer, logDir string) (*os.File, bool) {
 		return nil, false
 	}
 	if active := readActivePointer(logDir); active != "" {
-		_, _ = fmt.Fprintf(stderr, "Run %s requires recovery: %s _rollback-local %s (%s/run-%s).\n",
+		_, _ = fmt.Fprintf(stderr, "Run %s requires recovery: %s recover %s (%s/run-%s).\n",
 			active, tx.InvokeFile, active, logDir, active)
 		_ = f.Close()
 		return nil, false

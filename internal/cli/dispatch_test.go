@@ -108,6 +108,7 @@ func TestHelpMatchesReferenceUsage(t *testing.T) {
 	want := strings.NewReplacer(
 		"bash spark-pair-setup.sh ", "dgx ",
 		"Run with the spark-mac companion next to this file.", "(Integrated here.)",
+		"_rollback-local <run-id>", "recover <run-id>",
 	).Replace(string(out))
 	if want != Usage() {
 		t.Error("embedded help text drifted from the reference usage output")
@@ -148,9 +149,9 @@ func TestCheckWithoutFabric(t *testing.T) {
 	}
 }
 
-func TestRollbackLocalInvalidID(t *testing.T) {
+func TestRecoverInvalidID(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	code, _, stderr := run("_rollback-local", "not-a-run-id")
+	code, _, stderr := run("recover", "not-a-run-id")
 	if code != 1 {
 		t.Errorf("exit code = %d, want 1", code)
 	}

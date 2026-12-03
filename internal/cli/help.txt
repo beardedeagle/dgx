@@ -111,5 +111,5 @@ Environment overrides:
 State is recorded in ~/.spark-pair-state. Transaction logs and recovery
 snapshots are under ~/.spark-pair-logs/. Failed transactions attempt to
 restore tracked configuration; incomplete recovery retains its snapshots.
-Retry on the affected node with _rollback-local <run-id>. See README.md
+Retry on the affected node with recover <run-id>. See README.md
 for rollback coverage, retained artifacts, and purge behavior.

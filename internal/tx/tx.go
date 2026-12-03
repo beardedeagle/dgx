@@ -293,7 +293,7 @@ func Arm(logDir, runID string) (*Tx, error) {
 	if active != "" && active != runID {
 		_ = t.releaseLock()
 		return nil, fmt.Errorf(
-			"tx: run %s requires recovery: %s _rollback-local %s (%s/run-%s)",
+			"tx: run %s requires recovery: %s recover %s (%s/run-%s)",
 			active, InvokeFile, active, logDir, active)
 	}
 	if t.Decision == DecisionAbort {
@@ -395,7 +395,7 @@ func Load(logDir, runID string) (*Tx, error) {
 	if active != "" && active != runID && t.Decision != DecisionAccepted {
 		_ = t.releaseLock()
 		return nil, fmt.Errorf(
-			"tx: run %s requires recovery: %s _rollback-local %s (%s/run-%s)",
+			"tx: run %s requires recovery: %s recover %s (%s/run-%s)",
 			active, InvokeFile, active, logDir, active)
 	}
 

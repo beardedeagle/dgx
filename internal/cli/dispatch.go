@@ -26,7 +26,8 @@ var commandNames = map[string]bool{
 	"_sync-receive": true,
 	// User-facing commands:
 	"install-deps": true, "pair": true, "self": true, "grant": true,
-	"bench": true, "harden-sudo": true, "harden-sshd": true,
+	"recover": true,
+	"bench":   true, "harden-sudo": true, "harden-sshd": true,
 	"roce-ipv4-only": true, "tune-sysctl": true, "tune-limits": true,
 	"tune-gpu": true, "tune-oom": true, "tune-fstab": true, "tune-swap": true,
 	"tune-cpu": true, "tune-docker": true, "sync-models": true, "doctor": true,
@@ -83,7 +84,7 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	if cmd == "_rollback-local" {
+	if cmd == "recover" || cmd == "_rollback-local" {
 		return cliRollbackLocal(argv[1:], stderr)
 	}
 
@@ -226,7 +227,7 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 func commitFailure(tr *tx.Tx, stderr io.Writer) {
 	decision, _, err := tx.DecisionRecord(tr.LogDir, tr.RunID)
 	if err == nil && decision == tx.DecisionAccepted {
-		writef(stderr, "Run %s accepted; cleanup is incomplete. Retry: %s _rollback-local %s\n",
+		writef(stderr, "Run %s accepted; cleanup is incomplete. Retry: %s recover %s\n",
 			tr.RunID, tx.InvokeFile, tr.RunID)
 		return
 	}
