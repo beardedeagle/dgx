@@ -170,7 +170,7 @@ var (
 	gpuIndexPattern     = regexp.MustCompile(`^[0-9]+$`)
 	governorPrevPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	roceKeyPattern      = regexp.MustCompile(`^net/ipv6/conf/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,14}/disable_ipv6$`)
-	governorPathPattern = regexp.MustCompile(`^/sys/devices/system/cpu/cpu[0-9]+/cpufreq/scaling_governor$`)
+	governorPathPattern = regexp.MustCompile(`^/sys/devices/system/cpu/cpu[0-9]+/cpufreq/(scaling_governor|policy[0-9]+/scaling_governor)$`)
 	requirePattern      = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 	requireCommands = map[string]bool{
@@ -387,13 +387,16 @@ func LiveSysctlInverse(values []LiveValue) (string, error) {
 
 // isSysctlValue reports whether value is safe inside single quotes: no
 // quote, newline or shell metacharacter, and no stray surrounding space.
+// Interior tabs and space runs are allowed: the kernel separates
+// tcp_rmem/tcp_wmem tuples with tabs, so live values read from /proc
+// routinely carry them.
 func isSysctlValue(v string) bool {
 	if v == "" || strings.TrimSpace(v) != v {
 		return false
 	}
 	for _, r := range v {
 		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == ' ', r == '_', r == '.', r == '-', r == '+':
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == ' ', r == '\t', r == '_', r == '.', r == '-', r == '+':
 		default:
 			return false
 		}
@@ -669,7 +672,7 @@ func RoCEPlan(rows []sysctl.RoCEIPv4Row) (Plan, error) {
 
 // DockerPlan returns the tune-docker plan: the merged daemon.json with
 // logging, ulimit and runtime defaults. Args: existing is the current
-// daemon.json bytes (nil or empty for a missing file). The merge itself is
+// daemon.json bytes (nil for a missing file). The merge itself is
 // pure Go, so python3 is not required; docker is.
 //
 // Returns: the plan, or an error naming the malformed configuration.
@@ -677,9 +680,9 @@ func RoCEPlan(rows []sysctl.RoCEIPv4Row) (Plan, error) {
 // The write validates staged bytes with dockerd --validate before publishing
 // when dockerd supports it, then restarts docker to apply.
 func DockerPlan(existing []byte) (Plan, error) {
-	merged, err := sysctl.DockerDaemonJSON(existing)
+	merged, err := MergeDockerDaemonJSON(existing)
 	if err != nil {
-		return Plan{}, fmt.Errorf("tune: tune-docker: %w", err)
+		return Plan{}, err
 	}
 	return Plan{
 		Command:   "tune-docker",

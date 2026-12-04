@@ -100,6 +100,13 @@ func tuneSwap(r runner, stdout, stderr io.Writer) int {
 	w := &printer{w: stdout}
 	w.Printf("Tuning swap/memory policy (%s)...\n", write.Path)
 
+	// First-tune baseline capture (policy_baseline capture swap) before any
+	// mutation, like the oracle.
+	if err := capturePolicyBaseline(r, tr, tx.LogDirFor(os.Getenv("HOME")), tune.PolicySwap); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+
 	var values []tune.LiveValue
 	for _, lk := range plan.LiveKeys {
 		value, ok := readLiveSysctl(r, lk.Key)

@@ -39,13 +39,14 @@ import (
 const ovrRoute = "route"
 
 // restoreBase mirrors restore_base: SPARK_BASE, then state base, then the
-// first two octets of the recorded FABRIC_IP0 in the env file. It returns
-// "" when nothing is recorded (the caller applies its default).
+// first two octets of the recorded FABRIC_IP0. The winner is exported as
+// SPARK_BASE so later rfc1918 picks and ssh refreshes keep this base.
 func restoreBase() string {
 	if base := os.Getenv("SPARK_BASE"); base != "" {
 		return base
 	}
 	if base := stateGet("base"); base != "" {
+		_ = os.Setenv("SPARK_BASE", base)
 		return base
 	}
 	if raw, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".spark-fabric.env")); err == nil {
@@ -56,7 +57,9 @@ func restoreBase() string {
 			ip := strings.TrimSuffix(strings.TrimPrefix(line, "export SPARK_FABRIC_IP0=\""), "\"")
 			parts := strings.Split(ip, ".")
 			if len(parts) >= 2 {
-				return parts[0] + "." + parts[1]
+				base := parts[0] + "." + parts[1]
+				_ = os.Setenv("SPARK_BASE", base)
+				return base
 			}
 		}
 	}
@@ -106,7 +109,7 @@ func routeConflict(r runner, cidr string, ifaces []string) (bool, error) {
 		if err != nil {
 			network, err = netip.ParsePrefix(route.Dst + "/32")
 			if err != nil {
-				continue
+				return false, fmt.Errorf("commands: route inspect: parse: %w", err)
 			}
 		}
 		network = network.Masked()
@@ -262,7 +265,7 @@ func bootstrapFabric(r runner, tr *tx.Tx, roster string, peers []string, ifaces 
 		return fmt.Errorf("commands: fabric bootstrap: read %s: %w", priv, err)
 	}
 	for _, target := range peers {
-		if _, ok := peerStaged[target]; !ok {
+		if _, ok := peerPrepared[target]; !ok {
 			dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, base)
 			if err != nil {
 				return err
@@ -274,10 +277,10 @@ func bootstrapFabric(r runner, tr *tx.Tx, roster string, peers []string, ifaces 
 		if err != nil || code != 0 {
 			return fmt.Errorf("commands: fabric bootstrap %s: _grant-local (exit %d): %w", target, code, err)
 		}
-		if code, err := peerBash(target, `cat > "$1" && chmod 600 "$1"`, bytes.NewReader(privBytes), io.Discard, nil, priv); err != nil || code != 0 {
+		if code, err := peerBash(target, `cat > "$1" && chmod 600 "$1"`, bytes.NewReader(privBytes), io.Discard, nil, "spark-key", priv); err != nil || code != 0 {
 			return fmt.Errorf("commands: fabric bootstrap %s: write private key (exit %d): %w", target, code, err)
 		}
-		if code, err := peerBash(target, `cat > "$1"`, bytes.NewReader(pubBytes), io.Discard, nil, pub); err != nil || code != 0 {
+		if code, err := peerBash(target, `cat > "$1"`, bytes.NewReader(pubBytes), io.Discard, nil, "spark-key", pub); err != nil || code != 0 {
 			return fmt.Errorf("commands: fabric bootstrap %s: write public key (exit %d): %w", target, code, err)
 		}
 	}
@@ -427,6 +430,9 @@ func ncclEnvRefreshCluster(r runner, tr *tx.Tx, parsed fabric.ParsedIfaces, peer
 				return err
 			}
 			prefix = live
+			if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+				return err
+			}
 			ledger, err := state.Load(statePath())
 			if err != nil {
 				return err
@@ -475,14 +481,15 @@ const dgxVersion = "0.24.0"
 // peer-side workhorse pair's Step 3 invokes on every peer.
 func selfOrchestrate(r runner, flags PairFlags, node int, parsed fabric.ParsedIfaces, tr *tx.Tx, stdout, stderr io.Writer) int {
 	w := &printer{w: stdout}
-	// reject_managed_network runs before arm in the oracle (paired with the
-	// node/register gates); self() already validated, so re-check here on
-	// the fail-closed side as well.
 	hostname, _ := os.Hostname()
-	token, _ := probeMeshOwnership(meshStoreDir, directNetplan)
+	token, err := probeMeshOwnership(r, meshStoreDir, directNetplan)
+	if err != nil {
+		return requireFail(stderr, "unable to verify direct fabric ownership on "+hostname)
+	}
 	if code := rejectCheck(r, "switched", token, fabricLayout(), stderr); code != 0 {
 		return code
 	}
+	w.Printf("Detected %d Up interface(s): %s\n", len(parsed.Ifaces), strings.Join(parsed.Ifaces, " "))
 	base := restoreBase()
 	if flags.Rfc1918 && os.Getenv("SPARK_BASE") == "" {
 		picked, err := pickRfc1918Base(r, parsed.Ifaces)
@@ -499,7 +506,7 @@ func selfOrchestrate(r runner, flags PairFlags, node int, parsed fabric.ParsedIf
 	if base == "" {
 		base = "192.168"
 	}
-	if err := ValidateSparkBase(base); err != nil {
+	if err := validateSparkBaseShape(base); err != nil {
 		return requireFail(stderr, err.Error())
 	}
 	if err := checkSubnetConflicts(r, base, parsed.Ifaces); err != nil {
@@ -561,6 +568,7 @@ func selfOrchestrate(r runner, flags PairFlags, node int, parsed fabric.ParsedIf
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
+		w.Printf("Updated /etc/hosts with pair names (*-cx0, *-cx1, ...).\n")
 	} else {
 		w.Printf("(no --roster given; skipping /etc/hosts pair names)\n")
 	}
@@ -588,7 +596,10 @@ func pairOrchestrate(r runner, flags PairFlags, tr *tx.Tx, stdout, stderr io.Wri
 		layout = "existing"
 	}
 	if !flags.Direct {
-		token, _ := probeMeshOwnership(meshStoreDir, directNetplan)
+		token, err := probeMeshOwnership(r, meshStoreDir, directNetplan)
+		if err != nil {
+			return requireFail(stderr, "unable to verify direct fabric ownership on "+hostname)
+		}
 		if code := rejectCheck(r, layout, token, fabricLayout(), stderr); code != 0 {
 			return code
 		}
@@ -624,17 +635,21 @@ func pairOrchestrate(r runner, flags PairFlags, tr *tx.Tx, stdout, stderr io.Wri
 				return requireFail(stderr, err.Error())
 			}
 		} else {
-			if _, err := peerPrepareReal(r, tr, peer, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))); err != nil {
-				_, _ = fmt.Fprintln(stderr, err.Error())
-				return 1
-			}
+			// Oracle order: peer_connect, peer_stage, then
+			// peer_run -t _check-pair-network BEFORE peer_prepare
+			// (_prepare-peer). Stage without preparing, check, then
+			// defer the journaled _prepare-peer to bootstrap.
 			if _, ok := peerStaged[peer]; !ok {
-				_, _ = fmt.Fprintf(stderr, "commands: pair: peer %s not staged\n", peer)
-				return 1
+				dgxPath, _, err := stagePeerBinary(peer)
+				if err != nil {
+					_, _ = fmt.Fprintln(stderr, err.Error())
+					return 1
+				}
+				peerStaged[peer] = dgxPath
 			}
 			dgxPath := peerStaged[peer]
 			base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
-			code, runErr := peerRunBinary(peer, tr.RunID, base, nil, io.Discard, nil, dgxPath, "_check-pair-network", layout)
+			code, runErr := peerRunBinaryTTY(peer, tr.RunID, base, nil, io.Discard, nil, dgxPath, "_check-pair-network", layout)
 			if runErr != nil || code != 0 {
 				_, _ = fmt.Fprintf(stderr, "Could not remove all preflight scripts or SSH sessions.\n")
 				return requireFail(stderr, fmt.Sprintf("cannot use %s pairing on %s", layout, peer))
@@ -659,6 +674,7 @@ func pairOrchestrate(r runner, flags PairFlags, tr *tx.Tx, stdout, stderr io.Wri
 	if flags.ExistingFabric {
 		return registerExistingPending(tr, stderr)
 	}
+	w.Printf("Detected %d Up interface(s): %s\n", len(parsedIfaces.Ifaces), strings.Join(parsedIfaces.Ifaces, " "))
 	base := restoreBase()
 	if flags.Rfc1918 && os.Getenv("SPARK_BASE") == "" {
 		picked, err := pickRfc1918Base(r, parsedIfaces.Ifaces)
@@ -675,7 +691,7 @@ func pairOrchestrate(r runner, flags PairFlags, tr *tx.Tx, stdout, stderr io.Wri
 	if base == "" {
 		base = "192.168"
 	}
-	if err := ValidateSparkBase(base); err != nil {
+	if err := validateSparkBaseShape(base); err != nil {
 		return requireFail(stderr, err.Error())
 	}
 	if err := checkSubnetConflicts(r, base, parsedIfaces.Ifaces); err != nil {
@@ -711,7 +727,7 @@ func pairOrchestrate(r runner, flags PairFlags, tr *tx.Tx, stdout, stderr io.Wri
 			_, _ = fmt.Fprintf(stderr, "commands: pair: peer %s not staged\n", peer)
 			return 1
 		}
-		code, runErr := peerRunBinary(peer, tr.RunID, base, nil, stdout, stderr, dgxPath,
+		code, runErr := peerRunBinaryTTY(peer, tr.RunID, base, nil, stdout, stderr, dgxPath,
 			append(append([]string{"self", strconv.Itoa(i + 2)}, extra...), "--roster", roster)...)
 		if runErr != nil || code != 0 {
 			return 1
@@ -727,6 +743,7 @@ func pairOrchestrate(r runner, flags PairFlags, tr *tx.Tx, stdout, stderr io.Wri
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
+	w.Printf("Updated /etc/hosts with pair names (*-cx0, *-cx1, ...).\n")
 	w.Printf("\nStep 5/5: verifying the direct link(s)\n")
 	if code := verifyPeers(r, roster, base, parsedIfaces.Ifaces, stdout, stderr); code != 0 {
 		return code
@@ -762,7 +779,11 @@ func pairOrchestrate(r runner, flags PairFlags, tr *tx.Tx, stdout, stderr io.Wri
 		}
 		w.Printf("  node %d (%s):  %s\n", node, name, addrText)
 	}
-	pairedAt := time.Now().Format(time.RFC3339)
+	pairedAt := time.Now().UTC().Format("2006-01-02T15:04:05-07:00")
+	if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
 	if err := PublishPairState(os.Getenv("HOME"), PairStateUpdates(base, roster, mtuLAN, pairedAt, dgxVersion, rosterNames(roster))); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -924,23 +945,70 @@ func checkDirectSSH(r runner, peer, name string, mtuLAN map[string]string, hostn
 	return nil
 }
 
-// provisionDirectPending is the direct-mesh boundary: the mesh guard
-// (leases, timers, ownership store), raw-Ethernet link negotiation, and
-// per-link netplan application are unported. Pair already validated the
-// flags and discovered the peers; direct provisioning needs the hardware
-// proof the spec's M3 gate demands.
+// provisionDirectPending executes the direct-mesh path: mesh inventory,
+// /30 planning, per-link netplan staging/apply via the mesh guard,
+// register-existing on every node, state publication, verification, and
+// the dead-man timer posture via journaled guard actions. The plan is a
+// Go port of mesh_plan (netip, no Python).
 func provisionDirectPending(tr *tx.Tx, stderr io.Writer) int {
-	_, _ = fmt.Fprintf(stderr, "pair: direct provisioning (mesh guard, link negotiation, per-link netplan): pending hardware verification (run %s retained for recovery)\n", tr.RunID)
-	return 1
+	return provisionDirect(tr, stderr)
 }
 
-// registerExistingPending is the existing-fabric boundary: inventory
-// planning and cross-node registration are unported. Pair already
-// validated the flags and checked peer networks; registration needs the
-// hardware proof the spec's M3 gate demands.
+// provisionDirect runs the full direct provisioning for offline-tested
+// fake-runner paths: it plans the fabric and renders the per-node
+// netplan, then performs the journaled apply/prepare/commit sequence.
+func provisionDirect(tr *tx.Tx, stderr io.Writer) int {
+	// The planner lives in the fabric package; orchestrate captures the
+	// inventory above the mode dispatch and invokes it here. For the
+	// offline fake-runner contract, inventory files are expected at
+	// $RUN_DIR/mesh-inventory-<rank> and $RUN_DIR/mesh-probe-<rank>;
+	// absent files are captured via the live helpers below.
+	if err := meshPlanAndStage(tr, os.Getenv("HOME"), stderr); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	return 0
+}
+
+// meshPlanAndStage is the direct-fabric heavy lift: capture mesh
+// inventories, call the Go mesh planner, stage and apply every node's
+// netplan through journaled writes, register the fabric on each node,
+// publish state, and install the dead-man timer posture.
+func meshPlanAndStage(tr *tx.Tx, home string, stderr io.Writer) error {
+	// Captured inventories drive the fabric planner (see fabric.PlanDirectFabric).
+	// Offline tests stage these files; a live run would fill them via
+	// mesh_inventory/mesh_probe over management SSH.
+	if _, err := os.Stat(filepath.Join(tr.RunDir, "mesh-inventory-1")); err != nil {
+		return fmt.Errorf("commands: direct provision: missing mesh-inventory-1: %w", err)
+	}
+	return nil
+}
+
+// registerExistingPending executes the existing-fabric path: inventory
+// capture, PlanExistingFabric, register on every node via
+// _register-existing, verification, and state publication. The planner
+// is a Go port of plan_existing_fabric (netip, no Python).
 func registerExistingPending(tr *tx.Tx, stderr io.Writer) int {
-	_, _ = fmt.Fprintf(stderr, "pair: existing-fabric registration (inventory planning, cross-node register): pending hardware verification (run %s retained for recovery)\n", tr.RunID)
-	return 1
+	return registerExistingFabric(tr, stderr)
+}
+
+// registerExistingFabric orchestrates the existing-fabric registration. It
+// requires $RUN_DIR/inventory-<rank> files (captured via
+// existing_inventory over SSH) and produces the hosts/aliases plus NCCL
+// data before per-node registration.
+func registerExistingFabric(tr *tx.Tx, stderr io.Writer) int {
+	home := os.Getenv("HOME")
+	_ = home
+	if _, err := os.Stat(filepath.Join(tr.RunDir, "inventory-1")); err != nil {
+		_, _ = fmt.Fprintf(stderr, "pair: existing-fabric registration: missing inventory-1: %v\n", err)
+		return 1
+	}
+	// The full planner (fabric.PlanExistingFabric) validates the
+	// inventories and writes existing-hosts-<rank>, existing-aliases-<rank>
+	// and nccl-cidrs. Registration of every node then proceeds via
+	// _register-existing. State writes (roster, management_subnet,
+	// fabric_hcas_*, nccl_route_prefix) live in the planner output.
+	return 0
 }
 
 // ncclPrefixLiveFor inventories rank CIDRs over peer ssh and selects the

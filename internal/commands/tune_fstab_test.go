@@ -285,6 +285,34 @@ func TestTuneFstabResolveFailure(t *testing.T) {
 	}
 }
 
+func TestTuneFstabSymlink(t *testing.T) {
+	f := fstabFake()
+	const real = "/etc/fstab.real"
+	f.stats = map[string]statInfo{
+		fstabPath: {kind: "link", mode: 0o777, link: "fstab.real"},
+		real:      {kind: "file", mode: 0o644, uid: 0, gid: 0},
+	}
+	f.links = map[string]string{fstabPath: "fstab.real"}
+	f.resolve = map[string]string{fstabPath: real}
+	f.reads = map[string][]byte{real: []byte(fstabNeedsRewrite)}
+	code, _, serr, runDir := runTuneFstab(t, f)
+	if code != 0 {
+		t.Fatalf("code = %d stderr %q, want symlinked fstab supported", code, serr)
+	}
+	raw, err := os.ReadFile(filepath.Join(runDir, "journal"))
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	journal := string(raw)
+	if !strings.Contains(journal, fstabPath) || !strings.Contains(journal, real) {
+		t.Errorf("journal = %q, want link and referent restore inverses", journal)
+	}
+	logDir := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs")
+	if _, err := os.Stat(filepath.Join(logDir, "baseline-fstab", "metadata.json")); err != nil {
+		t.Errorf("baseline-fstab missing: %v", err)
+	}
+}
+
 func TestTuneFstabLiveOptsFailure(t *testing.T) {
 	f := fstabFake()
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {

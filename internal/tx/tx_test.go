@@ -101,6 +101,47 @@ func releaseAll() {
 	}
 }
 
+// TestLoadJournalReadsOracleDoubleQuoted pins C5: a journal line written
+// with the shell's journal_cmd (each arg %q-quoted, then the whole string
+// %q-quoted again into backslash form) must decode back to the command.
+func TestLoadJournalReadsOracleDoubleQuoted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "journal")
+	line := `RB_STACK+=( rm\ -f\ --\ /tmp/x/victim\\\ file\  )`
+	if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := loadJournal(path)
+	if err != nil {
+		t.Fatalf("loadJournal: %v", err)
+	}
+	if len(got) != 1 {
+		t.Fatalf("inverses = %v, want 1", got)
+	}
+	if !strings.Contains(got[0], "/tmp/x/victim\\ file") {
+		t.Errorf("decoded = %q, want backslash-decoded rm command", got[0])
+	}
+}
+
+func TestTranslateInverse(t *testing.T) {
+	// Bare function names rewrite to "<self> _undo <fn> <args>"; commands
+	// keep their verbatim form.
+	plain := translateInverse("sudo systemctl daemon-reload")
+	if plain != "sudo systemctl daemon-reload" {
+		t.Errorf("plain = %q, want verbatim", plain)
+	}
+	got := translateInverse("restore_service 'ollama.service' 'enabled' 'active'")
+	if !strings.HasPrefix(got, "'"+"\x00") && !strings.Contains(got, " _undo ") {
+		t.Errorf("translated = %q, want _undo rewrite", got)
+	}
+	if !strings.Contains(got, "restore_service") || !strings.Contains(got, "'ollama.service'") {
+		t.Errorf("translated = %q, want name + args carried", got)
+	}
+	bare := translateInverse("serving_restore")
+	if !strings.Contains(bare, " _undo ") || !strings.Contains(bare, "serving_restore") {
+		t.Errorf("bare = %q, want rewrite", bare)
+	}
+}
+
 func TestJournalAppendsAndReplays(t *testing.T) {
 	logDir := testLogDir(t)
 	tx, err := Arm(logDir, "")
@@ -431,7 +472,8 @@ func TestRollbackAcceptedRunIsNoOp(t *testing.T) {
 		t.Fatalf("Rollback(accepted): %v", err)
 	}
 	// No inverses replay, no abort record, no rolled-back marker: the
-	// accepted run must be left untouched (fabric cleanup is separate).
+	// accepted run finishes its cleanup instead (accepted done, artifacts
+	// dropped, active cleared, decision file kept).
 	decision, _, err := DecisionRecord(logDir, tx.RunID)
 	if err != nil {
 		t.Fatalf("DecisionRecord: %v", err)
@@ -439,10 +481,7 @@ func TestRollbackAcceptedRunIsNoOp(t *testing.T) {
 	if decision != DecisionAccepted {
 		t.Errorf("decision = %q, want accepted", decision)
 	}
-	if _, err := os.Stat(filepath.Join(logDir, "accepted-"+tx.RunID)); err != nil {
-		t.Errorf("accepted run dir missing after Rollback: %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(logDir, "accepted-"+tx.RunID, "rolled-back")); err == nil {
-		t.Error("rolled-back marker must not appear for an accepted run")
+	if _, err := os.Stat(filepath.Join(logDir, "accepted-"+tx.RunID)); !os.IsNotExist(err) {
+		t.Errorf("accepted run dir retained after Rollback: %v", err)
 	}
 }

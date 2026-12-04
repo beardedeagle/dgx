@@ -23,6 +23,8 @@ func TestAuthMethodsBatchModeNoPrompt(t *testing.T) {
 		called = true
 		return "secret", nil
 	})
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SSH_AUTH_SOCK", "")
 	cfg := Config{BatchMode: true, Port: 22}
 	_, err := authMethodsFor(cfg, "spark", "peer-1", []string{"/nonexistent/key"})
 	if err == nil {
@@ -45,6 +47,7 @@ func TestAuthMethodsInteractivePrompts(t *testing.T) {
 	})
 	// HOME points nowhere with keys, so only the interactive method remains.
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SSH_AUTH_SOCK", "")
 	cfg := Config{BatchMode: false, Port: 22}
 	methods, err := authMethodsFor(cfg, "spark", "peer-1", nil)
 	if err != nil {

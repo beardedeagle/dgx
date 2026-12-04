@@ -2,17 +2,27 @@ package commands
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io"
 	"os"
 	osuser "os/user"
 	"path/filepath"
+	"strconv"
 	"strings"
 
+	"github.com/beardedeagle/dgx/internal/atomic"
 	"github.com/beardedeagle/dgx/internal/fabric"
 	sshkit "github.com/beardedeagle/dgx/internal/ssh"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
+
+// sha256Hex renders the hex checksum of data.
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
 
 // Peer transport mirroring the oracle's peer_stage / peer_run / peer_prepare
 // (spark-pair-setup.sh:1837-1895): the coordinator stages its own tool on
@@ -27,6 +37,12 @@ import (
 // process (peer_prepare stages once, then peer_run reuses it).
 var peerStaged = map[string]string{}
 
+// peerPrepared tracks whether _prepare-peer has been issued for a target
+// in this process (journaled rollback + transaction arming). The staged
+// check (_check-pair-network) runs before this, mirroring the oracle's
+// peer_stage -> _check-pair-network -> peer_prepare order.
+var peerPrepared = map[string]bool{}
+
 // peerUser resolves the ssh login user (USER, then the OS user).
 func peerUser() string {
 	if u := os.Getenv("USER"); u != "" {
@@ -40,7 +56,11 @@ func peerUser() string {
 
 // peerBaseArgs builds the ssh argv head for one peer: BaseArgs with the
 // shared key when present (the oracle's peer_ssh identity rule: -i
-// $SHARED_KEY only when the file exists), plus the user@target destination.
+// $SHARED_KEY only when the file exists), plus the control-master flags so
+// the SDK client cache (X3: persistent session across the run) applies.
+// Password fallback rides no-BatchMode on first connect; the SDK gate
+// removes BatchMode for the establish attempt so BatchMode never blocks
+// the password prompt.
 func peerBaseArgs(target string) ([]string, error) {
 	priv, _ := SharedKeyPaths(os.Getenv("HOME"))
 	useKey := false
@@ -51,7 +71,30 @@ func peerBaseArgs(target string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
+	if !useKey {
+		// First connect: allow the password prompt (oracle batch=no).
+		var filtered []string
+		for i := 0; i < len(base); i++ {
+			if base[i] == "-o" && i+1 < len(base) && base[i+1] == "BatchMode=yes" {
+				i++
+				continue
+			}
+			filtered = append(filtered, base[i])
+		}
+		base = filtered
+	}
+	if control, err := sshkit.ConnectArgs("yes", peerControlPath(target)); err == nil {
+		base = append(base, control...)
+	}
 	return append(base, peerUser()+"@"+target), nil
+}
+
+// peerControlPath is the cached-client socket path for one target.
+func peerControlPath(target string) string {
+	home, _ := os.UserHomeDir()
+	name := strings.ReplaceAll(target, " ", "_")
+	name = strings.ReplaceAll(name, "/", "_")
+	return filepath.Join(home, ".spark-pair-logs", "control-"+name)
 }
 
 // sshPeer runs one remote command on target through the ssh SDK, streaming
@@ -109,6 +152,22 @@ func stagePeerBinary(target string) (string, string, error) {
 	if err != nil || code != 0 {
 		return "", "", fmt.Errorf("commands: peer stage %s: upload (exit %d): %w", target, code, err)
 	}
+	// X8: verify size and checksum of the staged binary.
+	wantSize := len(binary)
+	var sumOut bytes.Buffer
+	sizeCmd := "sha256sum " + dir + "/dgx; wc -c < " + dir + "/dgx"
+	scode, serr := sshPeer(target, sizeCmd, nil, &sumOut, nil)
+	if serr != nil || scode != 0 {
+		return "", "", fmt.Errorf("commands: peer stage %s: verify (exit %d): %w", target, scode, serr)
+	}
+	wantSum := sha256Hex(binary)
+	remoteSum := strings.Fields(sumOut.String())
+	if len(remoteSum) < 2 || remoteSum[0] != wantSum {
+		return "", "", fmt.Errorf("commands: peer stage %s: checksum mismatch", target)
+	}
+	if c, err := strconv.Atoi(strings.TrimSpace(remoteSum[1])); err != nil || c != wantSize {
+		return "", "", fmt.Errorf("commands: peer stage %s: size mismatch", target)
+	}
 	return dir + "/dgx", dir, nil
 }
 
@@ -132,20 +191,256 @@ func peerBash(target, script string, stdin io.Reader, stdout, stderr io.Writer, 
 	return sshPeer(target, remote, stdin, stdout, stderr)
 }
 
+// sshPeerTTY runs one remote command with a PTY (-t) so the peer's sudo
+// password prompt can reach the controlling terminal. Non-TTY peers keep
+// the default sshPeer path.
+func sshPeerTTY(target string, tty bool, remote string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	base, err := peerBaseArgsWithTTY(target, tty)
+	if err != nil {
+		return -1, err
+	}
+	args := append(base, remote)
+	return sshkit.Run(args, stdin, stdout, stderr)
+}
+
+// peerBaseArgsWithTTY adds -t before the destination when tty is set. The
+// SDK transport maps -t to RequestPty on the session channel.
+func peerBaseArgsWithTTY(target string, tty bool) ([]string, error) {
+	priv, _ := SharedKeyPaths(os.Getenv("HOME"))
+	useKey := false
+	if _, err := os.Stat(priv); err == nil {
+		useKey = true
+	}
+	base, err := sshkit.BaseArgs(priv, useKey)
+	if err != nil {
+		return nil, err
+	}
+	if tty {
+		base = append(base, "-t")
+	}
+	return append(base, peerUser()+"@"+target), nil
+}
+
+// peerRunBinaryTTY runs one internal command on the staged peer binary
+// with an optional PTY for interactive sudo prompting (self/apply paths).
+func peerRunBinaryTTY(target, runID, base string, stdin io.Reader, stdout, stderr io.Writer, dgxPath string, args ...string) (int, error) {
+	cmd, err := sshkit.ExecutorCommand(runID, base, dgxPath, args...)
+	if err != nil {
+		return -1, err
+	}
+	return sshPeerTTY(target, true, cmd, stdin, stdout, stderr)
+}
+
 // peerRollbackInverse builds the coordinator-side rollback inverse for one
 // staged peer (oracle rollback_peer): ssh to the peer and run its staged
 // binary's recover as coordinator. The inverse runs through the
 // local rollback's bash replay, so it is a plain shell word string.
+// X5: shared key, keepalives and a PTY match the oracle.
 func peerRollbackInverse(target, dgxPath, runID string) string {
 	remote := shellJoinWords([]string{dgxPath, "recover", runID, "--coordinator"})
-	return shellJoinWords([]string{"ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-		"-o", "ConnectTimeout=8", peerUser() + "@" + target, remote})
+	args := []string{"ssh", "-t", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
+		"-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"}
+	if priv, _ := SharedKeyPaths(os.Getenv("HOME")); priv != "" {
+		if _, err := os.Stat(priv); err == nil {
+			args = append(args, "-i", priv, "-o", "IdentitiesOnly=yes")
+		}
+	}
+	args = append(args, peerUser()+"@"+target, remote)
+	return shellJoinWords(args)
+}
+
+// ensureSharedKeyConfigBlock writes the ~/.ssh/config block that picks the
+// shared key for fabric hosts, so peer undo can log in after revocation.
+func ensureSharedKeyConfigBlock() error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(home, ".ssh")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, "config")
+	priv, _ := SharedKeyPaths(home)
+	block := "# spark-pair-begin\nHost *\n\tIdentityFile " + priv + "\n# spark-pair-end\n"
+	raw, err := os.ReadFile(path)
+	text := string(raw)
+	if err == nil && strings.Contains(text, "# spark-pair-begin") {
+		// Replace the managed block idempotently via the same strip the
+		// purge path uses.
+		text = removeManagedBlock(text)
+	}
+	text += block
+	return os.WriteFile(path, []byte(text), 0o600)
+}
+
+// PrepareRound asks every staged peer to vote (the oracle's
+// transaction_accept round): peer_run _prepare-commit per staged target.
+// It runs before the coordinator accepts; any failure leaves the run
+// pending for recovery.
+//
+// Args: tr is the coordinator's held transaction; stderr receives
+// diagnostics.
+//
+// Returns: 0 when every staged peer voted yes; 1 otherwise.
+func PrepareRound(tr *tx.Tx, stderr io.Writer) int {
+	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	for target, dgxPath := range peerStaged {
+		code, err := peerRunBinary(target, tr.RunID, base, nil, io.Discard, stderr, dgxPath, "_prepare-commit")
+		if err != nil || code != 0 {
+			_, _ = fmt.Fprintf(stderr, "commands: commit vote %s failed (exit %d): %v\n", target, code, err)
+			return 1
+		}
+	}
+	return 0
+}
+
+// CommitRound runs the transaction commit round: every staged peer commits
+// via _commit-local (the oracle's transaction_cleanup round), after the
+// coordinator accepted.
+//
+// Args: tr is the coordinator's held transaction; stderr receives
+// diagnostics.
+//
+// Returns: 0 when every staged peer committed; 1 otherwise.
+func CommitRound(tr *tx.Tx, stderr io.Writer) int {
+	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	failed := false
+	for target, dgxPath := range peerStaged {
+		code, err := peerRunBinary(target, tr.RunID, base, nil, io.Discard, stderr, dgxPath, "_commit-local")
+		if err != nil || code != 0 {
+			_, _ = fmt.Fprintf(stderr, "Accepted configuration; cleanup pending on %s.\n", target)
+			failed = true
+		}
+	}
+	if failed {
+		return 1
+	}
+	return 0
+}
+
+// peerStageOnly stages the binary on a peer WITHOUT arming a peer run
+// (X7/O5: purge copies the tool only, never peer_prepare).
+func peerStageOnly(target string) (string, error) {
+	dgxPath, _, err := stagePeerBinary(target)
+	if err != nil {
+		return "", err
+	}
+	peerStaged[target] = dgxPath
+	return dgxPath, nil
+}
+
+// cleanupPeerStaged removes staged binaries from peers after the run (X8:
+// cleanup_peer_scripts equivalent).
+func cleanupPeerStaged(targets []string, stderr io.Writer) {
+	for _, target := range targets {
+		dgxPath := peerStaged[target]
+		if dgxPath == "" {
+			continue
+		}
+		dir := filepath.Dir(dgxPath)
+		script := "rm -f -- " + dir + "/dgx " + dir + "/dgx.tmp; rmdir -- " + dir
+		_, _ = peerBash(target, script, nil, io.Discard, stderr)
+		delete(peerStaged, target)
+		delete(peerPrepared, target)
+	}
+}
+
+// ResolveRunDecision mirrors resolve_run_decision: on a prepared peer run
+// it fetches the coordinator's decision record over ssh and records it
+// locally (accept or abort). A still-pending coordinator leaves everything
+// untouched and returns 1 with the retry line.
+//
+// Args: tr is the loaded peer transaction; stderr receives diagnostics.
+//
+// Returns: 0 once the decision is local (or already local); 1 while the
+// coordinator is unreachable or still pending.
+func ResolveRunDecision(tr *tx.Tx, stderr io.Writer) int {
+	decision, _, err := tx.DecisionRecord(tr.LogDir, tr.RunID)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if decision != tx.DecisionPending {
+		return 0
+	}
+	coordinator, coordLogDir := coordinatorRoute(tr.RunDir)
+	if coordinator == "" || !filepath.IsAbs(coordLogDir) {
+		_, _ = fmt.Fprintf(stderr, "Run %s has no recorded coordinator route; recovery remains pending.\n", tr.RunID)
+		return 1
+	}
+	decisionPath := filepath.Join(coordLogDir, "decision-"+tr.RunID)
+	var out bytes.Buffer
+	code, runErr := sshPeer(coordinator, "cat -- "+serveQuote(decisionPath), nil, &out, nil)
+	record := strings.TrimSpace(out.String())
+	if runErr != nil || code != 0 {
+		_, _ = fmt.Fprintf(stderr, "Run %s: decision pending on %s: Retry: dgx recover %s\n", tr.RunID, coordinator, tr.RunID)
+		return 1
+	}
+	switch {
+	case record == tr.RunID+" accepted" || strings.HasPrefix(record, tr.RunID+" accepted "):
+		if err := tr.Accept(); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		return 0
+	case record == tr.RunID+" abort":
+		if err := atomic.Publish(filepath.Join(tr.LogDir, "decision-"+tr.RunID), []byte(record+"\n"), ""); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		return 0
+	case record == tr.RunID+" pending":
+		_, _ = fmt.Fprintf(stderr, "Run %s: decision pending on %s: Retry: dgx recover %s\n", tr.RunID, coordinator, tr.RunID)
+		return 1
+	default:
+		_, _ = fmt.Fprintf(stderr, "Invalid decision from %s for run %s; recovery remains pending.\n", coordinator, tr.RunID)
+		return 1
+	}
+}
+
+// ReleaseRollbackOwner keeps the peer's active pointer until the
+// coordinator completes recovery (release_rollback_owner): it rewrites the
+// active file rollback cleared and notes the retained ownership.
+//
+// Args: tr is the just-recovered transaction; logDir/runID locate the
+// active file; stderr receives the ownership note.
+func ReleaseRollbackOwner(tr *tx.Tx, logDir, runID string, stderr io.Writer) {
+	coordinator, _ := coordinatorRoute(tr.RunDir)
+	if coordinator == "" {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "active"), []byte(runID), 0o644); err != nil {
+		_, _ = fmt.Fprintf(stderr, "dgx: recover: restore active pointer: %v\n", err)
+		return
+	}
+	_, _ = fmt.Fprintf(stderr, "Local restoration finished; run %s remains owned until %s completes recovery.\n", runID, coordinator)
+}
+
+// coordinatorRoute parses the <RunDir>/coordinator payload PreparePeer
+// recorded (RUN_COORDINATOR / RUN_COORD_LOG_DIR / RUN_COORD_ALIAS lines).
+func coordinatorRoute(runDir string) (coordinator, coordLogDir string) {
+	raw, err := os.ReadFile(filepath.Join(runDir, "coordinator"))
+	if err != nil {
+		return "", ""
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		switch {
+		case strings.HasPrefix(line, "RUN_COORDINATOR="):
+			coordinator = strings.TrimPrefix(line, "RUN_COORDINATOR=")
+		case strings.HasPrefix(line, "RUN_COORD_LOG_DIR="):
+			coordLogDir = strings.TrimPrefix(line, "RUN_COORD_LOG_DIR=")
+		}
+	}
+	return coordinator, coordLogDir
 }
 
 // peerPrepareReal mirrors peer_prepare: stage the binary, journal the peer
 // rollback inverse, then run _prepare-peer on the peer with the
 // coordinator/alias selection (existing fabric: control host; direct:
-// host-mgmt). It returns the staged binary path.
+// host-mgmt). It returns the staged binary path. A staged-but-unprepared
+// target (the _check-pair-network path) reuses its staged binary and only
+// journals plus _prepare-peer; a prepared target is a no-op.
 func peerPrepareReal(r runner, tr *tx.Tx, target, runID, base string) (string, error) {
 	home := os.Getenv("HOME")
 	for _, path := range []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".ssh", "known_hosts")} {
@@ -153,9 +448,19 @@ func peerPrepareReal(r runner, tr *tx.Tx, target, runID, base string) (string, e
 			return "", err
 		}
 	}
-	dgxPath, _, err := stagePeerBinary(target)
-	if err != nil {
-		return "", err
+	var dgxPath string
+	var err error
+	if existing, ok := peerStaged[target]; ok {
+		dgxPath = existing
+	} else {
+		dgxPath, _, err = stagePeerBinary(target)
+		if err != nil {
+			return "", err
+		}
+		peerStaged[target] = dgxPath
+	}
+	if peerPrepared[target] {
+		return dgxPath, nil
 	}
 	if err := tr.Journal(peerRollbackInverse(target, dgxPath, runID)); err != nil {
 		return "", err
@@ -176,5 +481,6 @@ func peerPrepareReal(r runner, tr *tx.Tx, target, runID, base string) (string, e
 	if err != nil || code != 0 {
 		return "", fmt.Errorf("commands: peer prepare %s: _prepare-peer (exit %d): %w", target, code, err)
 	}
+	peerPrepared[target] = true
 	return dgxPath, nil
 }

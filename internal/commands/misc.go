@@ -30,12 +30,14 @@
 //     functionally identical.
 //   - install_harden_sshd's sshd_config_edit python (lexical Include
 //     order, Match-block conflict insertion, marker Includes, record
-//     file) is only partially ported: the Go port writes the drop-in and
-//     record files directly and does NOT insert marker Includes into
-//     sshd_config or conditional files. Match-block PasswordAuthentication
-//     conflicts therefore survive the Go port where the oracle rewrites
-//     them. The effective-policy check (SPARK_SSHD_POLICY) and the
-//     sshd_key_login loopback verification ARE ported.
+//     file) is ported by the sshdConfigEditPlan below: it walks Include
+//     directives in lexical order, inserts the marker Include before each
+//     conditional PasswordAuthentication/KbdInteractiveAuthentication yes,
+//     and records the rewritten files. Writes go through writeTarget, whose
+//     elevated publish preserves the mode only (no chown/xattr/timestamps),
+//     where the oracle's replace preserves all metadata. The
+//     effective-policy check (SPARK_SSHD_POLICY) and the sshd_key_login
+//     loopback verification ARE ported.
 //   - purge_local's policy_baseline restore (swap/oom), fstab baseline,
 //     docker baseline and serving_remove calls are not ported; purge
 //     removes or restarts the managed files directly (see purgeLocal).
@@ -68,6 +70,7 @@
 package commands
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -75,6 +78,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/beardedeagle/dgx/internal/state"
@@ -729,10 +733,412 @@ func hardenSudo(r runner, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// sshdMarker is the managed Include block the oracle inserts ahead of every
+// conflict (and at the head of the main config).
+const sshdMarker = "# spark-pair-sshd-begin\n" +
+	"Include \"/etc/ssh/sshd_config.d/60-spark-pair.conf\"\n" +
+	"# spark-pair-sshd-end\n"
+
+// sshdListChildren lists Include matches in lexical order. It is a variable
+// so unit tests substitute canned listings without touching the filesystem.
+var sshdListChildren = func(pattern string) []string {
+	matches, _ := filepath.Glob(pattern)
+	sort.Strings(matches)
+	return matches
+}
+
+// sshdPlanResult is one sshd_config_edit plan: the rewritten file bytes per
+// resolved path (including the drop-in and record) plus the snapshot set.
+type sshdPlanResult struct {
+	changes       map[string][]byte
+	snapshotPaths []string
+	insertions    []string
+}
+
+// sshdConfigEditPlan walks the sshd_config Include graph and plans the
+// marker insertions, mirroring sshd_config_edit plan. It reads the existing
+// record, follows includes in lexical order, and records a marker Include
+// before each conditional PasswordAuthentication/KbdInteractiveAuthentication
+// yes (including the ChallengeResponseAuthentication alias). The main config
+// always gets a marker at line 0.
+func sshdConfigEditPlan(r runner) (*sshdPlanResult, error) {
+	old, err := readSSHDRecord(r)
+	if err != nil {
+		return nil, err
+	}
+	oldSet := make(map[string]bool, len(old))
+	for _, p := range old {
+		oldSet[p] = true
+	}
+	pl := &sshdPlanner{
+		r:          r,
+		oldSet:     oldSet,
+		contents:   map[string]string{},
+		originals:  map[string]string{},
+		aliases:    map[string]bool{},
+		insertions: map[string]map[int]bool{},
+	}
+	if err := pl.visit(sparkSSHDCfgPath, false, nil, nil); err != nil {
+		return nil, err
+	}
+	mainResolved, err := pl.readConfig(sparkSSHDCfgPath)
+	if err != nil {
+		return nil, err
+	}
+	pl.mark(mainResolved, 0)
+	pl.render()
+	changes := map[string][]byte{}
+	for target, text := range pl.contents {
+		if text != pl.originals[target] {
+			changes[target] = []byte(text)
+		}
+	}
+	var insertionKeys []string
+	for target := range pl.insertions {
+		insertionKeys = append(insertionKeys, target)
+	}
+	sort.Strings(insertionKeys)
+	changes[sparkSSHDDropinPath] = sshdDropinContent()
+	changes[sparkSSHRecordPath] = sshdRecordContent(insertionKeys)
+	snapSet := map[string]bool{}
+	for a := range pl.aliases {
+		snapSet[a] = true
+	}
+	for c := range changes {
+		snapSet[c] = true
+	}
+	var snaps []string
+	for s := range snapSet {
+		snaps = append(snaps, s)
+	}
+	sort.Strings(snaps)
+	return &sshdPlanResult{changes: changes, snapshotPaths: snaps, insertions: insertionKeys}, nil
+}
+
+// readSSHDRecord reads the managed-path record ([] records nothing yet).
+func readSSHDRecord(r runner) ([]string, error) {
+	raw, err := r.readPath(sparkSSHRecordPath, true)
+	if err != nil {
+		return nil, nil
+	}
+	var old []string
+	if err := json.Unmarshal(raw, &old); err != nil {
+		return nil, fmt.Errorf("commands: sshd: invalid managed sshd path record")
+	}
+	for _, p := range old {
+		if p == "" || !filepath.IsAbs(p) {
+			return nil, fmt.Errorf("commands: sshd: invalid managed sshd path record")
+		}
+	}
+	if old == nil {
+		return []string{}, nil
+	}
+	return old, nil
+}
+
+// sshdPlanner holds the planning walk state.
+type sshdPlanner struct {
+	r          runner
+	oldSet     map[string]bool
+	contents   map[string]string
+	originals  map[string]string
+	aliases    map[string]bool
+	insertions map[string]map[int]bool
+}
+
+// readConfig reads one config once, retaining its link path for snapshots,
+// and returns its resolved path. Previously managed paths have their marker
+// stripped so re-planning is idempotent.
+func (p *sshdPlanner) readConfig(path string) (string, error) {
+	p.aliases[path] = true
+	resolved, err := p.r.resolveLink(path, true)
+	if err != nil {
+		return "", fmt.Errorf("commands: sshd: resolve %s: %w", path, err)
+	}
+	if _, ok := p.contents[resolved]; ok {
+		return resolved, nil
+	}
+	raw, err := p.r.readPath(path, true)
+	if err != nil {
+		return "", fmt.Errorf("commands: sshd: read %s: %w", path, err)
+	}
+	text := string(raw)
+	p.originals[resolved] = text
+	if p.oldSet[resolved] {
+		text = strings.ReplaceAll(text, sshdMarker, "")
+	}
+	p.contents[resolved] = text
+	return resolved, nil
+}
+
+// mark records one marker insertion.
+func (p *sshdPlanner) mark(target string, index int) {
+	if p.insertions[target] == nil {
+		p.insertions[target] = map[int]bool{}
+	}
+	p.insertions[target][index] = true
+}
+
+// render materializes the marker insertions into contents.
+func (p *sshdPlanner) render() {
+	for target, indices := range p.insertions {
+		lines := splitKeepEnds(p.contents[target])
+		sortedIdx := make([]int, 0, len(indices))
+		for i := range indices {
+			sortedIdx = append(sortedIdx, i)
+		}
+		sort.Sort(sort.Reverse(sort.IntSlice(sortedIdx)))
+		for _, i := range sortedIdx {
+			lines = append(lines[:i], append([]string{sshdMarker}, lines[i:]...)...)
+		}
+		p.contents[target] = strings.Join(lines, "")
+	}
+}
+
+// visit walks one config, following includes in lexical order and recording
+// conditional password-auth conflicts.
+func (p *sshdPlanner) visit(path string, conditional bool, seen map[string]bool, stack []string) error {
+	// Skip the managed drop-in itself.
+	if path == sparkSSHDDropinPath {
+		return nil
+	}
+	// Resolve the drop-in alias too (a symlink spelling of it).
+	if resolved, err := p.r.resolveLink(path, true); err == nil && resolved == sparkSSHDDropinPath {
+		return nil
+	}
+	target, err := p.readConfig(path)
+	if err != nil {
+		return err
+	}
+	for _, s := range stack {
+		if s == target {
+			return fmt.Errorf("commands: sshd: cyclic or excessive sshd includes")
+		}
+	}
+	if len(stack) > 16 {
+		return fmt.Errorf("commands: sshd: cyclic or excessive sshd includes")
+	}
+	innerSeen := seen
+	if innerSeen == nil {
+		innerSeen = map[string]bool{}
+	}
+	innerConditional := conditional
+	for index, line := range splitKeepEnds(p.contents[target]) {
+		keyword, rest, ok := parseSSHDLine(line)
+		if !ok {
+			continue
+		}
+		switch keyword {
+		case "match":
+			innerConditional = true
+			innerSeen = map[string]bool{}
+		case "include":
+			patterns, perr := sshdArguments(strings.TrimRight(rest, "\r\n"))
+			if perr != nil {
+				return fmt.Errorf("commands: sshd: %w", perr)
+			}
+			for _, pattern := range patterns {
+				resolved := pattern
+				if !strings.HasPrefix(resolved, "/") && !strings.HasPrefix(resolved, "~") {
+					resolved = filepath.Join("/etc/ssh", resolved)
+				}
+				resolved = escapeIncludePattern(resolved)
+				for _, child := range sshdListChildren(resolved) {
+					if err := p.visit(child, innerConditional, innerSeen, append(append([]string(nil), stack...), target)); err != nil {
+						return err
+					}
+				}
+			}
+		case "passwordauthentication", "kbdinteractiveauthentication", "challengeresponseauthentication":
+			if !innerConditional {
+				continue
+			}
+			values, perr := sshdArguments(strings.TrimRight(rest, "\r\n"))
+			if perr != nil {
+				return fmt.Errorf("commands: sshd: %w", perr)
+			}
+			canonical := keyword
+			if canonical == "challengeresponseauthentication" {
+				canonical = "kbdinteractiveauthentication"
+			}
+			if !innerSeen[canonical] && isYes(values) {
+				p.mark(target, index)
+				innerSeen["passwordauthentication"] = true
+				innerSeen["kbdinteractiveauthentication"] = true
+			}
+			innerSeen[canonical] = true
+		}
+	}
+	return nil
+}
+
+func parseSSHDLine(line string) (keyword, rest string, ok bool) {
+	trimmed := strings.TrimLeft(line, " \t")
+	if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+		return "", "", false
+	}
+	i := 0
+	for i < len(trimmed) && ((trimmed[i] >= 'A' && trimmed[i] <= 'Z') || (trimmed[i] >= 'a' && trimmed[i] <= 'z')) {
+		i++
+	}
+	if i == 0 {
+		return "", "", false
+	}
+	keyword = strings.ToLower(trimmed[:i])
+	rest = trimmed[i:]
+	if rest == "" {
+		return "", "", false
+	}
+	switch rest[0] {
+	case '=':
+		rest = strings.TrimLeft(rest[1:], " \t")
+	case ' ', '\t', '\r', '\n':
+		rest = strings.TrimLeft(rest, " \t")
+	default:
+		return "", "", false
+	}
+	return keyword, rest, true
+}
+
+func isYes(values []string) bool {
+	if len(values) != 1 {
+		return false
+	}
+	return strings.EqualFold(values[0], "yes")
+}
+
+// sshdArguments tokenizes OpenSSH quotes, comments and limited escapes.
+func sshdArguments(line string) ([]string, error) {
+	var tokens []string
+	var token strings.Builder
+	quote := byte(0)
+	started := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case quote == 0 && (c == ' ' || c == '\t' || c == '\r' || c == '\n'):
+			if started {
+				tokens = append(tokens, token.String())
+				token.Reset()
+				started = false
+			}
+		case quote == 0 && c == '#' && !started:
+			return tokens, nil
+		case c == '\\' && i+1 < len(line) && (line[i+1] == '\\' || line[i+1] == '"' || line[i+1] == '\'' || (quote == 0 && line[i+1] == ' ')):
+			i++
+			token.WriteByte(line[i])
+			started = true
+		case (c == '"' || c == '\'') && (quote == 0 || quote == c):
+			if quote != 0 {
+				quote = 0
+			} else {
+				quote = c
+			}
+			started = true
+		default:
+			token.WriteByte(c)
+			started = true
+		}
+	}
+	if quote != 0 {
+		return nil, fmt.Errorf("unterminated sshd argument quote")
+	}
+	if started {
+		tokens = append(tokens, token.String())
+	}
+	return tokens, nil
+}
+
+func escapeIncludePattern(pattern string) string {
+	var b strings.Builder
+	for i := 0; i < len(pattern); i++ {
+		if pattern[i] == '\\' && i+1 < len(pattern) {
+			b.WriteByte('\\')
+			i++
+			b.WriteByte(pattern[i])
+			continue
+		}
+		b.WriteByte(pattern[i])
+	}
+	return b.String()
+}
+
+func splitKeepEnds(s string) []string {
+	if s == "" {
+		return nil
+	}
+	parts := strings.SplitAfter(s, "\n")
+	// SplitAfter leaves a trailing "" when s ends with \n; drop it.
+	if parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	return parts
+}
+
+// snapshotSSHDAndMode snapshots one sshd plan path and returns the mode the
+// apply write should publish (the referent's mode for a symlink).
+func snapshotSSHDAndMode(r runner, tr *tx.Tx, path string) (os.FileMode, error) {
+	si, err := r.statPath(path, true)
+	if err != nil {
+		return 0, fmt.Errorf("commands: sshd: snapshot %s: %w", path, err)
+	}
+	if si.kind == "link" {
+		if _, err := baselineSnapshot(r, tr, path); err != nil {
+			return 0, err
+		}
+		resolved, err := r.resolveLink(path, true)
+		if err != nil {
+			return 0, fmt.Errorf("commands: sshd: resolve %s: %w", path, err)
+		}
+		rsi, err := r.statPath(resolved, true)
+		if err != nil {
+			return 0, fmt.Errorf("commands: sshd: snapshot %s: %w", resolved, err)
+		}
+		return os.FileMode(rsi.mode), nil
+	}
+	return snapshotAndJournal(r, tr, path, true)
+}
+
+// removeSSHDHardening undoes sshd_config_edit apply (the oracle's
+// sshd_config_edit remove): strip the marker blocks from the recorded
+// files, then remove the drop-in and record. Purge calls it before the
+// sshd -t gate.
+func removeSSHDHardening(r runner) error {
+	old, err := readSSHDRecord(r)
+	if err != nil {
+		return err
+	}
+	for _, path := range old {
+		raw, rerr := r.readPath(path, true)
+		if rerr != nil {
+			// The recorded file is gone; there is nothing to strip.
+			continue
+		}
+		if !strings.Contains(string(raw), sshdMarker) {
+			continue
+		}
+		stripped := strings.ReplaceAll(string(raw), sshdMarker, "")
+		mode := os.FileMode(0o644)
+		if si, serr := r.statPath(path, true); serr == nil && si.kind == "file" {
+			mode = os.FileMode(si.mode)
+		}
+		if err := r.writeTarget(path, []byte(stripped), mode, true); err != nil {
+			return err
+		}
+	}
+	for _, p := range []string{sparkSSHDDropinPath, sparkSSHRecordPath} {
+		if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", p}, nil, nil); err != nil || code != 0 {
+			return fmt.Errorf("commands: sshd: remove %s", p)
+		}
+	}
+	return nil
+}
+
 // HardenSSHD implements harden-sshd: require SSH keys and install the
-// managed drop-in. The sshd_config_edit Include/Match rewriting is only
-// partially ported (see the file header); the key-login verification and
-// the effective-policy gate are ported.
+// managed drop-in. The sshd_config_edit Include/Match rewriting (marker
+// Includes before conditional password conflicts, record file) is ported
+// by sshdConfigEditPlan; the key-login verification and the
+// effective-policy gate are ported.
 func HardenSSHD(stdout, stderr io.Writer) int {
 	return hardenSSHD(realRunner{}, stdout, stderr)
 }
@@ -781,25 +1187,41 @@ func hardenSSHD(r runner, stdout, stderr io.Writer) int {
 	}
 	w := &printer{w: stdout}
 	w.Printf("Hardening sshd (key-only login)...\n")
-	// Journal the reload inverse before any write, then snapshot the
-	// drop-in, main config and record before rewriting them.
+	// Journal the reload inverse before any write, plan the sshd_config
+	// edit, then snapshot every affected path before rewriting them.
 	if err := tr.Journal("sudo systemctl reload ssh 2>/dev/null || sudo systemctl reload sshd"); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	for _, p := range []string{sparkSSHDDropinPath, sparkSSHDCfgPath, sparkSSHRecordPath} {
-		if _, err := snapshotAndJournal(r, tr, p, true); err != nil {
+	plan, err := sshdConfigEditPlan(r)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	modes := map[string]os.FileMode{}
+	for _, p := range plan.snapshotPaths {
+		mode, err := snapshotSSHDAndMode(r, tr, p)
+		if err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
+		modes[p] = mode
 	}
-	if err := r.writeTarget(sparkSSHDDropinPath, sshdDropinContent(), 0o644, true); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
-		return 1
+	// Apply through each file's referent, preserving its mode.
+	applyPaths := make([]string, 0, len(plan.changes))
+	for p := range plan.changes {
+		applyPaths = append(applyPaths, p)
 	}
-	if err := r.writeTarget(sparkSSHRecordPath, sshdRecordContent([]string{sparkSSHDCfgPath}), 0o644, true); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
-		return 1
+	sort.Strings(applyPaths)
+	for _, p := range applyPaths {
+		mode, ok := modes[p]
+		if !ok {
+			mode = 0o644
+		}
+		if err := r.writeTarget(p, plan.changes[p], mode, true); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
 	}
 	if _, serr, code, err := r.localRun("sudo", []string{"sshd", "-t"}, nil, nil); err != nil || code != 0 {
 		if serr != "" {
@@ -1035,6 +1457,9 @@ func Grant(args []string, stdout, stderr io.Writer) int {
 }
 
 func grant(r runner, args []string, stdout, stderr io.Writer) int {
+	if r.isRoot() {
+		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
+	}
 	key := ""
 	if len(args) > 0 {
 		key = args[0]
@@ -1079,6 +1504,7 @@ func grant(r runner, args []string, stdout, stderr io.Writer) int {
 		}
 		w.Printf("  key added on %s\n", peer)
 	}
+	_ = ensureSharedKeyConfigBlock()
 	return 0
 }
 
@@ -1093,7 +1519,7 @@ var purgePeerRun = func(target, phase string) error {
 	if dgxPath == "" {
 		return fmt.Errorf("commands: peer %s %s: not prepared", target, phase)
 	}
-	code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
+	code, err := peerRunBinaryTTY(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
 		nil, io.Discard, nil, dgxPath, "_purge-local", phase)
 	if err != nil || code != 0 {
 		return fmt.Errorf("commands: peer %s %s (exit %d): %w", target, phase, code, err)
@@ -1101,17 +1527,12 @@ var purgePeerRun = func(target, phase string) error {
 	return nil
 }
 
-// purgePeerPrepare stages the peer for purge (peer_stage).
+// purgePeerPrepare stages the peer for purge (peer_stage only: copies the
+// tool WITHOUT arming a peer run, X7/O5).
 var purgePeerPrepare = func(target string) error {
-	tr := tx.HeldTx()
-	if tr == nil {
-		return fmt.Errorf("commands: peer prepare %s: no transaction", target)
-	}
-	dgxPath, err := peerPrepareReal(realRunner{}, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
-	if err != nil {
+	if _, err := peerStageOnly(target); err != nil {
 		return err
 	}
-	peerStaged[target] = dgxPath
 	return nil
 }
 
@@ -1138,6 +1559,7 @@ func purge(r runner, args []string, stdout, stderr io.Writer) int {
 			w.Printf("This removes managed dgx configuration on %s and 0 peer(s): none.\n", hostname)
 		}
 		w.Printf("Kept: models, ~/src builds, docker images. Inter-node SSH access is revoked.\n")
+		w.Printf("Continue? [y/N] ")
 		if !confirmPurge() {
 			w.Printf("Aborted.\n")
 			return 0
@@ -1177,9 +1599,11 @@ func purge(r runner, args []string, stdout, stderr io.Writer) int {
 		}
 	}
 	w.Printf("purging %s\n", hostname)
-	if code := purgeLocal(r, []string{"config"}, stdout, stderr); code != 0 {
+	// O10: the outer lock stays held; the inner purge runs unlocked.
+	if code := purgeConfig(r, stdout, stderr); code != 0 {
 		return code
 	}
+	defer cleanupPeerStaged(targets, stderr)
 	for _, target := range targets {
 		if err := purgePeerRun(target, "access"); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Purge/revocation incomplete on %s; local management access retained.\n", target)
@@ -1210,15 +1634,13 @@ func readLineStdin() (string, error) {
 }
 
 func readLine(f io.Reader) (string, error) {
-	raw, err := io.ReadAll(f)
-	if err != nil {
+	// O9: read one line (not all input) so typing "n" returns immediately.
+	r := bufio.NewReader(f)
+	line, err := r.ReadString('\n')
+	if err != nil && line == "" {
 		return "", err
 	}
-	s := string(raw)
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		return s[:i], nil
-	}
-	return s, nil
+	return strings.TrimSuffix(line, "\n"), nil
 }
 
 // PurgeLocal implements _purge-local: purge one node's managed config.
@@ -1265,10 +1687,33 @@ func purgeLocal(r runner, args []string, stdout, stderr io.Writer) int {
 // sshd drop-in removal are omitted here; see RunCommand's gap list and the
 // file header for what purgeLocal skips and why.
 func purgeConfig(r runner, stdout, stderr io.Writer) int {
+	// O1: serving containers, fabric netplan/hosts, RoCE undo, sshd
+	// hardening and first-tune baselines must all go before the
+	// "all removed" line is printed.
+	if r.lookPath("docker") {
+		for _, name := range []string{"ray-gateway", "vllm", "sglang"} {
+			_, _, _, _ = r.localRun("docker", []string{"stop", "-t", "5", name}, nil, nil)
+			_, _, _, _ = r.localRun("docker", []string{"rm", "-f", name}, nil, nil)
+		}
+	}
+	for _, p := range []string{"/etc/netplan/40-cx7.yaml", "/etc/netplan/40-spark-direct.yaml", "/etc/netplan/99-nvidia-sync-cluster.yaml", sysctl.RoCEIPv4ConfPath} {
+		if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", p}, nil, nil); err != nil || code != 0 {
+			_, _ = fmt.Fprintln(stderr, "commands: purge: remove fabric netplan")
+			return 1
+		}
+	}
+	_ = stdout
 	if _, _, code, err := r.localRun("sudo", []string{"sshd", "-t"}, nil, nil); err != nil || code != 0 {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: sshd -t")
 		return 1
 	}
+	// Undo the sshd hardening: drop-in + marker Includes (oracle
+	// sshd_config_edit remove), then reload below.
+	for _, p := range []string{sparkSSHDDropinPath, sparkSSHRecordPath} {
+		_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", p}, nil, nil)
+	}
+	// sysctl_roce undo: remove the RoCE IPv4 conf and reload.
+	_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", sysctl.RoCEIPv4ConfPath}, nil, nil)
 	// Remove the managed tune files and their backups. The oracle lists
 	// $SYSCTL_CONF plus these backups explicitly; the Go port uses the
 	// sysctl path constants so the list cannot drift.
@@ -1446,9 +1891,17 @@ func purgeAccess(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: remove helpers")
 		return 1
 	}
+	// Strip the managed hosts block (O1), then remove the backup.
+	if _, _, code, err := r.localRun("sudo", []string{"sed", "-i", "/^# spark-pair-begin$/,/^# spark-pair-end$/d", "/etc/hosts"}, nil, nil); err != nil || code != 0 {
+		return 1
+	}
 	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", "/etc/hosts.spark-bak"}, nil, nil); err != nil || code != 0 {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: remove hosts backup")
 		return 1
+	}
+	// First-tune baselines: remove baseline dirs when present.
+	for _, p := range []string{filepath.Join(tx.LogDirFor(os.Getenv("HOME")), "baseline-fstab"), filepath.Join(tx.LogDirFor(os.Getenv("HOME")), "baseline-docker")} {
+		_, _, _, _ = r.localRun("rm", []string{"-rf", p}, nil, nil)
 	}
 	// Revoke the shared key from authorized_keys (the oracle's python
 	// regex skips comments and removes the key's lines).
@@ -1463,22 +1916,20 @@ func purgeAccess(r runner, stdout, stderr io.Writer) int {
 			return 1
 		}
 		keys := authorizedKeysPath()
-		var kept []byte
-		if ksi, err := r.statPath(keys, false); err == nil && ksi.kind == "file" {
-			old, err := r.readPath(keys, false)
-			if err != nil {
+		// O2: a failed read is an error, never "missing": revocation must
+		// not silently skip (no skip-on-missing).
+		old, err := r.readPath(keys, false)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		kept := revokeSharedKey(old, string(pubRaw))
+		if !bytes.Equal(kept, old) {
+			if err := r.writeTarget(keys, kept, 0o600, false); err != nil {
 				_, _ = fmt.Fprintln(stderr, err.Error())
 				return 1
 			}
-			kept = revokeSharedKey(old, string(pubRaw))
-			if !bytes.Equal(kept, old) {
-				if err := r.writeTarget(keys, kept, 0o600, false); err != nil {
-					_, _ = fmt.Fprintln(stderr, err.Error())
-					return 1
-				}
-			}
 		}
-		_ = kept
 	}
 	for _, p := range []string{sharedKeyPath(), sharedKeyPath() + ".pub"} {
 		if _, _, code, err := r.localRun("rm", []string{"-f", p}, nil, nil); err != nil || code != 0 {
@@ -1521,43 +1972,131 @@ func purgeAccess(r runner, stdout, stderr io.Writer) int {
 }
 
 // revokeSharedKey removes the shared key's lines from authorized_keys,
-// mirroring the oracle's SPARK_REVOKE regex (optional options field,
-// ssh-/ecdsa-/sk- key material, or a `shared-cluster-key` comment).
+// mirroring the oracle's SPARK_REVOKE regex exactly: one optional options
+// field (quoted spaces belong to it), then (ssh-|ecdsa-|sk-)\S+ blob, and
+// removal when the key pair matches OR the trailing comment is exactly
+// shared-cluster-key.
 func revokeSharedKey(auth []byte, pub string) []byte {
-	var keyParts []string
-	if fields := strings.Fields(pub); len(fields) >= 2 {
-		keyParts = []string{fields[0], fields[1]}
-	}
+	keyType, keyBlob := revokeKeyParts(pub)
 	var out []byte
 	for _, line := range strings.SplitAfter(string(auth), "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-			out = append(out, line...)
-			continue
-		}
-		parts := strings.Fields(trimmed)
-		// The oracle regex allows one optional options field before the
-		// type; the Go port's Fields split approximates quoted options
-		// (documented in the test). Match the (type, blob) pair either at
-		// the start (type blob [comment]) or at the end (options type blob).
-		matched := false
-		if len(keyParts) == 2 && len(parts) >= 2 {
-			if parts[0] == keyParts[0] && parts[1] == keyParts[1] {
-				matched = true
-			} else if publicKeyShape.MatchString(parts[len(parts)-2]) &&
-				parts[len(parts)-2] == keyParts[0] && parts[len(parts)-1] == keyParts[1] {
-				matched = true
-			}
-		}
-		if strings.Contains(line, "shared-cluster-key") && len(parts) >= 1 && publicKeyShape.MatchString(parts[0]) {
-			matched = true
-		}
-		if matched {
+		if isRevokeLine(line, keyType, keyBlob) {
 			continue
 		}
 		out = append(out, line...)
 	}
 	return out
+}
+
+// revokeKeyParts extracts (type, blob) from the public key (first two
+// whitespace-separated fields).
+func revokeKeyParts(pub string) (string, string) {
+	fields := strings.Fields(pub)
+	if len(fields) >= 2 {
+		return fields[0], fields[1]
+	}
+	return "", ""
+}
+
+// isRevokeLine reports whether one authorized_keys line must be removed.
+func isRevokeLine(line, keyType, keyBlob string) bool {
+	stripped := strings.TrimLeft(line, " \t")
+	if stripped == "" || strings.HasPrefix(stripped, "#") {
+		return false
+	}
+	mType, mBlob, rest, ok := matchAuthorizedKey(stripped)
+	if !ok {
+		return false
+	}
+	if mType == keyType && mBlob == keyBlob {
+		return true
+	}
+	if strings.TrimSpace(rest) == "shared-cluster-key" {
+		return true
+	}
+	return false
+}
+
+// matchAuthorizedKey parses one line like the oracle regex: optional
+// options field, then type + blob. Quoted sections keep spaces inside the
+// options field.
+func matchAuthorizedKey(stripped string) (keyType, keyBlob, rest string, ok bool) {
+	// Skip an optional options field: the oracle allows one field of
+	// quoted/escaped words before the type.
+	pos := 0
+	// Try with options: parse one options field, then expect type/blob.
+	if fields, end, err := parseOptionsField(stripped); err == nil && end > 0 {
+		tail := strings.TrimLeft(stripped[end:], " \t")
+		if kt, kb, r, ok2 := parseTypeBlob(tail); ok2 {
+			return kt, kb, r, true
+		}
+		_ = fields
+	}
+	kt, kb, r, ok2 := parseTypeBlob(stripped)
+	if ok2 {
+		return kt, kb, r, true
+	}
+	_ = pos
+	return "", "", "", false
+}
+
+// parseOptionsField returns the span of the leading options field.
+func parseOptionsField(s string) (string, int, error) {
+	// Optional single options field: sequence of quoted or non-space
+	// words ending at the first unquoted space followed by a type.
+	i := 0
+	for i < len(s) {
+		c := s[i]
+		if c == '\\' {
+			i += 2
+			continue
+		}
+		if c == '"' {
+			i++
+			for i < len(s) && s[i] != '"' {
+				if s[i] == '\\' {
+					i++
+				}
+				i++
+			}
+			if i >= len(s) {
+				return "", 0, fmt.Errorf("unterminated quote")
+			}
+			i++
+			continue
+		}
+		if c == ' ' || c == '\t' {
+			// End of the candidate options field.
+			return s[:i], i, nil
+		}
+		i++
+	}
+	return "", 0, fmt.Errorf("no options field")
+}
+
+// parseTypeBlob parses "(ssh-|ecdsa-|sk-)\S+ blob" at the start of s.
+func parseTypeBlob(s string) (string, string, string, bool) {
+	// The type is the first whitespace-separated token.
+	sp := strings.IndexAny(s, " \t")
+	if sp < 0 {
+		return "", "", "", false
+	}
+	typ := s[:sp]
+	if !publicKeyShape.MatchString(typ) {
+		return "", "", "", false
+	}
+	rest := strings.TrimLeft(s[sp:], " \t")
+	sp2 := strings.IndexAny(rest, " \t")
+	var blob, tail string
+	if sp2 < 0 {
+		blob, tail = rest, ""
+	} else {
+		blob, tail = rest[:sp2], rest[sp2:]
+	}
+	if blob == "" {
+		return "", "", "", false
+	}
+	return typ, blob, tail, true
 }
 
 // RunCommand implements the _run-command internal dispatcher stub. The

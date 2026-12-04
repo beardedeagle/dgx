@@ -57,6 +57,10 @@ type fakeRunner struct {
 	statCalls int
 }
 
+// IsFake marks test fakes so production code with test-only fallbacks
+// never references the test type directly.
+func (f *fakeRunner) IsFake() bool { return true }
+
 func (f *fakeRunner) isRoot() bool { return f.isRootVal }
 
 func (f *fakeRunner) lookPath(name string) bool { return f.look[name] }

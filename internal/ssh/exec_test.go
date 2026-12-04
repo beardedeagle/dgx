@@ -2,11 +2,17 @@ package ssh
 
 import (
 	"bytes"
+	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestRunHostname(t *testing.T) {
+	// Live-host test: requires the user's ssh-config alias sync-spark-1.
+	if os.Getenv("DGX_LIVE_SSH") != "1" {
+		t.Skip("live ssh test (set DGX_LIVE_SSH=1 with a reachable alias)")
+	}
 	base, err := BaseArgs("", false)
 	if err != nil {
 		t.Fatalf("BaseArgs: %v", err)
@@ -26,6 +32,10 @@ func TestRunHostname(t *testing.T) {
 }
 
 func TestRunFalseExit(t *testing.T) {
+	// Live-host test: requires the user's ssh-config alias sync-spark-1.
+	if os.Getenv("DGX_LIVE_SSH") != "1" {
+		t.Skip("live ssh test (set DGX_LIVE_SSH=1 with a reachable alias)")
+	}
 	base, err := BaseArgs("", false)
 	if err != nil {
 		t.Fatalf("BaseArgs: %v", err)
@@ -82,5 +92,16 @@ func TestRunValidation(t *testing.T) {
 		if code == 0 {
 			t.Errorf("Run(%q) exit 0, want non-zero on validation error", args)
 		}
+	}
+}
+
+// TestExecDeadline pins the X2 hang budget.
+func TestExecDeadline(t *testing.T) {
+	if d := execDeadline(Config{}); d != 0 {
+		t.Fatalf("no-keepalive deadline = %v want 0", d)
+	}
+	d := execDeadline(Config{ServerAliveInterval: 5 * time.Second, ServerAliveCountMax: 3})
+	if d != 50*time.Second {
+		t.Fatalf("deadline = %v want 50s", d)
 	}
 }

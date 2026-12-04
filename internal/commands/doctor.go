@@ -100,6 +100,12 @@ func Doctor(stdout, stderr io.Writer) int {
 	}
 
 	mountOpts, _ := mountRootOptions(mustRead("/proc/self/mountinfo"))
+	if mountOpts == "" {
+		// O11 fallback text: when mountinfo is unreadable, try findmnt.
+		if out, _ := runLocal("findmnt", "-no", "OPTIONS", "/"); out != "" {
+			mountOpts = strings.TrimSpace(out)
+		}
+	}
 	w.Printf("  root mount opts: %s\n", mountOpts)
 
 	if _, code := runLocal("systemctl", "is-active", "--quiet", "fstrim.timer"); code == 0 {

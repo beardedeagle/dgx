@@ -101,11 +101,17 @@ func StageBinaryCommand(dir string) (string, error) {
 		return "", fmt.Errorf("ssh: stage binary command: directory contains a forbidden byte")
 	}
 	path := dir + "/dgx"
+	tmp := dir + "/dgx.tmp"
 	q, err := shellQuote(path)
 	if err != nil {
 		return "", fmt.Errorf("ssh: stage binary command: %w", err)
 	}
-	return "cat > " + q + "; chmod 700 " + q, nil
+	qt, err := shellQuote(tmp)
+	if err != nil {
+		return "", fmt.Errorf("ssh: stage binary command: %w", err)
+	}
+	// X8: write the value to a temp file, chmod, then atomic rename.
+	return "set -e; cat > " + qt + "; chmod 700 " + qt + "; mv -f " + qt + " " + q, nil
 }
 
 // ExecutorCommand builds the remote command for peer_run against a staged
@@ -355,6 +361,9 @@ type Config struct {
 	Host string
 	// Port is the remote port (22 unless -p or -o Port= overrides it).
 	Port int
+	// PortExplicit reports whether -p / -o Port= was given explicitly.
+	// When false, ssh_config Port applies (X9).
+	PortExplicit bool
 	// IdentityFiles are the -i / -o IdentityFile= values in
 	// invocation order. Empty means no -i was given; the transport
 	// then unions any ssh_config IdentityFiles and, when that is
@@ -404,6 +413,10 @@ type Config struct {
 	// it the transport dials (and caches when multiplexing is on)
 	// and returns 0 without running anything.
 	NoCommand bool
+	// RequestPTY records -t/-tt (allocate a pseudo-terminal). The
+	// session runs with RequestPty so interactive sudo prompts reach
+	// the peer's controlling terminal.
+	RequestPTY bool
 	// RemoteCommand holds the argv words after the destination, in
 	// order. The transport joins them with single spaces into the
 	// exec string, exactly as the ssh binary joins them before the
@@ -591,6 +604,9 @@ func parseOptionArg(args []string, i int, cfg *Config) (int, error) {
 		}
 		cfg.User = user
 		return i + 1, nil
+	case arg == "-t", arg == "-tt":
+		cfg.RequestPTY = true
+		return i + 1, nil
 	case arg == "-S":
 		if i+1 >= len(args) {
 			return 0, fmt.Errorf("ssh: parse args: -S requires a value")
@@ -726,6 +742,7 @@ func setPort(cfg *Config, value string) error {
 		return fmt.Errorf("ssh: parse args: port %d is out of range", n)
 	}
 	cfg.Port = n
+	cfg.PortExplicit = true
 	return nil
 }
 

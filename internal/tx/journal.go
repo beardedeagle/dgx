@@ -40,10 +40,11 @@ func loadJournal(path string) ([]string, error) {
 	return inverses, nil
 }
 
-// unquoteBashLine parses one bash %q-quoted string. It understands the two
-// shapes the original implementation's %q produces: an unquoted simple string and a
-// single-quoted string with the '\” escape. An original implementation-authored double-quoted
-// form is also accepted on a best-effort basis.
+// unquoteBashLine parses one bash %q-quoted string. It understands the
+// shapes bash %q produces: an unquoted simple string, a single-quoted
+// string with the '\” escape, a backslash-quoted string (every unsafe
+// character backslash-escaped, the double-quoted form journal_cmd
+// produces), and a best-effort double-quoted form.
 func unquoteBashLine(s string) (string, error) {
 	if s == "" {
 		return "", nil
@@ -51,6 +52,23 @@ func unquoteBashLine(s string) (string, error) {
 	if strings.HasPrefix(s, "'") && strings.HasSuffix(s, "'") && len(s) >= 2 {
 		inner := s[1 : len(s)-1]
 		return strings.ReplaceAll(inner, `'\''`, `'`), nil
+	}
+	if strings.HasPrefix(s, "$'") && strings.HasSuffix(s, "'") && len(s) >= 3 {
+		return strings.ReplaceAll(s[2:len(s)-1], `\'`, `'`), nil
+	}
+	if strings.Contains(s, "\\") {
+		// Backslash-quoted form: decode each escape to the bare character
+		// (bash never leaves a backslash before a shell-safe character).
+		var b strings.Builder
+		for i := 0; i < len(s); i++ {
+			if s[i] != '\\' || i+1 >= len(s) {
+				b.WriteByte(s[i])
+				continue
+			}
+			i++
+			b.WriteByte(s[i])
+		}
+		return b.String(), nil
 	}
 	if strings.HasPrefix(s, `"`) && strings.HasSuffix(s, `"`) && len(s) >= 2 {
 		inner := s[1 : len(s)-1]
@@ -76,6 +94,36 @@ func unquoteBashLine(s string) (string, error) {
 	return s, nil
 }
 
+// undoSteps are the recorded function names Rollback knows how to execute
+// through the binary's own _undo dispatcher (their Go implementations live
+// in the commands package; this package only rewrites the command words).
+var undoSteps = map[string]bool{
+	"restore_service":          true,
+	"restore_governor":         true,
+	"remove_docker_membership": true,
+	"state_set":                true,
+	"nccl_clean_move":          true,
+	"serving_restore":          true,
+}
+
+// translateInverse rewrites a journaled shell-function inverse to a
+// "<self> _undo <fn> <args>" self-execution; anything else is replayed
+// verbatim (snapshot restores, raw commands, and oracle inline scripts).
+func translateInverse(inverse string) string {
+	name, rest, _ := strings.Cut(inverse, " ")
+	if !undoSteps[name] {
+		return inverse
+	}
+	self, err := os.Executable()
+	if err != nil || self == "" {
+		return inverse
+	}
+	if rest == "" {
+		return bashQuote(self) + " _undo " + bashQuote(name)
+	}
+	return bashQuote(self) + " _undo " + bashQuote(name) + " " + rest
+}
+
 // runInverse replays one inverse in a fresh bash process, mirroring the
 // original implementation's run_inverse: declare the context, then run the snippet with
 // -euo pipefail and BASH_ENV disabled. Output is appended to the recovery log.
@@ -97,11 +145,17 @@ func (t *Tx) runInverse(inverse, logPath string) error {
 			script.WriteByte('\n')
 		}
 	}
-	script.WriteString(inverse)
+	// Recorded shell-function inverses (restore_service, serving_restore,
+	// ...) are translated to the binary's own _undo dispatcher so the
+	// replay process can execute them without the oracle's functions.
+	script.WriteString(translateInverse(inverse))
 	script.WriteByte('\n')
 
 	cmd := exec.Command("bash", "-c", script.String())
-	cmd.Env = append(os.Environ(), "BASH_ENV=/dev/null")
+	// Self-exec undo steps (_undo dispatch) read their run context from
+	// the environment; the shell context above only declares shell vars.
+	cmd.Env = append(os.Environ(), "BASH_ENV=/dev/null",
+		"SPARK_RUN_ID="+t.RunID, "RUN_ID="+t.RunID, "RUN_DIR="+t.RunDir, "LOG_DIR="+t.LogDir)
 	cmd.Stdin = nil
 	// The original implementation appends inverse output to the recovery log.
 	logFile, err := os.OpenFile(logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)

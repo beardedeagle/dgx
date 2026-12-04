@@ -2,6 +2,7 @@ package ssh
 
 import (
 	"bytes"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -174,7 +175,7 @@ func TestStageBinaryCommandExact(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StageBinaryCommand: %v", err)
 	}
-	want := "cat > /home/spark/.spark-pair-logs/peer.Abc123/dgx; chmod 700 /home/spark/.spark-pair-logs/peer.Abc123/dgx"
+	want := "set -e; cat > /home/spark/.spark-pair-logs/peer.Abc123/dgx.tmp; chmod 700 /home/spark/.spark-pair-logs/peer.Abc123/dgx.tmp; mv -f /home/spark/.spark-pair-logs/peer.Abc123/dgx.tmp /home/spark/.spark-pair-logs/peer.Abc123/dgx"
 	if got != want {
 		t.Errorf("StageBinaryCommand\ngot:  %q\nwant: %q", got, want)
 	}
@@ -501,6 +502,10 @@ func TestRunParseErrorKeepsRunPrefix(t *testing.T) {
 }
 
 func TestRunWithConfigHostname(t *testing.T) {
+	// Live-host test: requires the user's ssh-config alias sync-spark-1.
+	if os.Getenv("DGX_LIVE_SSH") != "1" {
+		t.Skip("live ssh test (set DGX_LIVE_SSH=1 with a reachable alias)")
+	}
 	base, err := BaseArgs("", false)
 	if err != nil {
 		t.Fatalf("BaseArgs: %v", err)

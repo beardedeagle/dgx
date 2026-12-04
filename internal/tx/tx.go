@@ -276,7 +276,7 @@ func Arm(logDir, runID string) (*Tx, error) {
 		}
 		return nil, err
 	}
-	t := &Tx{LogDir: logDir, RunID: runID, lock: f}
+	t := &Tx{LogDir: logDir, RunID: runID, LogFile: filepath.Join(logDir, "recovery-"+runID+".log"), lock: f}
 
 	t.Finalized = finalizedFor(logDir, runID)
 	t.Decision, _, err = DecisionRecord(logDir, runID)
@@ -376,7 +376,7 @@ func Load(logDir, runID string) (*Tx, error) {
 		}
 		return nil, err
 	}
-	t := &Tx{LogDir: logDir, RunID: runID, lock: f}
+	t := &Tx{LogDir: logDir, RunID: runID, LogFile: filepath.Join(logDir, "recovery-"+runID+".log"), lock: f}
 
 	t.Finalized = finalizedFor(logDir, runID)
 	t.Decision, _, err = DecisionRecord(logDir, runID)
@@ -568,8 +568,19 @@ func (t *Tx) Rollback(logPath string, stderr io.Writer) error {
 		return fmt.Errorf("tx: no transaction")
 	}
 	if t.Decision == DecisionAccepted {
-		// Accepted work never replays inverses (the original implementation runs the cleanup
-		// path here, which needs the fabric; fabric cleanup is separate).
+		// Accepted work never replays inverses; finishing an accepted
+		// run's cleanup is the other half of recovery (transaction_cleanup):
+		// record "accepted done", clear the active pointer, and drop the
+		// run artifacts. Peer commit rounds run separately.
+		if err := recordDecision(t.LogDir, t.RunID, t.RunID+" accepted done"); err != nil {
+			return err
+		}
+		if err := clearActive(t.LogDir, t.RunID); err != nil {
+			return err
+		}
+		if err := os.RemoveAll(t.RunDir); err != nil {
+			return fmt.Errorf("tx: remove accepted run directory %s: %w", t.RunDir, err)
+		}
 		return nil
 	}
 	if err := recordDecision(t.LogDir, t.RunID, t.RunID+" abort"); err != nil {

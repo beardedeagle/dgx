@@ -358,7 +358,7 @@ func checkPairNetwork(r runner, args []string, stdout, stderr io.Writer) int {
 		layoutArg = args[0]
 	}
 	hostname, _ := os.Hostname()
-	token, err := probeMeshOwnership(meshStoreDir, directNetplan)
+	token, err := probeMeshOwnership(r, meshStoreDir, directNetplan)
 	if err != nil {
 		return requireFail(stderr, "unable to verify direct fabric ownership on "+hostname)
 	}
@@ -388,31 +388,42 @@ func pathExists(r runner, path string) bool {
 	return si.kind != "absent"
 }
 
-// probeMeshOwnership mirrors mesh_read_ownership's durable checks: the
-// store token is "direct" when owner.json is present and "" otherwise.
-// Unverifiable states (symlinked store, active transaction, missing
-// ownership record with a direct netplan present) return an error, which
-// the caller maps to the unable-to-verify die.
-func probeMeshOwnership(store, config string) (string, error) {
-	info, err := os.Lstat(store)
-	if err != nil && !os.IsNotExist(err) {
+// probeMeshOwnership reads the root-owned 0700 mesh store via sudo (the
+// runner's elevated stat) and mirrors mesh_read_ownership plus the sudo
+// fallback in mesh_netplan_ownership. The store is never read as the
+// unprivileged user; an unverifiable state fails closed and the caller
+// dies. Errors are never discarded by the caller.
+func probeMeshOwnership(r runner, store, config string) (string, error) {
+	si, err := r.statPath(store, true)
+	if err != nil {
 		return "", fmt.Errorf("probe mesh store: %w", err)
 	}
-	if err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
+	if si.kind != "absent" {
+		if si.kind == "link" {
 			return "", fmt.Errorf("probe mesh store: symlink")
 		}
-		if !info.IsDir() {
+		if si.kind != "directory" {
 			return "", fmt.Errorf("probe mesh store: not a directory")
 		}
-		if _, err := os.Lstat(filepath.Join(store, "active")); err == nil {
+		if si.mode&0o111 == 0 {
+			return "", fmt.Errorf("probe mesh store: not executable")
+		}
+		if asi, err := r.statPath(filepath.Join(store, "active"), true); err != nil {
+			return "", fmt.Errorf("probe mesh store: %w", err)
+		} else if asi.kind != "absent" {
 			return "", fmt.Errorf("probe mesh store: active transaction")
 		}
-		if _, err := os.Lstat(filepath.Join(store, "owner.json")); err == nil {
+		if osi, err := r.statPath(filepath.Join(store, "owner.json"), true); err != nil {
+			return "", fmt.Errorf("probe mesh store: %w", err)
+		} else if osi.kind != "absent" {
 			return "direct", nil
 		}
 	}
-	if _, err := os.Lstat(config); err == nil {
+	ci, err := r.statPath(config, true)
+	if err != nil {
+		return "", fmt.Errorf("probe mesh store: %w", err)
+	}
+	if ci.kind != "absent" {
 		return "", fmt.Errorf("probe mesh store: unrecorded direct netplan")
 	}
 	return "", nil
@@ -529,7 +540,7 @@ func registerExisting(r runner, args []string, hostsFn func() string, stdout, st
 	}
 	if layout != "direct" {
 		hostname, _ := os.Hostname()
-		token, err := probeMeshOwnership(meshStoreDir, directNetplan)
+		token, err := probeMeshOwnership(r, meshStoreDir, directNetplan)
 		if err != nil {
 			return requireFail(stderr, "unable to verify direct fabric ownership on "+hostname)
 		}
@@ -570,7 +581,21 @@ func registerExisting(r runner, args []string, hostsFn func() string, stdout, st
 	} else {
 		updates = [][2]string{{"fabric_layout", "existing"}, {"management_iface", iface}}
 	}
+	if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
 	if err := PublishPairState(home, updates); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	// F7: the alias list scopes the shared key in ~/.ssh/config and the
+	// grant is mirrored in authorized_keys (oracle ensure_shared_key).
+	if err := ensureSharedKeyGrant(r, home, aliases); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if err := installSSHConfigBlock(r, tr, home, aliases); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
@@ -620,16 +645,117 @@ func ensureSharedKey(r runner, home string, stdout io.Writer) error {
 	return nil
 }
 
+// ensureSharedKeyGrant mirrors the oracle's ensure_shared_key grant: the
+// shared public key is added to authorized_keys when absent.
+func ensureSharedKeyGrant(r runner, home, _ string) error {
+	sshDir := filepath.Join(home, ".ssh")
+	priv, pub := SharedKeyPaths(home)
+	_ = priv
+	raw, err := r.readPath(pub, false)
+	if err != nil {
+		return fmt.Errorf("commands: read %s: %w", pub, err)
+	}
+	pubLine := strings.TrimRight(string(raw), "\n")
+	if err := ValidatePublicKeyLine(pubLine); err != nil {
+		return err
+	}
+	authKeys := filepath.Join(sshDir, "authorized_keys")
+	if held := tx.HeldTx(); held != nil {
+		if _, err := snapshotAndJournal(r, held, authKeys, false); err != nil {
+			return err
+		}
+	}
+	// Delegate to grantLocal logic via file helpers: read existing,
+	// append when absent.
+	var existing []byte
+	if si, err := r.statPath(authKeys, false); err == nil && si.kind == "file" {
+		existing, _ = r.readPath(authKeys, false)
+	}
+	present := false
+	firstTwo := func(line string) []string {
+		f := strings.Fields(line)
+		if len(f) >= 2 {
+			return f[:2]
+		}
+		return f
+	}
+	want := firstTwo(pubLine)
+	for _, line := range strings.Split(string(existing), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		got := firstTwo(line)
+		if len(got) == 2 && len(want) == 2 && got[0] == want[0] && got[1] == want[1] {
+			present = true
+			break
+		}
+	}
+	if present {
+		return nil
+	}
+	content := append([]byte{}, existing...)
+	if len(content) > 0 && !strings.HasSuffix(string(content), "\n") {
+		content = append(content, '\n')
+	}
+	content = append(content, []byte(pubLine+"\n")...)
+	mode := os.FileMode(0o600)
+	if si, err := r.statPath(authKeys, false); err == nil && si.kind == "file" {
+		mode = os.FileMode(si.mode)
+	}
+	if err := r.writeTarget(authKeys, content, mode, false); err != nil {
+		return err
+	}
+	return nil
+}
+
+// installSSHConfigBlock writes the managed Host scoping block with the
+// alias list, mirroring ensure_shared_key's config install.
+func installSSHConfigBlock(r runner, tr *tx.Tx, home, aliases string) error {
+	sshDir := filepath.Join(home, ".ssh")
+	configPath := filepath.Join(sshDir, "config")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		return fmt.Errorf("commands: mkdir %s: %w", sshDir, err)
+	}
+	if err := os.Chmod(sshDir, 0o700); err != nil {
+		return fmt.Errorf("commands: chmod %s: %w", sshDir, err)
+	}
+	mode, err := snapshotAndJournal(r, tr, configPath, false)
+	if err != nil {
+		return err
+	}
+	var existing []byte
+	if si, err := r.statPath(configPath, false); err == nil && si.kind == "file" {
+		existing, _ = r.readPath(configPath, false)
+	}
+	content := string(stripManagedBlock(existing))
+	if content != "" && !strings.HasSuffix(content, "\n") {
+		content += "\n"
+	}
+	hostLine := "Host *-cx0 *-cx1 *-cx2 *-cx3"
+	if aliases != "" {
+		hostLine += " " + aliases
+	}
+	content += "# spark-pair-begin\n" + hostLine + "\n    IdentityFile ~/.ssh/id_ed25519_shared\n    IdentitiesOnly yes\n# spark-pair-end\n"
+	return r.writeTarget(configPath, []byte(content), mode, false)
+}
+
 // sshHostname runs ssh hostname against host through the ssh SDK seam.
 // It first tries the strict publickey path (BaseArgs head); on failure it
 // falls back to the oracle's first-pair path: accept-new host key with
 // interactive password prompting (no BatchMode), which prompts on /dev/tty.
 // It returns the trimmed hostname and whether the dial succeeded.
+// sshHostnameStrict is the verifying-path variant: strict publickey only,
+// unknown host fails closed, never accept-new.
 func sshHostname(user, host string) (string, bool) {
 	if name, ok := sshHostnameOnce(user, host, false); ok {
 		return name, true
 	}
 	return sshHostnameOnce(user, host, true)
+}
+
+func sshHostnameStrict(user, host string) (string, bool) {
+	return sshHostnameOnce(user, host, false)
 }
 
 // sshHostnameOnce runs one ssh hostname attempt: interactive selects the
@@ -681,7 +807,7 @@ func verifyExisting(r runner, hostsFn func() string, stdout, stderr io.Writer) i
 	w := &printer{w: stdout}
 	for _, peer := range peerNames(hosts, hostname, direct) {
 		endpoint := clusterControlName(peer, management)
-		actual, ok := sshHostname(user, endpoint)
+		actual, ok := sshHostnameStrict(user, endpoint)
 		if !ok {
 			return requireFail(stderr, "cannot authenticate to "+endpoint+" over management")
 		}
@@ -697,7 +823,7 @@ func verifyExisting(r runner, hostsFn func() string, stdout, stderr io.Writer) i
 			if err != nil || code != 0 {
 				return requireFail(stderr, "cannot reach "+peer+" over "+linkEndpoint)
 			}
-			linkActual, ok := sshHostname(user, peer+"-cx"+index)
+			linkActual, ok := sshHostnameStrict(user, peer+"-cx"+index)
 			if !ok {
 				return requireFail(stderr, "cannot authenticate to "+peer+" over "+linkEndpoint)
 			}
@@ -1131,6 +1257,10 @@ func writeFabricEnv(r runner, tr *tx.Tx, parsed fabric.ParsedIfaces, node, hosts
 		}
 	}
 	bashrcContent := string(stripManagedBlock(bashrcExisting))
+	// Oracle parity: after sed deletion the python closer ensures the
+	// file ends with a newline before the block; a trailing blank line
+	// already present is preserved. If the remaining content ends with
+	// a newline, the block starts on the next line without an extra blank.
 	if bashrcContent != "" && !strings.HasSuffix(bashrcContent, "\n") {
 		bashrcContent += "\n"
 	}

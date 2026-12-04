@@ -15,12 +15,9 @@
 // reaches the commands-side mutex (tx owns the mutation lock here; taking
 // both would self-deadlock on the same lock file).
 //
-// Divergences from the oracle, deliberate and documented:
-//   - The oracle journals `sudo systemctl disable --now <unit>` right after
-//     the write; the port omits it. The always-journaled restore_service
-//     inverse already covers a rolled-back fresh install (its not-found
-//     branch stops the unit before the unit file is restored away), so the
-//     line is redundant for rollback correctness.
+// The `sudo systemctl disable --now <unit>` journal right after the write
+// matches the oracle; the always-journaled restore_service inverse covers
+// the pre-run enablement/activity (including the not-found branch).
 //   - Exec stdout is discarded (the oracle's enable is >/dev/null; other
 //     steps print nothing visible on success) and exec stderr is forwarded
 //     only on failure, like tune-swap's apply step.
@@ -114,6 +111,10 @@ func tuneGPU(r runner, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if err := r.writeTarget(write.Path, write.Content, snapMode, true); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if err := tr.Journal("sudo systemctl disable --now spark-gpu-persistence.service"); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}

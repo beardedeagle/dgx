@@ -17,11 +17,9 @@
 // reaches the commands-side mutex (tx owns the mutation lock here; taking
 // both would self-deadlock on the same lock file).
 //
-// Divergences from the oracle, deliberate and documented:
-//   - The oracle journals `sudo systemctl disable --now <unit>` right after
-//     the write; the port omits it for the same reason as tune-gpu (the
-//     always-journaled restore_service inverse already covers a rolled-back
-//     fresh install via its not-found branch).
+// The `sudo systemctl disable --now <unit>` journal right after the write
+// matches the oracle; the always-journaled restore_service inverse covers
+// the pre-run enablement/activity (including the not-found branch).
 //   - The governor inventory is read through the runner seam (glob remains a
 //     direct unprivileged path enumeration, like the oracle's for-loop glob)
 //     and previous values pass tune.GovernorRestoreInverse's allowlist, so a
@@ -144,6 +142,10 @@ func tuneCPU(r runner, stdout, stderr io.Writer) int {
 		return 1
 	}
 	if err := r.writeTarget(write.Path, write.Content, snapMode, true); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if err := tr.Journal("sudo systemctl disable --now spark-cpu-performance.service"); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}

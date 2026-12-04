@@ -127,7 +127,9 @@ func gpuFake() *fakeRunner {
 }
 
 // oomFake is the happy-path tune-oom fake with earlyoom present and the
-// drop-in directory already existing.
+// drop-in directory already existing. The systemctl state is mutable: stop
+// flips active to inactive and disable flips enabled to disabled, like a
+// real host.
 func oomFake() *fakeRunner {
 	f := &fakeRunner{
 		look: map[string]bool{"earlyoom": true},
@@ -135,17 +137,32 @@ func oomFake() *fakeRunner {
 			tune.EarlyoomDropInDir: {kind: "directory", mode: 0o755},
 		},
 	}
+	enabled := map[string]string{"earlyoom.service": "enabled", "systemd-oomd.service": "enabled", "systemd-oomd.socket": "enabled"}
+	active := map[string]string{"earlyoom.service": "active", "systemd-oomd.service": "active", "systemd-oomd.socket": "active"}
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
 		if name == "systemctl" && len(args) == 2 {
 			switch args[0] {
 			case "is-enabled":
-				return "enabled\n", "", 0, nil
+				return enabled[args[1]] + "\n", "", 0, nil
 			case "is-active":
-				return "active\n", "", 0, nil
+				return active[args[1]] + "\n", "", 0, nil
 			}
 		}
 		if name == "systemctl" && len(args) == 3 && args[0] == "is-active" && args[1] == "--quiet" {
 			return "", "", 0, nil
+		}
+		if name == "sudo" && len(args) >= 3 && args[0] == "systemctl" {
+			unit := args[len(args)-1]
+			switch args[1] {
+			case "stop":
+				if _, ok := active[unit]; ok {
+					active[unit] = "inactive"
+				}
+			case "disable":
+				if _, ok := enabled[unit]; ok {
+					enabled[unit] = "disabled"
+				}
+			}
 		}
 		return "", "", 0, nil
 	}
@@ -219,12 +236,14 @@ func TestTuneGPUHappy(t *testing.T) {
 	if calls[4].Name != "nvidia-smi" {
 		t.Errorf("call 4 = %s, want post-query nvidia-smi", calls[4].Name)
 	}
-	// Journal order: device inverse, service inverse, file inverse.
+	// Journal order: device inverse, service inverse, file inverse, then the
+	// oracle's disable --now undo.
 	journal := readJournalFile(t, runDir)
 	iDev := strings.Index(journal, "sudo nvidia-smi -i 0 -pm 1")
 	iSvc := strings.Index(journal, "restore_service")
 	iFile := strings.Index(journal, "_restore-snapshot")
-	if iDev < 0 || iSvc < 0 || iFile < 0 || iDev >= iSvc || iSvc >= iFile {
+	iUndo := strings.Index(journal, "disable --now spark-gpu-persistence.service")
+	if iDev < 0 || iSvc < 0 || iFile < 0 || iUndo < 0 || iDev >= iSvc || iSvc >= iFile || iFile >= iUndo {
 		t.Errorf("journal order wrong:\n%s", journal)
 	}
 	if n := strings.Count(journal, "restore_service"); n != 1 {
@@ -427,14 +446,30 @@ func TestTuneOOMHappy(t *testing.T) {
 			t.Errorf("unexpected apt call with earlyoom present: %v", c.Args)
 		}
 	}
-	// Service capture runs via D-Bus (newCapturer fake); the sudo execs
-	// follow immediately after.
-	assertArgv(t, f, "sudo", 0, "mkdir", "-p", tune.EarlyoomDropInDir)
-	assertArgv(t, f, "sudo", 1, "systemctl", "daemon-reload")
-	assertArgv(t, f, "sudo", 2, "systemctl", "enable", "earlyoom")
-	assertArgv(t, f, "sudo", 3, "systemctl", "restart", "earlyoom")
-	assertArgv(t, f, "systemctl", 0, "is-active", "--quiet", "earlyoom")
-	// Journal: three service inverses then three file inverses in plan order.
+	// systemd-oomd stop/disable runs before the install (oracle order:
+	// socket then service), then mkdir + earlyoom execs.
+	assertArgv(t, f, "sudo", 0, "systemctl", "stop", "systemd-oomd.socket")
+	assertArgv(t, f, "sudo", 1, "systemctl", "disable", "systemd-oomd.socket")
+	assertArgv(t, f, "sudo", 2, "systemctl", "disable", "--runtime", "systemd-oomd.socket")
+	assertArgv(t, f, "sudo", 3, "systemctl", "stop", "systemd-oomd.service")
+	assertArgv(t, f, "sudo", 4, "systemctl", "disable", "systemd-oomd.service")
+	assertArgv(t, f, "sudo", 5, "systemctl", "disable", "--runtime", "systemd-oomd.service")
+	assertArgv(t, f, "sudo", 6, "mkdir", "-p", tune.EarlyoomDropInDir)
+	assertArgv(t, f, "sudo", 7, "systemctl", "daemon-reload")
+	assertArgv(t, f, "sudo", 8, "systemctl", "enable", "earlyoom")
+	assertArgv(t, f, "sudo", 9, "systemctl", "restart", "earlyoom")
+	// The earlyoom verify ran (index shifts with the policy/oomd queries).
+	foundVerify := false
+	for _, c := range f.callsTo("systemctl") {
+		if len(c.Args) == 3 && c.Args[0] == "is-active" && c.Args[1] == "--quiet" {
+			foundVerify = true
+		}
+	}
+	if !foundVerify {
+		t.Error("earlyoom is-active --quiet verify did not run")
+	}
+	// Journal: the baseline capture snapshots the three files first (oracle
+	// policy_baseline order), then the three service inverses.
 	journal := readJournalFile(t, runDir)
 	if n := strings.Count(journal, "restore_service"); n != 3 {
 		t.Errorf("restore_service lines = %d, want 3", n)
@@ -446,8 +481,8 @@ func TestTuneOOMHappy(t *testing.T) {
 	if iSvc < 0 || iDef < 0 || iDir < 0 || iOvr < 0 {
 		t.Fatalf("journal missing lines:\n%s", journal)
 	}
-	if iSvc >= iDef || iDef >= iDir || iDir >= iOvr {
-		t.Errorf("journal order wrong (want services then default, dir, override):\n%s", journal)
+	if iDef >= iSvc || iDef >= iDir || iDir >= iOvr {
+		t.Errorf("journal order wrong (want default, dir, override before services):\n%s", journal)
 	}
 	// The drop-in directory snapshot is metadata-only kind=directory.
 	meta, err := os.ReadFile(filepath.Join(runDir, "file-"+tx.SnapshotName(tune.EarlyoomDropInDir), "metadata.json"))
@@ -462,29 +497,20 @@ func TestTuneOOMHappy(t *testing.T) {
 func TestTuneOOMInstallViaApt(t *testing.T) {
 	f := oomFake()
 	f.look = map[string]bool{} // earlyoom absent
-	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-		if name == "systemctl" && len(args) == 2 {
-			switch args[0] {
-			case "is-enabled":
-				return "enabled\n", "", 0, nil
-			case "is-active":
-				return "active\n", "", 0, nil
-			}
-		}
-		if name == "systemctl" && len(args) == 3 && args[1] == "--quiet" {
-			return "", "", 0, nil
-		}
+	prev := f.runFn
+	f.runFn = func(name string, args []string, env map[string]string, in []byte) (string, string, int, error) {
 		if name == "sudo" && len(args) >= 2 && args[0] == "apt-get" && args[1] == "update" {
 			return "", "update noise\n", 1, nil // Optional: tolerated
 		}
-		return "", "", 0, nil
+		return prev(name, args, env, in)
 	}
 	code, _, serr, _ := runTuneOOM(t, f)
 	if code != 0 {
 		t.Fatalf("code = %d stderr %q, want Optional update tolerated", code, serr)
 	}
-	assertArgv(t, f, "sudo", 1, "apt-get", "update", "-qq")
-	assertArgv(t, f, "sudo", 2, "apt-get", "install", "-y", "-qq", "earlyoom")
+	assertArgv(t, f, "sudo", 6, "mkdir", "-p", tune.EarlyoomDropInDir)
+	assertArgv(t, f, "sudo", 7, "apt-get", "update", "-qq")
+	assertArgv(t, f, "sudo", 8, "apt-get", "install", "-y", "-qq", "earlyoom")
 	found := false
 	for _, c := range f.calls {
 		if c.Name == "sudo" && len(c.Args) >= 2 && c.Args[0] == "apt-get" && c.Args[1] == "install" {
@@ -609,13 +635,15 @@ func TestTuneCPUHappy(t *testing.T) {
 	assertArgv(t, f.fakeRunner, "sudo", 0, "systemctl", "daemon-reload")
 	assertArgv(t, f.fakeRunner, "sudo", 1, "systemctl", "enable", "spark-cpu-performance.service")
 	assertArgv(t, f.fakeRunner, "sudo", 2, "systemctl", "restart", "spark-cpu-performance.service")
-	// Journal order: governor inverses, service inverse, file inverse.
+	// Journal order: governor inverses, service inverse, file inverse, then
+	// the oracle's disable --now undo.
 	journal := readJournalFile(t, runDir)
 	iGov0 := strings.Index(journal, "restore_governor")
 	iGov1 := strings.Index(journal[strings.Index(journal, "restore_governor")+1:], "restore_governor")
 	iSvc := strings.Index(journal, "restore_service")
 	iFile := strings.Index(journal, "_restore-snapshot")
-	if iGov0 < 0 || iSvc < 0 || iFile < 0 || iGov0 >= iSvc || iSvc >= iFile {
+	iUndo := strings.Index(journal, "disable --now spark-cpu-performance.service")
+	if iGov0 < 0 || iSvc < 0 || iFile < 0 || iUndo < 0 || iGov0 >= iSvc || iSvc >= iFile || iFile >= iUndo {
 		t.Errorf("journal order wrong:\n%s", journal)
 	}
 	if iGov1 < 0 {
@@ -696,6 +724,68 @@ func TestTuneCPURoot(t *testing.T) {
 	}
 	if len(f.writes) != 0 || len(f.calls) != 0 {
 		t.Errorf("writes = %d calls = %d, want none after root die", len(f.writes), len(f.calls))
+	}
+}
+
+func TestTuneOOMBaselineCaptured(t *testing.T) {
+	f := oomFake()
+	code, _, serr, _ := runTuneOOM(t, f)
+	if code != 0 {
+		t.Fatalf("code = %d stderr %q", code, serr)
+	}
+	logDir := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs")
+	raw, err := os.ReadFile(filepath.Join(logDir, "baseline-oom", "state"))
+	if err != nil {
+		t.Fatalf("read baseline state: %v", err)
+	}
+	if err := tune.ParsePolicyState(raw, tune.PolicyOOM); err != nil {
+		t.Errorf("baseline state invalid: %v (raw %q)", err, raw)
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := os.Stat(filepath.Join(logDir, "baseline-oom", string(rune('0'+i)), "metadata.json")); err != nil {
+			t.Errorf("baseline slot %d missing: %v", i, err)
+		}
+	}
+}
+
+func TestTuneOOMDPostCheckFails(t *testing.T) {
+	f := oomFake()
+	// systemd-oomd stays active despite the stop/disable (host ignores it).
+	prev := f.runFn
+	f.runFn = func(name string, args []string, env map[string]string, in []byte) (string, string, int, error) {
+		if name == "systemctl" && len(args) == 2 {
+			switch args[0] {
+			case "is-enabled":
+				return "enabled\n", "", 0, nil
+			case "is-active":
+				return "active\n", "", 0, nil
+			}
+		}
+		return prev(name, args, env, in)
+	}
+	code, _, serr, _ := runTuneOOM(t, f)
+	if code != 1 {
+		t.Fatalf("code = %d, want post-check failure", code)
+	}
+	if !strings.Contains(serr, "systemd-oomd.service remains active or enabled.") {
+		t.Errorf("stderr = %q, want oomd post-check die", serr)
+	}
+}
+
+func TestTuneCPUPolicyNSymlink(t *testing.T) {
+	// The glob finds .../cpu0/cpufreq/scaling_governor, which resolves to
+	// .../cpu0/cpufreq/policy0/scaling_governor on the normal layout.
+	resolved := "/sys/devices/system/cpu/cpu0/cpufreq/policy0/scaling_governor"
+	f := newCPUFake(cpuGov0)
+	f.resolve[cpuGov0] = resolved
+	f.govReads[resolved] = []string{"powersave\n", "performance\n"}
+	code, _, serr, runDir := runTuneCPU(t, f, []string{cpuGov0})
+	if code != 0 {
+		t.Fatalf("code = %d stderr %q, want policyN layout accepted", code, serr)
+	}
+	journal := readJournalFile(t, runDir)
+	if !strings.Contains(journal, resolved) {
+		t.Errorf("journal = %q, want resolved policy path", journal)
 	}
 }
 

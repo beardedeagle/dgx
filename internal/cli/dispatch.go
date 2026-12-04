@@ -4,8 +4,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/beardedeagle/dgx/internal/commands"
 	"github.com/beardedeagle/dgx/internal/tx"
@@ -68,12 +71,34 @@ var tailOptOuts = map[string]bool{
 // transaction-context internals (_run-command, recover, ...) skip
 // the tail, like the original implementation does.
 func Run(argv []string, stdout, stderr io.Writer) int {
+	// Interrupt handling (the oracle's INT/TERM traps): a signal rolls
+	// back the held run, then the process exits with the signal's 128+
+	// code. Transactions are journal-first, so the run stays recoverable
+	// even if the rollback itself is interrupted.
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	defer signal.Stop(sigCh)
+	go func() {
+		sig := <-sigCh
+		if held := tx.HeldTx(); held != nil {
+			_ = held.Rollback(held.LogFile, stderr)
+			held.Release()
+		}
+		os.Exit(signalExitCode(sig))
+	}()
+
 	if len(argv) == 0 {
 		writef(stdout, "%s", Usage())
 		return 1
 	}
 
 	cmd := argv[0]
+	// Per-command log (the oracle tees all output to
+	// <LOG_DIR>/<time>-<pid>-<cmd>.log): lazily created on first write
+	// under the resolved log directory.
+	logTee := &logTee{dir: tx.LogDirFor(os.Getenv("HOME")), cmd: cmd}
+	stdout = io.MultiWriter(stdout, logTee)
+	stderr = io.MultiWriter(stderr, logTee)
 	switch cmd {
 	case "version", "--version", "-v":
 		writef(stdout, "%s\n", VersionLine)
@@ -87,138 +112,203 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		return cliRollbackLocal(argv[1:], stderr)
 	}
 
-	switch cmd {
-	case "doctor":
-		return commands.Doctor(stdout, stderr)
-	case "check":
-		return commands.Check(argv[1:], stdout, stderr)
-	case "install-deps":
-		return commands.InstallDeps(argv[1:], stdout, stderr)
-	case "pair":
-		return commands.Pair(argv[1:], stdout, stderr)
-	case "self":
-		return commands.Self(argv[1:], stdout, stderr)
-	case "grant":
-		return commands.Grant(argv[1:], stdout, stderr)
-	case "_grant-local":
-		return commands.GrantLocal(os.Stdin, stdout, stderr)
-	case "_state-publish":
-		return commands.StatePublish(argv[1:], os.Stdin, stdout, stderr)
-	case "_run-command":
-		return commands.RunCommand(argv[1:], stdout, stderr)
-	case "bench":
-		return commands.Bench(argv[1:], stdout, stderr)
-	case "autotune":
-		return commands.Autotune(stdout, stderr)
-	case "build-nccl":
-		return commands.BuildNCCL(argv[1:], stdout, stderr)
-	case "test-nccl":
-		return commands.TestNCCL(argv[1:], stdout, stderr)
-	case "tune-nccl":
-		return commands.TuneNCCL(argv[1:], stdout, stderr)
-	case "clean-nccl":
-		return commands.CleanNCCL(argv[1:], stdout, stderr)
-	case "setup-vllm":
-		return commands.SetupVLLM(argv[1:], stdout, stderr)
-	case "vllm-up":
-		return commands.VLLMUp(argv[1:], stdout, stderr)
-	case "vllm-down":
-		return commands.VLLMDown(stdout, stderr)
-	case "sglang-up":
-		return commands.SGLangUp(argv[1:], stdout, stderr)
-	case "sglang-down":
-		return commands.SGLangDown(stdout, stderr)
-	case "purge":
-		return commands.Purge(argv[1:], stdout, stderr)
-	case "_purge-local":
-		return commands.PurgeLocal(argv[1:], stdout, stderr)
-	case "mac":
-		return commands.Mac(argv, stdout, stderr)
-	case "_client-serve":
-		return commands.ClientServe(argv[1:], os.Stdin, stdout, stderr)
-	case "sync-models":
-		return commands.SyncModels(argv[1:], stdout, stderr)
-	case "tune-inference":
-		return commands.TuneInference(argv[1:], stdout, stderr)
-	case "_prepare-peer":
-		return commands.PreparePeer(argv[1:], stdout, stderr)
-	case "_prepare-commit":
-		return commands.PrepareCommit(stdout, stderr)
-	case "_commit-local":
-		return commands.CommitLocal(stdout, stderr)
-	case "_trust-local":
-		return commands.TrustLocal(os.Stdin, stdout, stderr)
-	case "_check-pair-network":
-		return commands.CheckPairNetwork(argv[1:], stdout, stderr)
-	case "_register-existing":
-		return commands.RegisterExisting(argv[1:], stdout, stderr)
-	case "_verify-existing":
-		return commands.VerifyExisting(stdout, stderr)
-	case "_docker-group":
-		return commands.DockerGroup(stdout, stderr)
-	case "_refresh-env":
-		return commands.RefreshEnv(stdout, stderr)
-	case "_sync-receive":
-		dest := ""
-		if len(argv) > 1 {
-			dest = argv[1]
+	// Transaction tail (oracle's transaction_commit path): every command
+	// that armed a run commits on success and rolls back on failure. The
+	// tail is gated on SPARK_RUN_ID being empty: a peer running under
+	// someone else's run must wait for the coordinator's vote.
+	code := func() int {
+		switch cmd {
+		case "doctor":
+			return commands.Doctor(stdout, stderr)
+		case "check":
+			return commands.Check(argv[1:], stdout, stderr)
+		case "install-deps":
+			return commands.InstallDeps(argv[1:], stdout, stderr)
+		case "pair":
+			return commands.Pair(argv[1:], stdout, stderr)
+		case "self":
+			return commands.Self(argv[1:], stdout, stderr)
+		case "grant":
+			return commands.Grant(argv[1:], stdout, stderr)
+		case "_grant-local":
+			return commands.GrantLocal(os.Stdin, stdout, stderr)
+		case "_state-publish":
+			return commands.StatePublish(argv[1:], os.Stdin, stdout, stderr)
+		case "_run-command":
+			return commands.RunCommand(argv[1:], stdout, stderr)
+		case "bench":
+			return commands.Bench(argv[1:], stdout, stderr)
+		case "autotune":
+			return commands.Autotune(stdout, stderr)
+		case "build-nccl":
+			return commands.BuildNCCL(argv[1:], stdout, stderr)
+		case "test-nccl":
+			return commands.TestNCCL(argv[1:], stdout, stderr)
+		case "tune-nccl":
+			return commands.TuneNCCL(argv[1:], stdout, stderr)
+		case "clean-nccl":
+			return commands.CleanNCCL(argv[1:], stdout, stderr)
+		case "setup-vllm":
+			return commands.SetupVLLM(argv[1:], stdout, stderr)
+		case "vllm-up":
+			return commands.VLLMUp(argv[1:], stdout, stderr)
+		case "vllm-down":
+			return commands.VLLMDown(stdout, stderr)
+		case "sglang-up":
+			return commands.SGLangUp(argv[1:], stdout, stderr)
+		case "sglang-down":
+			return commands.SGLangDown(stdout, stderr)
+		case "purge":
+			return commands.Purge(argv[1:], stdout, stderr)
+		case "_purge-local":
+			return commands.PurgeLocal(argv[1:], stdout, stderr)
+		case "mac":
+			return commands.Mac(argv, stdout, stderr)
+		case "_client-serve":
+			return commands.ClientServe(argv[1:], os.Stdin, stdout, stderr)
+		case "sync-models":
+			return commands.SyncModels(argv[1:], stdout, stderr)
+		case "tune-inference":
+			return commands.TuneInference(argv[1:], stdout, stderr)
+		case "_prepare-peer":
+			return commands.PreparePeer(argv[1:], stdout, stderr)
+		case "_prepare-commit":
+			return commands.PrepareCommit(stdout, stderr)
+		case "_commit-local":
+			return commands.CommitLocal(stdout, stderr)
+		case "_trust-local":
+			return commands.TrustLocal(os.Stdin, stdout, stderr)
+		case "_check-pair-network":
+			return commands.CheckPairNetwork(argv[1:], stdout, stderr)
+		case "_register-existing":
+			return commands.RegisterExisting(argv[1:], stdout, stderr)
+		case "_verify-existing":
+			return commands.VerifyExisting(stdout, stderr)
+		case "_docker-group":
+			return commands.DockerGroup(stdout, stderr)
+		case "_refresh-env":
+			return commands.RefreshEnv(stdout, stderr)
+		case "_sync-receive":
+			dest := ""
+			if len(argv) > 1 {
+				dest = argv[1]
+			}
+			return commands.SyncReceive(dest, os.Stdin, stdout, stderr)
+		case "_undo":
+			return commands.Undo(argv[1:], stdout, stderr)
+		case "tune-sysctl":
+			return commands.TuneSysctl(stdout, stderr)
+		case "tune-limits":
+			return commands.TuneLimits(stdout, stderr)
+		case "tune-swap":
+			return commands.TuneSwap(stdout, stderr)
+		case "tune-gpu":
+			return commands.TuneGPU(stdout, stderr)
+		case "tune-oom":
+			return commands.TuneOOM(stdout, stderr)
+		case "tune-cpu":
+			return commands.TuneCPU(stdout, stderr)
+		case "tune-fstab":
+			return commands.TuneFstab(stdout, stderr)
+		case "roce-ipv4-only":
+			return commands.RoCEIPv4Only(stdout, stderr)
+		case "harden-sudo":
+			return commands.HardenSudo(stdout, stderr)
+		case "harden-sshd":
+			return commands.HardenSSHD(stdout, stderr)
+		case "tune-docker":
+			return commands.TuneDocker(stdout, stderr)
+		case "_restore-snapshot":
+			return commands.RestoreSnapshot(argv[1:], stderr)
 		}
-		return commands.SyncReceive(dest, os.Stdin, stdout, stderr)
-	case "tune-sysctl":
-		return commands.TuneSysctl(stdout, stderr)
-	case "tune-limits":
-		return commands.TuneLimits(stdout, stderr)
-	case "tune-swap":
-		return commands.TuneSwap(stdout, stderr)
-	case "tune-gpu":
-		return commands.TuneGPU(stdout, stderr)
-	case "tune-oom":
-		return commands.TuneOOM(stdout, stderr)
-	case "tune-cpu":
-		return commands.TuneCPU(stdout, stderr)
-	case "tune-fstab":
-		return commands.TuneFstab(stdout, stderr)
-	case "roce-ipv4-only":
-		return commands.RoCEIPv4Only(stdout, stderr)
-	case "harden-sudo":
-		return commands.HardenSudo(stdout, stderr)
-	case "harden-sshd":
-		return commands.HardenSSHD(stdout, stderr)
-	case "tune-docker":
-		return commands.TuneDocker(stdout, stderr)
-	case "_restore-snapshot":
-		return commands.RestoreSnapshot(argv[1:], stderr)
-	}
 
-	code := 0
-	switch {
-	case commandNames[cmd]:
-		writef(stderr, "dgx: command %q is not yet implemented: %s\n", cmd, stubHint(cmd))
-		code = 1
+		stub := 0
+		switch {
+		case commandNames[cmd]:
+			writef(stderr, "dgx: command %q is not yet implemented: %s\n", cmd, stubHint(cmd))
+			stub = 1
+		default:
+			// Unknown command: mirror the original implementation's `*)` branch.
+			writef(stdout, "%s", Usage())
+			return 1
+		}
+		return stub
+	}()
+
+	// Transaction tail for commands that armed a run: accept on success,
+	// roll back on failure. Peer runs (SPARK_RUN_ID set) wait for the
+	// coordinator's vote, exactly like the oracle's SPARK_RUN_ID gate.
+	if tailOptOuts[cmd] || os.Getenv("SPARK_RUN_ID") != "" {
+		return code
+	}
+	return finishTail(code, stderr)
+}
+
+// finishTail runs the transaction tail for the given handler exit code:
+// peers vote first, then the coordinator accepts, then peers commit;
+// failures roll back.
+func finishTail(code int, stderr io.Writer) int {
+	held := tx.HeldTx()
+	if held == nil {
+		return code
+	}
+	defer held.Release()
+	if code == 0 {
+		if commands.PrepareRound(held, stderr) != 0 {
+			_ = held.Rollback(held.LogFile, stderr)
+			return 1
+		}
+		if err := held.Accept(); err != nil {
+			commitFailure(held, stderr)
+			return 1
+		}
+		if commands.CommitRound(held, stderr) != 0 {
+			return 1
+		}
+		return 0
+	}
+	// Command failed: rollback (original implementation's on_err -> rollback_run).
+	_ = held.Rollback(held.LogFile, stderr)
+	return code
+}
+
+// logTee lazily tees output into the per-command log under dir. The file
+// is created with the oracle's <time>-<pid>-<cmd>.log name on first write.
+type logTee struct {
+	dir, cmd string
+	f        *os.File
+}
+
+func (l *logTee) Write(p []byte) (int, error) {
+	if l.f == nil {
+		if err := os.MkdirAll(l.dir, 0o700); err != nil {
+			return len(p), nil
+		}
+		name := fmt.Sprintf("%d-%d-%s.log", time.Now().Unix(), os.Getpid(), strings.ReplaceAll(l.cmd, "/", "_"))
+		f, err := os.OpenFile(filepath.Join(l.dir, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			return len(p), nil
+		}
+		l.f = f
+	}
+	if _, err := l.f.Write(p); err != nil {
+		return len(p), nil
+	}
+	return len(p), nil
+}
+
+// signalExitCode maps an interrupt signal to its 128+signo exit code.
+func signalExitCode(sig os.Signal) int {
+	switch sig {
+	case os.Interrupt:
+		return 130
+	case syscall.SIGTERM:
+		return 143
+	case syscall.SIGHUP:
+		return 129
 	default:
-		// Unknown command: mirror the original implementation's `*)` branch.
-		writef(stdout, "%s", Usage())
 		return 1
 	}
-
-	// Transaction tail (original implementation's transaction_commit path) for commands that
-	// ran a transaction. Nothing arms a transaction yet, so this is a no-op
-	// for the stubs; it is the structural mirror the real commands rely on.
-	if !tailOptOuts[cmd] {
-		if held := tx.HeldTx(); held != nil {
-			defer held.Release()
-			if code == 0 {
-				if err := held.Accept(); err != nil {
-					commitFailure(held, stderr)
-					return 1
-				}
-				return 0
-			}
-			// Command failed: rollback (original implementation's on_err -> rollback_run).
-			_ = held.Rollback(held.LogFile, stderr)
-		}
-	}
-	return code
 }
 
 // commitFailure mirrors the original implementation's tail failure branch: if the decision is
@@ -292,12 +382,26 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 	}
 
 	logDir := tx.LogDirFor(os.Getenv("HOME"))
+	if coordinator {
+		if _, err := os.Stat(filepath.Join(logDir, "run-"+runID)); err != nil {
+			// Coordinator recovery without local snapshots succeeds early.
+			return 0
+		}
+	}
 	tr, err := tx.Load(logDir, runID)
 	if err != nil {
 		writef(stderr, "dgx: recover: %s\n", err.Error())
 		return 1
 	}
 	defer tr.Release()
+
+	// A prepared run is waiting on the coordinator's vote: resolve it
+	// before any local action (resolve_run_decision).
+	if _, err := os.Stat(filepath.Join(tr.RunDir, "prepared")); err == nil {
+		if code := commands.ResolveRunDecision(tr, stderr); code != 0 {
+			return code
+		}
+	}
 
 	// Already rolled back and the active pointer still names this run:
 	// finish the final cleanup and return success, like the original implementation.
@@ -335,6 +439,9 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 		writef(stderr, "dgx: recover: %s\n", err.Error())
 		return 1
 	}
+	// A peer keeps its active pointer until the coordinator finishes
+	// recovery (release_rollback_owner); restore it if rollback cleared it.
+	commands.ReleaseRollbackOwner(tr, logDir, runID, stderr)
 	return 0
 }
 

@@ -389,3 +389,55 @@ func TestSweepPlanEnvDefaults(t *testing.T) {
 		t.Errorf("ParseTrials 2 %v", err)
 	}
 }
+
+// TestBenchPathsSharedSubnet exercises the /24 share logic.
+func TestBenchPathsSharedSubnet(t *testing.T) {
+	local := `[{"ifname":"cx0","addr_info":[{"local":"192.168.100.1","prefixlen":24}]}]`
+	remote := `[{"ifname":"cx0","addr_info":[{"local":"192.168.100.2","prefixlen":24}]}]`
+	got := benchPathsFromInventory(local, remote)
+	if len(got) != 1 || got[0].Iface != "cx0" || got[0].Source != "192.168.100.1" || got[0].Destination != "192.168.100.2" {
+		t.Fatalf("shared paths = %+v", got)
+	}
+	if got := benchPathsFromInventory(local, "[]"); len(got) != 0 {
+		t.Fatalf("no-shared paths = %+v want empty", got)
+	}
+	if got := benchPathsFromInventory("not json", "[]"); len(got) != 0 {
+		t.Fatalf("malformed paths = %+v want empty", got)
+	}
+}
+
+// TestHostTimestampOffset pins the +00:00 form.
+func TestHostTimestampOffset(t *testing.T) {
+	ts := hostTimestamp()
+	if !strings.HasSuffix(ts, "+00:00") {
+		t.Fatalf("timestamp %q lacks +00:00", ts)
+	}
+}
+
+// TestMtuRestoreInverseRunnable pins the runnable journal shape.
+func TestMtuRestoreInverseRunnable(t *testing.T) {
+	f := fakeBenchRunner()
+	inv := mtuRestoreInverse(f, "local", "tok-123")
+	if !strings.Contains(inv, "restore tok-123") || strings.TrimSpace(inv) == "mtu_rollback" {
+		t.Fatalf("local inverse %q not runnable", inv)
+	}
+	if strings.Contains(inv, "tok-123") && !strings.Contains(inv, "/usr/local/sbin/spark-apply-mtu") {
+		t.Fatalf("local inverse %q missing helper", inv)
+	}
+	remote := mtuRestoreInverse(f, "spark-2", "tok-123")
+	if !strings.Contains(remote, "restore tok-123") || !strings.Contains(remote, "ServerAliveInterval") {
+		t.Fatalf("remote inverse %q not runnable", remote)
+	}
+}
+
+// TestBenchSharedKeyAbsent still validates LAN fallback shape.
+func TestMtuSSHArgsContainsDestination(t *testing.T) {
+	args := mtuSSHArgs("spark-2", "spark-2")
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "spark-2") || !strings.Contains(joined, "HostKeyAlias=spark-2") {
+		t.Fatalf("mtu args %v missing destination/alias", args)
+	}
+	if !strings.Contains(joined, "ServerAliveInterval=5") {
+		t.Fatalf("mtu args %v missing keepalive", args)
+	}
+}

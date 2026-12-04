@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"github.com/beardedeagle/dgx/internal/doctor"
 	"github.com/beardedeagle/dgx/internal/fabric"
@@ -157,10 +158,24 @@ func cudaHome() bool {
 }
 
 // diskFreeGHome mirrors df -BG --output=avail "$HOME": the unprivileged
-// avail bytes of the home filesystem as whole GiB (truncated), 0 on error.
+// avail bytes of the home filesystem as whole GiB (ceil, O11), 0 on error.
 func diskFreeGHome() int {
 	return diskFreeGOf(os.Getenv("HOME"))
 }
 
-// diskFreeGOf is the statfs avail of an explicit path in GiB, for tests.
-func diskFreeGOf(path string) int { return diskFreeG(path) }
+// diskFreeGOf is the statfs avail of an explicit path in GiB (ceil), for tests.
+func diskFreeGOf(path string) int {
+	// df -BG rounds up; diskFreeG truncates, so ceil here.
+	truncated := diskFreeG(path)
+	// Detect a partial GiB by comparing truncated bytes; probe via the
+	// same statfs the truncated path uses.
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(path, &st); err != nil {
+		return truncated
+	}
+	avail := st.Bavail * uint64(st.Bsize)
+	if avail%(1<<30) == 0 {
+		return truncated
+	}
+	return truncated + 1
+}

@@ -10,19 +10,17 @@
 // publish the fstab and remount the live root with its options plus
 // noatime.
 //
+// The first-tune baseline at $LOG_DIR/baseline-fstab is captured with
+// file_baseline semantics (snapshot copy plus any symlink referent), so
+// purge can restore the pre-tune fstab long after acceptance.
 // Divergences from the oracle, deliberate and documented:
-//   - The oracle's $LOG_DIR/baseline-fstab metadata dance (file_baseline
-//     capture/verify and fstab-previous retention, used to distinguish a
-//     legacy pre-tune backup from an already-tuned one) is NOT replicated:
-//     the backup here is a plain content copy protected by the transaction
-//     snapshot, like the other tune commands. Restoring the pre-tune fstab
-//     after an interrupted run still works through the journal; only the
-//     baseline-directory bookkeeping is missing.
 //   - The backup is published with the atomic elevated publish (writeTarget)
 //     instead of `sudo cp --remove-destination --preserve...`; the mode kept
-//     is the fstab's own snapshot mode, matching cp's source-attribute
-//     preservation. A symlinked backup (the oracle's baseline-symlink case)
-//     is written through its referent instead of replacing the link.
+//     is the fstab's own snapshot mode, matching cp's mode preservation.
+//     Ownership/xattr/timestamps are not reapplied by the elevated publish
+//     (it chmods the exact mode only); a symlinked backup is written through
+//     its referent instead of replacing the link, where the oracle replaces
+//     the backup with a link to the baseline referent copy.
 //   - The staged verify runs against a self-provisioned temp directory
 //     (validateStaged) instead of an mktemp file beside the target, since
 //     writeTarget stages on its own. The verifier argv still matches the
@@ -106,7 +104,7 @@ func tuneFstab(r runner, stdout, stderr io.Writer) int {
 			return requireFail(stderr, "could not record root mount recovery.")
 		}
 	}
-	fstabMode, err := snapshotAndJournal(r, tr, tune.FstabPath, true)
+	fstabMode, err := snapshotFstabAndJournal(r, tr)
 	if err != nil {
 		return requireFail(stderr, "could not snapshot /etc/fstab.")
 	}
@@ -131,6 +129,12 @@ func tuneFstab(r runner, stdout, stderr io.Writer) int {
 	}
 	if len(plan.Writes) == 1 {
 		write := plan.Writes[0]
+		// First-tune baseline (file_baseline capture) before the backup
+		// copy, like the oracle.
+		if err := fileBaselineCapture(r, tr, tx.LogDirFor(os.Getenv("HOME")), "baseline-fstab", tune.FstabPath); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
 		// Preserve the pre-tune backup before publishing (oracle order:
 		// backup copy precedes the staged rebuild).
 		if _, err := snapshotAndJournal(r, tr, tune.FstabBackupPath, true); err != nil {
@@ -169,6 +173,59 @@ func tuneFstab(r runner, stdout, stderr io.Writer) int {
 	w.Printf("noatime set on / in fstab and the live mount.\n")
 	w.Printf("Access-time updates are disabled. Existing discard and fstrim settings are unchanged.\n")
 	return 0
+}
+
+// snapshotFstabAndJournal snapshots /etc/fstab and journals its restore
+// inverse, returning the pre-write mode for the following writeTarget. A
+// symlinked fstab (the oracle supports it) snapshots the link itself and its
+// resolved referent, so rollback restores both; the returned mode is the
+// referent's. A regular or absent fstab rides the shared helper.
+func snapshotFstabAndJournal(r runner, tr *tx.Tx) (os.FileMode, error) {
+	si, err := r.statPath(tune.FstabPath, true)
+	if err != nil {
+		return 0, fmt.Errorf("commands: snapshot %s: %w", tune.FstabPath, err)
+	}
+	if si.kind != "link" {
+		return snapshotAndJournal(r, tr, tune.FstabPath, true)
+	}
+	resolved, err := r.resolveLink(tune.FstabPath, true)
+	if err != nil {
+		return 0, fmt.Errorf("commands: snapshot %s: %w", tune.FstabPath, err)
+	}
+	rsi, err := r.statPath(resolved, true)
+	if err != nil {
+		return 0, fmt.Errorf("commands: snapshot %s: %w", resolved, err)
+	}
+	if rsi.kind != "file" {
+		return 0, fmt.Errorf("commands: snapshot %s: cannot snapshot non-file configuration", resolved)
+	}
+	before, err := r.readPath(resolved, true)
+	if err != nil {
+		return 0, fmt.Errorf("commands: snapshot %s: %w", resolved, err)
+	}
+	// Capture the referent first, then the link, like the oracle's
+	// snapshot_file order.
+	rdir := filepath.Join(tr.RunDir, "file-"+tx.SnapshotName(resolved))
+	if _, err := os.Stat(filepath.Join(rdir, "metadata.json")); err != nil {
+		if _, err := tr.WriteSnapshot(resolved, rsi.kind, int64(rsi.mode), int64(rsi.uid), int64(rsi.gid),
+			rsi.atimeNs, rsi.mtimeNs, rsi.link, before, true); err != nil {
+			return 0, fmt.Errorf("commands: snapshot %s: %w", resolved, err)
+		}
+		if err := tr.JournalRestore(resolved); err != nil {
+			return 0, fmt.Errorf("commands: snapshot %s: journal: %w", resolved, err)
+		}
+	}
+	ldir := filepath.Join(tr.RunDir, "file-"+tx.SnapshotName(tune.FstabPath))
+	if _, err := os.Stat(filepath.Join(ldir, "metadata.json")); err != nil {
+		if _, err := tr.WriteSnapshot(tune.FstabPath, si.kind, int64(si.mode), int64(si.uid), int64(si.gid),
+			si.atimeNs, si.mtimeNs, si.link, nil, true); err != nil {
+			return 0, fmt.Errorf("commands: snapshot %s: %w", tune.FstabPath, err)
+		}
+		if err := tr.JournalRestore(tune.FstabPath); err != nil {
+			return 0, fmt.Errorf("commands: snapshot %s: journal: %w", tune.FstabPath, err)
+		}
+	}
+	return os.FileMode(rsi.mode), nil
 }
 
 // validateStaged runs a plan's named PublishCheck against staged bytes

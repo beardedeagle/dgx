@@ -27,18 +27,31 @@ const roceIPJSON = `[
 const roceIbdev = "mlx5_0 port 1 ==> ens1 (\nmlx5_0 port 2 ==> ens2 (\n"
 
 // runRoCE runs roceIPv4Only with the HOME roceFake set up, releasing the
-// held transaction after (dispatch owns it in production).
+// held transaction after (dispatch owns it in production). Peers are faked
+// to one prepared peer that succeeds at both verbs.
 func runRoCE(t *testing.T, f *fakeRunner) (code int, out, serr, runDir string) {
 	t.Helper()
 	t.Setenv("SPARK_RUN_ID", "")
 	t.Setenv("SSH_CONNECTION", "")
+	prevNames, prevPrepare, prevPlan, prevLocal := rocePeerNames, rocePeerPrepare, rocePeerRunPlan, rocePeerRunLocal
+	rocePeerNames = func() []string { return []string{"peer1"} }
+	rocePeerPrepare = func(tr *tx.Tx, target string) (string, error) { return "/staged/dgx", nil }
+	rocePeerRunPlan = func(target, runID, base, dgxPath string) error { return nil }
+	rocePeerRunLocal = func(target, runID, base, dgxPath string) error { return nil }
+	// Existing fabric selects the peer target via clusterControlHost.
+	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".spark-pair-state"), []byte("fabric_layout=existing\n"), 0o600); err != nil {
+		t.Fatalf("write state: %v", err)
+	}
+	t.Cleanup(func() {
+		rocePeerNames, rocePeerPrepare, rocePeerRunPlan, rocePeerRunLocal = prevNames, prevPrepare, prevPlan, prevLocal
+	})
 	defer func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()
 		}
 	}()
 	var oBuf, eBuf bytes.Buffer
-	code = roceIPv4Only(f, &oBuf, &eBuf)
+	code = roceIPv4Only(f, nil, &oBuf, &eBuf)
 	if held := tx.HeldTx(); held != nil {
 		runDir = held.RunDir
 	}
@@ -290,6 +303,94 @@ func TestRoCEExistingPolicySkipsWrite(t *testing.T) {
 	if strings.Contains(string(raw), "ens1/disable_ipv6=0") {
 		t.Errorf("journal = %q, want no inverse for the already-1 device", raw)
 	}
+}
+
+func TestRoCEExtraArgsRejected(t *testing.T) {
+	f := roceFake(t)
+	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("SSH_CONNECTION", "")
+	defer func() {
+		if held := tx.HeldTx(); held != nil {
+			held.Release()
+		}
+	}()
+	var oBuf, eBuf bytes.Buffer
+	code := roceIPv4Only(f, []string{"extra"}, &oBuf, &eBuf)
+	if code != 1 {
+		t.Fatalf("code = %d, want 1", code)
+	}
+	if eBuf.String() != "Error: usage: roce-ipv4-only\n" {
+		t.Errorf("stderr = %q, want usage die", eBuf.String())
+	}
+	if len(f.writes) != 0 {
+		t.Errorf("writes = %d, want none after usage die", len(f.writes))
+	}
+}
+
+func TestRoCERestore(t *testing.T) {
+	f := roceFake(t)
+	// Policy with original 0, live at 1: restore must set 0 back.
+	f.stats = map[string]statInfo{roceConfPath: {kind: "file", mode: 0o644, uid: 0, gid: 0}}
+	f.reads[roceConfPath] = []byte(rocePolicyOrig0())
+	f.reads["/proc/sys/net/ipv6/conf/ens1/disable_ipv6"] = []byte("1\n")
+	f.reads["/proc/sys/net/ipv6/conf/ens2/disable_ipv6"] = []byte("1\n")
+	prev := f.runFn
+	f.runFn = func(name string, args []string, env map[string]string, in []byte) (string, string, int, error) {
+		if name == "sysctl" {
+			// Read-back observes 0 after the restore set.
+			return "0\n", "", 0, nil
+		}
+		if name == "sudo" {
+			for _, a := range args {
+				if strings.HasPrefix(a, "net/ipv6/conf/") && strings.HasSuffix(a, "=0") {
+					dev := strings.TrimPrefix(strings.TrimSuffix(a, "=0"), "net/ipv6/conf/")
+					dev = strings.TrimSuffix(dev, "/disable_ipv6")
+					f.reads["/proc/sys/net/ipv6/conf/"+dev+"/disable_ipv6"] = []byte("0\n")
+				}
+			}
+			return "", "", 0, nil
+		}
+		return prev(name, args, env, in)
+	}
+	t.Setenv("HOME", os.Getenv("HOME"))
+	t.Setenv("SPARK_RUN_ID", "")
+	defer func() {
+		if held := tx.HeldTx(); held != nil {
+			held.Release()
+		}
+	}()
+	var oBuf, eBuf bytes.Buffer
+	code := roceIPv4Restore(f, &oBuf, &eBuf)
+	if code != 0 {
+		t.Fatalf("code = %d stderr %q", code, eBuf.String())
+	}
+	if !strings.Contains(oBuf.String(), " disable_ipv6=0\n") {
+		t.Errorf("stdout = %q, want restore lines", oBuf.String())
+	}
+	removed := false
+	for _, c := range f.callsTo("sudo") {
+		if len(c.Args) >= 2 && c.Args[0] == "rm" && c.Args[1] == "--" {
+			removed = true
+		}
+	}
+	if !removed {
+		t.Errorf("policy not removed; calls=%v", f.calls)
+	}
+	setCount := 0
+	for _, c := range f.callsTo("sudo") {
+		if len(c.Args) >= 4 && c.Args[1] == "-q" {
+			setCount++
+		}
+	}
+	if setCount != 2 {
+		t.Errorf("restore sets = %d, want 2", setCount)
+	}
+}
+
+func rocePolicyOrig0() string {
+	return "# dgx roce-ipv4-only v1\n" +
+		"# ens1 a8:1e:1e:00:00:01 0\nnet/ipv6/conf/ens1/disable_ipv6 = 1\n" +
+		"# ens2 a8:1e:1e:00:00:02 0\nnet/ipv6/conf/ens2/disable_ipv6 = 1\n"
 }
 
 func TestRoCESetVerifyFailure(t *testing.T) {

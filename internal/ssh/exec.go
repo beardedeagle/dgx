@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"golang.org/x/crypto/ssh/agent"
 	"golang.org/x/crypto/ssh/knownhosts"
 	"golang.org/x/term"
 )
@@ -175,6 +176,17 @@ func runSession(session *ssh.Session, cfg Config, stdin io.Reader, stdout, stder
 	session.Stdin = stdin
 	session.Stdout = stdout
 	session.Stderr = stderr
+	if cfg.RequestPTY {
+		modes := ssh.TerminalModes{}
+		if err := session.RequestPty("xterm", 0, 0, modes); err != nil {
+			return -1, fmt.Errorf("ssh: run: pty: %w", err)
+		}
+	}
+	deadline := execDeadline(cfg)
+	if deadline > 0 {
+		timer := time.AfterFunc(deadline, func() { _ = session.Close() })
+		defer timer.Stop()
+	}
 	var runErr error
 	if len(cfg.RemoteCommand) == 0 {
 		runErr = session.Shell()
@@ -192,6 +204,19 @@ func runSession(session *ssh.Session, cfg Config, stdin io.Reader, stdout, stder
 		return exitErr.ExitStatus(), nil
 	}
 	return -1, fmt.Errorf("ssh: run: %w", runErr)
+}
+
+// execDeadline is the in-session hang budget: interval*(countMax+1) plus
+// slack. Zero means the caller set no keepalives (no deadline).
+func execDeadline(cfg Config) time.Duration {
+	if cfg.ServerAliveInterval <= 0 {
+		return 0
+	}
+	count := cfg.ServerAliveCountMax
+	if count <= 0 {
+		count = 3
+	}
+	return cfg.ServerAliveInterval*time.Duration(count+1) + 30*time.Second
 }
 
 // validateConfig rejects cfg values that could never be passed to
@@ -252,11 +277,8 @@ func resolveConnection(cfg Config) (user, dialHost string, port int, identityFil
 			user = current.Username
 		}
 	}
-	// ssh_config Port only applies when the caller left Port at the
-	// zero value. ConfigFromArgs always sets Port (22 by default), so
-	// a resolved invocation keeps its CLI port; a manually built
-	// Config with Port 0 inherits the file port.
-	if cfg.Port == 0 && fileCfg.Port != 0 {
+	// ssh_config Port applies unless the caller set it explicitly (X9).
+	if !cfg.PortExplicit && fileCfg.Port != 0 {
 		port = fileCfg.Port
 	}
 	identityFiles = append(identityFiles, fileCfg.IdentityFiles...)
@@ -275,8 +297,17 @@ func resolveConnection(cfg Config) (user, dialHost string, port int, identityFil
 // lives only in an agent therefore fails closed, unlike the binary).
 func authMethodsFor(cfg Config, user, host string, identityFiles []string) ([]ssh.AuthMethod, error) {
 	files := append([]string(nil), identityFiles...)
-	if len(files) == 0 {
-		files = defaultIdentityFiles()
+	for _, p := range defaultIdentityFiles() {
+		found := false
+		for _, f := range files {
+			if f == p {
+				found = true
+				break
+			}
+		}
+		if !found {
+			files = append(files, p)
+		}
 	}
 	var methods []ssh.AuthMethod
 	var lastErr error
@@ -287,6 +318,12 @@ func authMethodsFor(cfg Config, user, host string, identityFiles []string) ([]ss
 			continue
 		}
 		methods = append(methods, ssh.PublicKeys(signer))
+	}
+	if agentConn := agentDialer(); agentConn != nil {
+		ac := agent.NewClient(agentConn)
+		if signers, err := ac.Signers(); err == nil && len(signers) > 0 {
+			methods = append(methods, ssh.PublicKeysCallback(ac.Signers))
+		}
 	}
 	if !cfg.BatchMode {
 		methods = append(methods, ssh.KeyboardInteractive(func(userName, instructions string, questions []string, echos []bool) (answers []string, err error) {
@@ -356,19 +393,40 @@ func defaultIdentityFiles() []string {
 	}
 }
 
-// loadSigner reads and parses one private key file. A missing file,
-// an unreadable file and a passphrase-protected key (which reports a
-// PassphraseMissingError and is never prompted for) all fail the
-// single file (the caller then tries the next); only a successful
-// parse yields a signer. ParsePrivateKey already returns a Signer,
-// so it is used directly.
+// agentDialer dials the ssh-agent socket when SSH_AUTH_SOCK names one.
+// The returned conn is kept alive by the agent client; nil means no agent.
+func agentDialer() net.Conn {
+	sock := os.Getenv("SSH_AUTH_SOCK")
+	if sock == "" {
+		return nil
+	}
+	conn, err := net.Dial("unix", sock)
+	if err != nil {
+		return nil
+	}
+	return conn
+}
+
+// loadSigner reads and parses one private key file. A missing file and an
+// unreadable file fail the single file; a passphrase-protected key
+// reports its real error (the caller then tries the next). Only a
+// successful parse yields a signer.
 func loadSigner(path string) (ssh.Signer, error) {
 	expanded := expandHome(path)
 	data, err := os.ReadFile(expanded)
 	if err != nil {
 		return nil, err
 	}
-	return ssh.ParsePrivateKey(data)
+	signer, err := ssh.ParsePrivateKey(data)
+	if err != nil {
+		// X9: present the real error for passphrase keys, don't hook.
+		var passErr *ssh.PassphraseMissingError
+		if errors.As(err, &passErr) {
+			return nil, fmt.Errorf("ssh: key %s: passphrase required", path)
+		}
+		return nil, err
+	}
+	return signer, nil
 }
 
 // expandHome expands a leading "~/" (and a bare "~") with the user's
@@ -532,6 +590,7 @@ func dialClient(cfg Config, user, dialHost string, port int, auth []ssh.AuthMeth
 			ssh.KeyAlgoECDSA521,
 			ssh.KeyAlgoRSASHA512,
 			ssh.KeyAlgoRSASHA256,
+			ssh.KeyAlgoRSA,
 		},
 	}
 	conn, chans, reqs, err := ssh.NewClientConn(nConn, addr, clientConfig)
@@ -597,6 +656,9 @@ func getOrDialClient(cfg Config, user, dialHost string, port int, auth []ssh.Aut
 		client, err := dialClient(cfg, user, dialHost, port, auth, hostCB)
 		if err != nil {
 			return nil, false, err
+		}
+		if cfg.ServerAliveInterval > 0 {
+			_ = startKeepAlive(client, cfg.ServerAliveInterval, cfg.ServerAliveCountMax)
 		}
 		return client, false, nil
 	}
@@ -726,14 +788,19 @@ type configBlock struct {
 // missing or unreadable file yields the zero value: the transport
 // then dials host directly with the default user and identities,
 // which is also what the binary does for hosts with no config entry.
-// /etc/ssh/ssh_config is not read, and Match blocks never match.
+// The system /etc/ssh/ssh_config is read first (X9); Match blocks
+// never match.
 func resolveSSHConfig(host string) fileConfig {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return fileConfig{}
 	}
+	var blocks []configBlock
+	if sysBlocks := parseConfigFile("/etc/ssh/ssh_config", home, 0); len(sysBlocks) > 0 {
+		blocks = append(blocks, sysBlocks...)
+	}
 	path := filepath.Join(home, ".ssh", "config")
-	blocks := parseConfigFile(path, home, 0)
+	blocks = append(blocks, parseConfigFile(path, home, 0)...)
 	var merged fileConfig
 	for _, block := range blocks {
 		if block.isMatch {

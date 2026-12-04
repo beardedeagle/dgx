@@ -420,7 +420,7 @@ func TestDockerPlanExact(t *testing.T) {
 	if plan.Command != "tune-docker" || !slices.Equal(plan.Requires, []string{"docker"}) {
 		t.Errorf("docker plan = %+v", plan)
 	}
-	want, _ := sysctl.DockerDaemonJSON(nil)
+	want, _ := MergeDockerDaemonJSON(nil)
 	checkWrite(t, plan.Writes[0], sysctl.DockerDaemonPath, want)
 	if plan.Writes[0].PublishCheck != PublishCheckDockerdValidate {
 		t.Errorf("PublishCheck = %q", plan.Writes[0].PublishCheck)
@@ -460,6 +460,131 @@ func TestDockerPlanPreservesAndRejects(t *testing.T) {
 	}
 	if _, err := DockerPlan([]byte(`{bad`)); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
 		t.Errorf("DockerPlan(bad) err = %v, want tune: rejection", err)
+	}
+	// A present-but-empty file is rejected, not treated as {}.
+	if _, err := DockerPlan([]byte{}); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
+		t.Errorf("DockerPlan(empty) err = %v, want tune: rejection", err)
+	}
+	if _, err := DockerPlan([]byte("  \n")); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
+		t.Errorf("DockerPlan(blank) err = %v, want tune: rejection", err)
+	}
+}
+
+func TestDockerMergeOrderedPrecision(t *testing.T) {
+	// Key order follows the oracle (first-seen) and large integers keep
+	// their exact decimal value.
+	existing := []byte(`{"zeta": 12345678901234567890, "alpha": "keep", "log-driver": "json-file"}`)
+	merged, err := MergeDockerDaemonJSON(existing)
+	if err != nil {
+		t.Fatalf("MergeDockerDaemonJSON: %v", err)
+	}
+	if !strings.Contains(string(merged), "12345678901234567890") {
+		t.Errorf("large int lost precision:\n%s", merged)
+	}
+	iZeta := strings.Index(string(merged), `"zeta"`)
+	iAlpha := strings.Index(string(merged), `"alpha"`)
+	iDriver := strings.Index(string(merged), `"log-driver"`)
+	iLive := strings.Index(string(merged), `"live-restore"`)
+	if iZeta < 0 || iAlpha < 0 || iDriver < 0 || iLive < 0 {
+		t.Fatalf("merged missing keys:\n%s", merged)
+	}
+	if iZeta >= iAlpha || iAlpha >= iDriver || iDriver >= iLive {
+		t.Errorf("key order not first-seen: zeta=%d alpha=%d driver=%d live=%d\n%s", iZeta, iAlpha, iDriver, iLive, merged)
+	}
+	if _, err := MergeDockerDaemonJSON([]byte{}); err == nil {
+		t.Error("MergeDockerDaemonJSON(empty) = nil error, want rejection")
+	}
+	if _, err := MergeDockerDaemonJSON(nil); err != nil {
+		t.Errorf("MergeDockerDaemonJSON(nil) = %v, want {} seed", err)
+	}
+}
+
+func TestLiveSysctlInverseTabs(t *testing.T) {
+	// The kernel separates tcp_rmem/tcp_wmem tuples with tabs; the inverse
+	// must accept them.
+	values := []LiveValue{
+		{Key: "net.ipv4.tcp_rmem", Value: "4096\t87380\t536870912"},
+		{Key: "net.ipv4.tcp_wmem", Value: "4096  65536\t536870912"},
+	}
+	got, err := LiveSysctlInverse(values)
+	if err != nil {
+		t.Fatalf("LiveSysctlInverse(tabs): %v", err)
+	}
+	if !strings.Contains(got, "'4096\t87380\t536870912'") {
+		t.Errorf("tab value not journaled verbatim: %q", got)
+	}
+	// Leading/trailing tab stays rejected (stray surrounding space).
+	if _, err := LiveSysctlInverse([]LiveValue{{Key: "net.ipv4.tcp_rmem", Value: "\t4096"}}); err == nil {
+		t.Error("leading-tab value accepted, want rejection")
+	}
+}
+
+func TestGovernorRestoreInversePolicyN(t *testing.T) {
+	// readlink -f resolves .../cpuN/cpufreq/scaling_governor to
+	// .../cpuN/cpufreq/policyN/scaling_governor on the normal layout.
+	for _, path := range []string{
+		"/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor",
+		"/sys/devices/system/cpu/cpu3/cpufreq/policy3/scaling_governor",
+		"/sys/devices/system/cpu/cpu12/cpufreq/policy12/scaling_governor",
+	} {
+		if _, err := GovernorRestoreInverse(path, "powersave"); err != nil {
+			t.Errorf("GovernorRestoreInverse(%q) = %v, want nil", path, err)
+		}
+	}
+	for _, path := range []string{
+		"/sys/devices/system/cpu/cpu0/cpufreq/policyX/scaling_governor",
+		"/sys/devices/system/cpu/cpu0/scaling_governor",
+		"/sys/devices/system/cpu/cpu0/cpufreq/policy0",
+	} {
+		if _, err := GovernorRestoreInverse(path, "powersave"); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
+			t.Errorf("GovernorRestoreInverse(%q) err = %v, want tune: rejection", path, err)
+		}
+	}
+}
+
+func TestBaselinePathsAndPolicyState(t *testing.T) {
+	paths, err := BaselinePaths(PolicyOOM)
+	if err != nil {
+		t.Fatalf("BaselinePaths(oom): %v", err)
+	}
+	if len(paths) != 3 || paths[1] != EarlyoomDropInDir {
+		t.Errorf("oom paths = %v", paths)
+	}
+	paths, err = BaselinePaths(PolicySwap)
+	if err != nil {
+		t.Fatalf("BaselinePaths(swap): %v", err)
+	}
+	if len(paths) != 1 || paths[0] != sysctl.SwapConfPath {
+		t.Errorf("swap paths = %v", paths)
+	}
+	if _, err := BaselinePaths("bogus"); err == nil {
+		t.Error("BaselinePaths(bogus) = nil error, want rejection")
+	}
+	if _, err := FileBaselinePath(PolicyDocker); err != nil {
+		t.Fatalf("FileBaselinePath(docker): %v", err)
+	}
+	if BaselineDir("/logs", PolicyOOM) != "/logs/baseline-oom" {
+		t.Errorf("BaselineDir = %q", BaselineDir("/logs", PolicyOOM))
+	}
+	rendered, err := RenderPolicyState(PolicyOOM, []PolicyStateRow{
+		{Key: "earlyoom.service", Enabled: "enabled", Active: "active"},
+		{Key: "systemd-oomd.service", Enabled: "disabled", Active: "inactive"},
+		{Key: "systemd-oomd.socket", Enabled: "not-found", Active: "unknown"},
+	})
+	if err != nil {
+		t.Fatalf("RenderPolicyState: %v", err)
+	}
+	if err := ParsePolicyState(rendered, PolicyOOM); err != nil {
+		t.Errorf("ParsePolicyState(round-trip): %v", err)
+	}
+	if err := ParsePolicyState([]byte("earlyoom.service bogus active\nsystemd-oomd.service disabled inactive\nsystemd-oomd.socket not-found unknown\n"), PolicyOOM); err == nil {
+		t.Error("ParsePolicyState(bogus) = nil error, want rejection")
+	}
+	if err := ParsePolicyState([]byte("vm.swappiness 10\nvm.vfs_cache_pressure 150\n"), PolicySwap); err != nil {
+		t.Errorf("ParsePolicyState(swap): %v", err)
+	}
+	if _, err := RenderPolicyState(PolicySwap, []PolicyStateRow{{Key: "vm.swappiness", Enabled: "10", Active: "x"}, {Key: "vm.vfs_cache_pressure", Enabled: "150"}}); err == nil {
+		t.Error("RenderPolicyState(swap with active) = nil error, want rejection")
 	}
 }
 

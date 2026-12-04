@@ -154,9 +154,11 @@ func (r realRunner) sudoValidate() (string, int, error) {
 }
 
 // statFormat is the GNU stat format statPath parses: type, octal mode,
-// uid, gid, access and modification times in nanoseconds, pipe-separated
-// so multi-word types ("regular empty file") stay intact.
-const statFormat = "%F|%a|%u|%g|%x|%y"
+// uid, gid, access and modification times in epoch seconds (%X/%Y, unlike
+// %x/%y which print human-readable dates), pipe-separated so multi-word
+// types ("regular empty file") stay intact. Seconds are scaled to
+// nanoseconds on parse.
+const statFormat = "%F|%a|%u|%g|%X|%Y"
 
 func (r realRunner) statPath(path string, elevated bool) (statInfo, error) {
 	name := "stat"
@@ -165,14 +167,22 @@ func (r realRunner) statPath(path string, elevated bool) (statInfo, error) {
 		name = "sudo"
 		args = []string{"stat", "-c", statFormat, path}
 	}
-	stdout, _, code, err := r.localRun(name, args, nil, nil)
+	stdout, stderr, code, err := r.localRun(name, args, nil, nil)
 	if err != nil {
 		return statInfo{}, fmt.Errorf("commands: stat %s: %w", path, err)
 	}
+	return parseStat(r, stdout, stderr, code, path, elevated)
+}
+
+// parseStat turns one stat call's output into a statInfo: malformed
+// output is an error, a missing path is absent, and any other tool
+// failure is an error (never "absent").
+func parseStat(r runner, stdout, stderr string, code int, path string, elevated bool) (statInfo, error) {
 	if code != 0 {
-		// Mirrors file_snapshot treating an lstat failure (missing or
-		// otherwise unreadable) as kind absent.
-		return statInfo{kind: "absent"}, nil
+		if strings.Contains(stderr, "No such file or directory") {
+			return statInfo{kind: "absent"}, nil
+		}
+		return statInfo{}, fmt.Errorf("commands: stat %s: exit %d: %s", path, code, strings.TrimRight(stderr, "\n"))
 	}
 	fields := strings.SplitN(strings.TrimSuffix(stdout, "\n"), "|", 6)
 	if len(fields) != 6 {
@@ -204,16 +214,16 @@ func (r realRunner) statPath(path string, elevated bool) (statInfo, error) {
 		return statInfo{}, fmt.Errorf("commands: stat %s: malformed gid %q", path, fields[3])
 	}
 	info.gid = gid
-	atime, err := parseISize(fields[4])
+	atimeSec, err := parseISize(fields[4])
 	if err != nil {
 		return statInfo{}, fmt.Errorf("commands: stat %s: malformed atime %q", path, fields[4])
 	}
-	info.atimeNs = atime
-	mtime, err := parseISize(fields[5])
+	info.atimeNs = atimeSec * 1000000000
+	mtimeSec, err := parseISize(fields[5])
 	if err != nil {
 		return statInfo{}, fmt.Errorf("commands: stat %s: malformed mtime %q", path, fields[5])
 	}
-	info.mtimeNs = mtime
+	info.mtimeNs = mtimeSec * 1000000000
 	if info.kind == "link" {
 		target, err := r.readLink(path, elevated)
 		if err != nil {

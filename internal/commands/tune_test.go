@@ -223,3 +223,56 @@ func TestTuneSysctlWiringShape(t *testing.T) {
 		t.Error("plan content differs from sysctl.Conf()")
 	}
 }
+
+func TestTuneSysctlTabsJournaled(t *testing.T) {
+	f := tuneFake()
+	f.reads["/proc/sys/net/ipv4/tcp_rmem"] = []byte("4096\t87380\t536870912\n")
+	f.reads["/proc/sys/net/ipv4/tcp_wmem"] = []byte("4096\t65536\t536870912\n")
+	code, _, serr, runDir := runTuneSysctl(t, f)
+	if code != 0 {
+		t.Fatalf("code = %d stderr %q, want tab live values accepted", code, serr)
+	}
+	raw, err := os.ReadFile(filepath.Join(runDir, "journal"))
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	if !strings.Contains(string(raw), "4096\t87380\t536870912") {
+		t.Errorf("journal = %q, want tab-separated value", raw)
+	}
+}
+
+func runTuneSwap(t *testing.T, f *fakeRunner) (code int, out, serr, runDir string) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("SPARK_RUN_ID", "")
+	defer func() {
+		if held := tx.HeldTx(); held != nil {
+			held.Release()
+		}
+	}()
+	var oBuf, eBuf bytes.Buffer
+	code = tuneSwap(f, &oBuf, &eBuf)
+	if held := tx.HeldTx(); held != nil {
+		runDir = held.RunDir
+	}
+	return code, oBuf.String(), eBuf.String(), runDir
+}
+
+func TestTuneSwapBaselineCaptured(t *testing.T) {
+	f := tuneFake()
+	code, _, serr, _ := runTuneSwap(t, f)
+	if code != 0 {
+		t.Fatalf("code = %d stderr %q", code, serr)
+	}
+	logDir := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs")
+	raw, err := os.ReadFile(filepath.Join(logDir, "baseline-swap", "state"))
+	if err != nil {
+		t.Fatalf("read baseline state: %v", err)
+	}
+	if err := tune.ParsePolicyState(raw, tune.PolicySwap); err != nil {
+		t.Errorf("baseline state invalid: %v (raw %q)", err, raw)
+	}
+	if _, err := os.Stat(filepath.Join(logDir, "baseline-swap", "0", "metadata.json")); err != nil {
+		t.Errorf("baseline slot missing: %v", err)
+	}
+}

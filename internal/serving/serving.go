@@ -1126,12 +1126,11 @@ func settingPositiveInt(value any) (int, error) {
 			return 0, fmt.Errorf("must be a positive integer")
 		}
 		return int(v), nil
-	case float64:
-		if v < 1 || v != float64(int64(v)) {
+	case json.Number:
+		s := v.String()
+		if len(s) == 0 || strings.ContainsAny(s, ".eE") {
 			return 0, fmt.Errorf("must be a positive integer")
 		}
-		return int(v), nil
-	case json.Number:
 		if n, err := v.Int64(); err == nil {
 			if n < 1 {
 				return 0, fmt.Errorf("must be a positive integer")

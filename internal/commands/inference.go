@@ -20,10 +20,10 @@
 //     the default stages the running binary and runs _prepare-peer on it
 //     (see peertransport.go), journaling the peer rollback inverse like the
 //     oracle's rollback_peer journal.
-//   - The drop-in's EnvironmentFile keeps the literal "$HOME" path. The
-//     oracle's unquoted heredoc would expand it to the invoking shell's home
-//     at write time; systemd EnvironmentFile does not expand $HOME, so the
-//     literal keeps the installed unit portable across accounts.
+//   - The drop-in's EnvironmentFile carries the invoking user's absolute
+//     home path (the oracle's unquoted heredoc expands $HOME at write time;
+//     systemd EnvironmentFile does not expand $HOME again, so the rendered
+//     path must already be absolute).
 //   - The ollama service snapshot queries run through the runner seam
 //     (systemctl is-enabled/is-active) rather than the D-Bus captureService
 //     helper, so tests drive them with fakeRunner; the journal inverse is
@@ -140,15 +140,17 @@ const llamaCppBlock = "\n" +
 	"use different flags; check the installed server's help.\n"
 
 // ollamaDropInContent returns the ollama drop-in bytes for one OLLAMA_HOST
-// value (127.0.0.1:11434 loopback, or 0.0.0.0:11434 with --lan).
-func ollamaDropInContent(host string) []byte {
+// value (127.0.0.1:11434 loopback, or 0.0.0.0:11434 with --lan). home is the
+// invoking user's absolute home directory, rendered into EnvironmentFile
+// because systemd does not expand $HOME there.
+func ollamaDropInContent(host, home string) []byte {
 	var b strings.Builder
 	b.WriteString("# Installed by dgx tune-inference. Remove file + daemon-reload + restart to undo.\n")
 	b.WriteString("[Service]\n")
 	b.WriteString("Environment=\"OLLAMA_FLASH_ATTENTION=1\"\n")
 	b.WriteString("Environment=\"OLLAMA_KV_CACHE_TYPE=q8_0\"\n")
 	b.WriteString("Environment=\"OLLAMA_HOST=" + host + "\"\n")
-	b.WriteString("EnvironmentFile=-$HOME/.spark-fabric.systemd.env\n")
+	b.WriteString("EnvironmentFile=-" + filepath.Join(home, ".spark-fabric.systemd.env") + "\n")
 	b.WriteString("LimitMEMLOCK=infinity\n")
 	b.WriteString("LimitNOFILE=1048576\n")
 	return []byte(b.String())
@@ -232,6 +234,11 @@ func tuneInference(r runner, args []string, stdout, stderr io.Writer) int {
 		}
 		return 1
 	}
+	home := os.Getenv("HOME")
+	if !filepath.IsAbs(home) {
+		_, _ = fmt.Fprintln(stderr, "commands: tune-inference: invalid home directory")
+		return 1
+	}
 	w := &printer{w: stdout}
 	if ollamaDetected(r) {
 		w.Printf("ollama detected; installing systemd drop-in\n")
@@ -256,7 +263,7 @@ func tuneInference(r runner, args []string, stdout, stderr io.Writer) int {
 			}
 			return 1
 		}
-		if err := r.writeTarget(ollamaDropInPath, ollamaDropInContent(host), 0o644, true); err != nil {
+		if err := r.writeTarget(ollamaDropInPath, ollamaDropInContent(host, home), 0o644, true); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}

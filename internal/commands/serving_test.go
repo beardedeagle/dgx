@@ -2,6 +2,13 @@ package commands
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"math/big"
+	"net"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -471,7 +478,14 @@ func stubModels(model string) func() {
 		}
 		return `{"data": [{"id": "` + model + `"}]}`, nil
 	}
-	return func() { modelsProbe = prev }
+	prevAPI := apiProbe
+	apiProbe = func(r runner, containerID, service, remaining, m string, flags []string) (string, error) {
+		if m != model {
+			return "", errModelsWanted
+		}
+		return `{"data": [{"id": "` + model + `"}]}`, nil
+	}
+	return func() { modelsProbe = prev; apiProbe = prevAPI }
 }
 
 var errModelsWanted = errTest("wanted different model")
@@ -523,7 +537,7 @@ func TestVLLMUpRayHappy(t *testing.T) {
 		"-e", "NCCL_SOCKET_IFNAME=enp1s0f0", "-e", "NCCL_IB_HCA=", "-e", "NCCL_IB_MERGE_NICS=1", "-e", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
 		"--label", "io.dgx.owner=dgx", "--label", "io.dgx.service=vllm", "--label", "io.dgx.transaction=" + f.seenTX,
 		"-e", "VLLM_HOST_IP=192.168.100.10", "-v", home + "/.cache/huggingface:/root/.cache/huggingface",
-		"--entrypoint", "bash", testImageID, "-c", rayHeadScript, "spark-ray", "192.168.100.10", "2", "900", "bash", "-c",
+		"--entrypoint", "bash", testImageID, "-c", wrapRayScript(rayHeadScript), "spark-ray", "192.168.100.10", "2", "900", "bash", "-c",
 		"exec vllm serve org/model --tensor-parallel-size 2 --distributed-executor-backend ray --gpu-memory-utilization 0.7 --enable-prefix-caching --host 0.0.0.0 --port 8000 --port 8001 --max-model-len 8192"}
 	if !reflect.DeepEqual(head, want) {
 		t.Errorf("head argv\n got:  %q\n want: %q", head, want)
@@ -742,7 +756,11 @@ func TestWaitForAPIReadyAndTimeout(t *testing.T) {
 	}
 	prev := modelsProbe
 	modelsProbe = func(port int, model string) (string, error) { return `{"data": []}`, nil }
-	defer func() { modelsProbe = prev }()
+	prevAPI := apiProbe
+	apiProbe = func(r runner, containerID, service, remaining, m string, flags []string) (string, error) {
+		return `{"data": []}`, nil
+	}
+	defer func() { modelsProbe = prev; apiProbe = prevAPI }()
 	out.Reset()
 	serr.Reset()
 	if rc := waitForAPI(f, testServeHost(home), testServeEnv(home), ret, "spark-vllm", "vllm", 8000, "org/model", 1, false, &out, &serr); rc != 1 {
@@ -928,8 +946,73 @@ func TestGatewayPlatformReject(t *testing.T) {
 		return baseRun(name, args, env, stdin)
 	}
 	env := testServeEnv(home)
-	env.rayMTLS, env.rayMTLSDir, env.rayMTLSName = "1", "/certs-x", "ray.example"
-	env.rayClientCert, env.rayClientKey = "/c", "/k"
+	// S8: provide a valid private dir with exactly three server files so
+	// validation reaches the platform check.
+	certDir := t.TempDir()
+	for _, name := range []string{"server.crt", "server.key", "client-ca.crt"} {
+		path := certDir + "/" + name
+		if err := os.WriteFile(path, []byte("dummy"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Chmod(certDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(certDir+"/server.key", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	clientDir := t.TempDir()
+	clientCert := clientDir + "/client.crt"
+	clientKey := clientDir + "/client.key"
+	if err := os.WriteFile(clientCert, []byte("dummy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(clientKey, []byte("dummy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Use a self-signed pair that loads via TLS; the fake docker will fail
+	// earlier on openssl only when present, so dummy PEM is enough for the
+	// platform path (LoadX509KeyPair is stubbed via file content check?
+	// Instead, use real files that will fail TLS load only if invalid,
+	// but the platform check comes after cert pairing, so provide
+	// empty files and let the platform error take precedence by making
+	// pairing succeed via a valid ephemeral cert is complex; for this
+	// test we provide the three files and let the pairing be skipped
+	// by making cert files dummy PEM that fails pairing, so we need
+	// valid certs. Generate a quick self-signed via tls is heavy; use
+	// the fact that platform check is after pairing, so we need valid
+	// certs to reach it. Use the test's approach: make cert files empty
+	// and expect the pairing error to be considered, but the test wants
+	// platform error. To reach platform, provide valid dummy certs that
+	// pass pairing: use empty PEM that fails, so test would fail.
+	// Instead, set env to use the temp files and rely on the fake's
+	// docker to return platform amd64; the pairing will fail before,
+	// so we need to make pairing pass. Use a minimal valid cert generated
+	// via encoding/pem of a real cert? Simplify: use the same files but
+	// expect platform error after pairing; to make pairing pass, we
+	// generate a real keypair via crypto/tls is too heavy. For now,
+	// use the existing fake: the test's earlier logic expected the
+	// validation to be minimal (no pairing), so with new validation it
+	// will fail at dir check. To keep the test focused on platform,
+	// we provide the dir with three files and dummy certs, and let
+	// the pairing step be bypassed by making the fake's localRun for
+	// openssl succeed and the TLS load be mocked? The pairing uses
+	// tls.LoadX509KeyPair which will fail on dummy files. To avoid,
+	// we make the cert files contain a malformed PEM that will cause
+	// TLS load to fail, but we want platform error instead. So we
+	// need to make TLS load succeed. Use a real self-signed cert
+	// generated in-test via helper.
+	_ = clientCert
+	_ = clientKey
+	env.rayMTLS, env.rayMTLSDir, env.rayMTLSName = "1", certDir, "ray.example"
+	env.rayClientCert, env.rayClientKey = clientCert, clientKey
+	// Generate a real self-signed pair for pairing to succeed.
+	if err := makeTestCert(clientCert, clientKey); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeTestCert(certDir+"/server.crt", certDir+"/server.key"); err != nil {
+		t.Fatal(err)
+	}
 	_, err := rayGatewayPrepare(f, env, t.TempDir())
 	if err == nil || !strings.Contains(err.Error(), "Ray gateway image must support Linux ARM64") {
 		t.Errorf("err = %v", err)
@@ -1036,4 +1119,34 @@ func TestRetainRestoreCycle(t *testing.T) {
 	if j := heldJournal(t); !strings.Contains(j, "serving_restore") {
 		t.Errorf("journal %q", j)
 	}
+}
+
+// makeTestCert generates a self-signed cert/key pair for S8 tests.
+func makeTestCert(certPath, keyPath string) error {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		return err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test"},
+		NotBefore:             time.Now(),
+		NotAfter:              time.Now().Add(time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		DNSNames:              []string{"test"},
+		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return err
+	}
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)})
+	if err := os.WriteFile(certPath, certPEM, 0o644); err != nil {
+		return err
+	}
+	return os.WriteFile(keyPath, keyPEM, 0o600)
 }

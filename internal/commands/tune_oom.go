@@ -19,24 +19,11 @@
 // commands-side mutex (tx owns the mutation lock here; taking both would
 // self-deadlock on the same lock file).
 //
-// IMPORTANT gaps versus the oracle (policy_baseline is NOT reproduced):
-//   - install_tune_oom first runs policy_baseline capture oom, which
-//     captures the three units into $RUN_DIR/oom-state (journaled as
-//     policy_state restore), snapshots the three paths as first-tune
-//     baseline material, and records $LOG_DIR/baseline-oom plus its .done
-//     marker. That baseline-ownership machinery is not ported here: the
-//     port journals per-run restore_service inverses plus per-run file
-//     snapshots, so rollback protection matches but first-tune ownership
-//     (and the purge-restore semantics built on baseline-oom) does not.
-//     policy_baseline needs its own executor design (baseline dir publish,
-//     file_baseline capture/verify/restore, policy_state file) and stays a
-//     documented follow-up; see tune.go's gap note.
-//   - The oracle's direct systemd-oomd stop/disable/disable --runtime loop
-//     before the install, and its post-check die "<unit> remains active or
-//     enabled.", are not in PlanOOM (which declares only
-//     enable/restart/verify for earlyoom) and are not run here. On hosts
-//     where systemd-oomd is enabled, this executor therefore does not
-//     disable it forward; rollback still restores the captured states.
+// Flow (oracle order): policy_baseline capture oom, systemd-oomd
+// stop/disable loop, PreExecs, writes, daemon-reload/enable/restart, the
+// earlyoom is-active verify and the two systemd-oomd post-checks. The
+// per-run rollback inverses are the captured service states plus the file
+// snapshots; the long-lived baseline lives at $LOG_DIR/baseline-oom.
 //
 // The directory snapshot rides snapshotDirAware below: exec.go's
 // snapshotAndJournal rejects non-file kinds, while PlanOOM carries the
@@ -50,6 +37,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 
 	"github.com/beardedeagle/dgx/internal/tune"
 	"github.com/beardedeagle/dgx/internal/tx"
@@ -96,6 +84,13 @@ func tuneOOM(r runner, stdout, stderr io.Writer) int {
 	w := &printer{w: stdout}
 	w.Printf("Installing earlyoom (unified-memory OOM protection)...\n")
 
+	// First-tune baseline capture (policy_baseline capture oom) before any
+	// mutation, like the oracle.
+	if err := capturePolicyBaseline(r, tr, tx.LogDirFor(os.Getenv("HOME")), tune.PolicyOOM); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+
 	// Journal every service state and file snapshot BEFORE any PreExec
 	// mutation (no mutation before journaling).
 	for _, svc := range plan.Services {
@@ -115,6 +110,14 @@ func tuneOOM(r runner, stdout, stderr io.Writer) int {
 	}
 	overrideMode, err := snapshotDirAware(r, tr, plan.Snapshots[2].Path, true)
 	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+
+	// systemd-oomd stop/disable loop (oracle: socket then service; skip
+	// not-found, always stop, disable unless masked). Runs after capture
+	// and before the package install, like the oracle.
+	if err := stopSystemdOOMD(r); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
@@ -166,7 +169,86 @@ func tuneOOM(r runner, stdout, stderr io.Writer) int {
 	if _, _, code, err := r.localRun(verify.Command, verify.Args, verify.Env, nil); err != nil || code != 0 {
 		return requireFail(stderr, "earlyoom failed to start.")
 	}
+	// Post-check: systemd-oomd must be disabled and inactive (oracle order:
+	// service then socket).
+	if code := verifySystemdOOMD(r, stderr); code != 0 {
+		return code
+	}
 	w.Printf("  earlyoom active: SIGTERM <512 MiB free, SIGKILL <100 MiB; prefer inference processes and avoid sshd/systemd/ollama.\n")
+	return 0
+}
+
+// syscallEnabled queries one unit's is-enabled verdict the oracle way
+// (unprivileged systemctl, output kept on non-zero exit).
+func syscallEnabled(r runner, unit string) (string, error) {
+	out, _, _, err := r.localRun("systemctl", []string{"is-enabled", unit}, nil, nil)
+	if err != nil {
+		return "", fmt.Errorf("commands: tune-oom: is-enabled %s: %w", unit, err)
+	}
+	enabled := strings.TrimSpace(out)
+	if enabled == "" {
+		return "", fmt.Errorf("commands: tune-oom: is-enabled %s: no output", unit)
+	}
+	return enabled, nil
+}
+
+// stopSystemdOOMD runs the oracle's forward stop/disable loop: socket then
+// service, skipping not-found units and always stopping; a non-masked unit
+// is also disabled and disabled --runtime.
+func stopSystemdOOMD(r runner) error {
+	for _, unit := range []string{"systemd-oomd.socket", "systemd-oomd.service"} {
+		enabled, err := syscallEnabled(r, unit)
+		if err != nil {
+			return err
+		}
+		if enabled == "not-found" {
+			continue
+		}
+		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "stop", unit}, nil, nil); err != nil || code != 0 {
+			if serr != "" {
+				return fmt.Errorf("commands: tune-oom: stop %s: %s", unit, strings.TrimRight(serr, "\n"))
+			}
+			return fmt.Errorf("commands: tune-oom: stop %s: exit %d", unit, code)
+		}
+		if strings.HasPrefix(enabled, "masked") {
+			continue
+		}
+		for _, args := range [][]string{{"disable", unit}, {"disable", "--runtime", unit}} {
+			if _, serr, code, err := r.localRun("sudo", append([]string{"systemctl"}, args...), nil, nil); err != nil || code != 0 {
+				if serr != "" {
+					return fmt.Errorf("commands: tune-oom: %s %s: %s", args[0], unit, strings.TrimRight(serr, "\n"))
+				}
+				return fmt.Errorf("commands: tune-oom: %s %s: exit %d", args[0], unit, code)
+			}
+		}
+	}
+	return nil
+}
+
+// verifySystemdOOMD enforces the oracle's post-check: neither unit may be
+// enablement-active or activity-active when the command succeeds. It returns
+// 0 on success and 1 after reporting the failure on stderr.
+func verifySystemdOOMD(r runner, stderr io.Writer) int {
+	for _, unit := range []string{"systemd-oomd.service", "systemd-oomd.socket"} {
+		enabled, err := syscallEnabled(r, unit)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		out, _, _, err := r.localRun("systemctl", []string{"is-active", unit}, nil, nil)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, fmt.Errorf("commands: tune-oom: is-active %s: %w", unit, err).Error())
+			return 1
+		}
+		active := strings.TrimSpace(out)
+		if active == "" {
+			_, _ = fmt.Fprintln(stderr, fmt.Errorf("commands: tune-oom: is-active %s: no output", unit).Error())
+			return 1
+		}
+		if strings.HasPrefix(enabled, "enabled") || (active != "inactive" && active != "unknown") {
+			return requireFail(stderr, unit+" remains active or enabled.")
+		}
+	}
 	return 0
 }
 

@@ -69,6 +69,68 @@ func TestNoArgumentsMirrorsCatchAll(t *testing.T) {
 	}
 }
 
+// TestFinishTailAcceptsAndClears: a successful handler's run is accepted
+// and the active pointer cleared, so the next mutating command proceeds.
+func TestFinishTailAcceptsAndClears(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SPARK_RUN_ID", "")
+	logDir := tx.LogDirFor(home)
+	tr, err := tx.Arm(logDir, "")
+	if err != nil {
+		t.Fatalf("Arm: %v", err)
+	}
+	runID := tr.RunID
+	if code := finishTail(0, &bytes.Buffer{}); code != 0 {
+		t.Fatalf("finishTail(0) = %d, want 0", code)
+	}
+	decision, _, err := tx.DecisionRecord(logDir, runID)
+	if err != nil || decision != tx.DecisionAccepted {
+		t.Errorf("decision = %q, %v, want accepted", decision, err)
+	}
+	raw, err := os.ReadFile(filepath.Join(logDir, "active"))
+	if err == nil && strings.TrimSpace(string(raw)) != "" {
+		t.Errorf("active = %q, want cleared", raw)
+	}
+	tr2, err := tx.Arm(logDir, "")
+	if err != nil {
+		t.Fatalf("second Arm: %v", err)
+	}
+	tr2.Release()
+}
+
+// TestFinishTailFailureRollsBack: a failed handler's run is rolled back
+// (abort decision, journal undone) instead of left pending.
+func TestFinishTailFailureRollsBack(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SPARK_RUN_ID", "")
+	logDir := tx.LogDirFor(home)
+	fixture := filepath.Join(home, "fixture-file")
+	if err := os.WriteFile(fixture, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr, err := tx.Arm(logDir, "")
+	if err != nil {
+		t.Fatalf("Arm: %v", err)
+	}
+	runID := tr.RunID
+	if err := tr.Journal("rm -f -- " + fixture); err != nil {
+		t.Fatalf("Journal: %v", err)
+	}
+	var serr bytes.Buffer
+	if code := finishTail(1, &serr); code != 1 {
+		t.Fatalf("finishTail(1) = %d, want 1", code)
+	}
+	decision, _, err := tx.DecisionRecord(logDir, runID)
+	if err != nil || decision != tx.DecisionAbort {
+		t.Errorf("decision = %q, want abort", decision)
+	}
+	if _, err := os.Stat(fixture); !os.IsNotExist(err) {
+		t.Error("fixture survived the failed run's rollback")
+	}
+}
+
 // TestNoStubbedCommands pins that every command in the dispatch table has
 // a real implementation: running one with no arguments must never report
 // the not-implemented diagnostic. Commands that validate before acting die

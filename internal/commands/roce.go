@@ -10,10 +10,15 @@
 // disable_ipv6 inverse and set 1 with a read-back verify.
 //
 // The multi-host wrapper (cmd_roce_ipv4_only's peer loop over peer_prepare
-// / peer_run, management-fabric target selection and the _run-command
-// fan-out) is NOT implemented in this slice: it needs the pair
-// orchestration seam, which is out of scope here. This file implements the
-// local apply only; orchestrating peers around it is follow-up work.
+// / peer_run, management-fabric target selection) is implemented by the
+// orchestrator below: peers are preflighted with their plan apply, the head
+// applies locally, then each peer applies locally (`-t`). The peer verbs
+// ride the staged-dgx peer transport (peerPrepareReal/peerRunBinary); the
+// remote verbs are the oracle's `_run-command provisional roce_ipv4_plan
+// apply` / `roce_ipv4_local apply` strings, which need the _run-command
+// shell-function delegation to execute on peers (that dispatcher is a
+// separate stub). Until it lands the fan-out fails closed on peers, but the
+// coordinator-side ordering, journaling and local apply match.
 //
 // Divergences from the oracle, deliberate and documented:
 //   - The policy-header check accepts both the oracle header
@@ -31,11 +36,11 @@
 //     full selector.
 //   - No policy-baseline (file_baseline) capture is performed; rollback
 //     relies on the transaction snapshot, like the other tune commands.
+//     Restore for purge/self --rollback is available via RoCEIPv4Restore.
 //
-// Wiring note: the dispatch case "roce-ipv4-only" is not yet bound to
-// RoCEIPv4Only (dispatch.go is out of scope for this slice); when bound,
-// dispatch accepts on 0 and rolls back on 1, so this function never calls
-// tx.Release.
+// Wiring note: the dispatch case "roce-ipv4-only" is bound to
+// RoCEIPv4Only; dispatch accepts on 0 and rolls back on 1, so this function
+// never calls tx.Release.
 package commands
 
 import (
@@ -54,17 +59,60 @@ import (
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
-// RoCEIPv4Only implements roce-ipv4-only (local apply): disable IPv6 on
-// the RoCE devices registered in ~/.spark-fabric.env.
+// Peer orchestration seams for roce-ipv4-only. Tests substitute fakes;
+// defaults ride the staged-dgx peer transport.
+var rocePeerNames = func() []string {
+	hostname, _ := os.Hostname()
+	return peerNames(hostsFile(), hostname, fabricLayout() == "direct")
+}
+
+var rocePeerPrepare = func(tr *tx.Tx, target string) (string, error) {
+	return peerPrepareReal(realRunner{}, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+}
+
+var rocePeerRunPlan = func(target, runID, base, dgxPath string) error {
+	code, err := peerRunBinary(target, runID, base, nil, io.Discard, io.Discard, dgxPath,
+		"_run-command", "provisional", "roce_ipv4_plan", "apply")
+	if err != nil || code != 0 {
+		return fmt.Errorf("commands: roce-ipv4-only: peer plan %s (exit %d): %w", target, code, err)
+	}
+	return nil
+}
+
+var rocePeerRunLocal = func(target, runID, base, dgxPath string) error {
+	code, err := peerRunBinaryTTY(target, runID, base, nil, io.Discard, io.Discard, dgxPath,
+		"_run-command", "provisional", "roce_ipv4_local", "apply")
+	if err != nil || code != 0 {
+		return fmt.Errorf("commands: roce-ipv4-only: peer apply %s (exit %d): %w", target, code, err)
+	}
+	return nil
+}
+
+// RoCEIPv4Only implements roce-ipv4-only: disable IPv6 on the RoCE devices
+// registered in ~/.spark-fabric.env, preflighting and applying every peer
+// around the head's local apply. It takes no arguments.
 //
 // Args: stdout and stderr receive the command's output.
 //
-// Returns: 0 on success; 1 after a die (root, head, tool, selector,
-// snapshot, journal, write, set, verify) or an operational failure. The
-// held transaction is left for the dispatch tail (accept on 0, rollback on
-// 1).
+// Returns: 0 on success; 1 after a die (usage, root, head, no peers, tool,
+// selector, snapshot, journal, write, set, verify) or an operational
+// failure. The held transaction is left for the dispatch tail (accept on 0,
+// rollback on 1).
 func RoCEIPv4Only(stdout, stderr io.Writer) int {
-	return roceIPv4Only(realRunner{}, stdout, stderr)
+	return roceIPv4Only(realRunner{}, nil, stdout, stderr)
+}
+
+// RoCEIPv4OnlyArgs implements roce-ipv4-only with explicit arguments:
+// any argument is the usage error, like the shell.
+func RoCEIPv4OnlyArgs(args []string, stdout, stderr io.Writer) int {
+	return roceIPv4Only(realRunner{}, args, stdout, stderr)
+}
+
+// RoCEIPv4Restore implements the roce-ipv4-only restore (purge /
+// self --rollback hook): set each device's recorded original value back
+// and remove the policy file.
+func RoCEIPv4Restore(stdout, stderr io.Writer) int {
+	return roceIPv4Restore(realRunner{}, stdout, stderr)
 }
 
 var (
@@ -415,7 +463,10 @@ func verifyRoCE(r runner, rows []sysctl.RoCEIPv4Row) error {
 	return nil
 }
 
-func roceIPv4Only(r runner, stdout, stderr io.Writer) int {
+func roceIPv4Only(r runner, args []string, stdout, stderr io.Writer) int {
+	if len(args) != 0 {
+		return requireFail(stderr, "usage: roce-ipv4-only")
+	}
 	if r.isRoot() {
 		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
 	}
@@ -434,6 +485,10 @@ func roceIPv4Only(r runner, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprint(stderr, serr)
 		}
 		return 1
+	}
+	peers := rocePeerNames()
+	if len(peers) == 0 {
+		return requireFail(stderr, "no registered peers")
 	}
 	management := stateGet("management_iface_" + hostnameOrEmpty())
 	if management == "" {
@@ -457,6 +512,49 @@ func roceIPv4Only(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "roce-ipv4-only: unexpected plan shape")
 		return 1
 	}
+	// Head preflight (the oracle's roce_ipv4_plan apply on the head), then
+	// peer prepare + peer plan for every peer before the head mutates.
+	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	var targets []string
+	peerPaths := map[string]string{}
+	for _, peer := range peers {
+		var target string
+		if fabricLayout() == "existing" || fabricLayout() == "direct" {
+			target = clusterControlHost(peer, fabricLayout())
+		} else {
+			target = stateGet("mtu_lan_" + peer)
+		}
+		if target == "" {
+			return requireFail(stderr, "missing management address for "+peer)
+		}
+		dgxPath, err := rocePeerPrepare(tr, target)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if err := rocePeerRunPlan(target, tr.RunID, base, dgxPath); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		targets = append(targets, target)
+		peerPaths[target] = dgxPath
+	}
+	if code := roceIPv4LocalApply(r, tr, rows, plan, stdout, stderr); code != 0 {
+		return code
+	}
+	// Peer applies run only after the head succeeded.
+	for _, target := range targets {
+		if err := rocePeerRunLocal(target, tr.RunID, base, peerPaths[target]); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	}
+	return 0
+}
+
+// roceIPv4LocalApply runs the head's local policy write + per-device set,
+// like the oracle's roce_ipv4_local apply.
+func roceIPv4LocalApply(r runner, tr *tx.Tx, rows []sysctl.RoCEIPv4Row, plan tune.Plan, stdout, stderr io.Writer) int {
 	write := plan.Writes[0]
 	confStat, err := r.statPath(sysctl.RoCEIPv4ConfPath, true)
 	if err != nil {
@@ -519,6 +617,98 @@ func roceIPv4Only(r runner, stdout, stderr io.Writer) int {
 		return 1
 	}
 	return 0
+}
+
+func roceIPv4Restore(r runner, stdout, stderr io.Writer) int {
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if err := roceIPv4RestoreWithTx(r, tr, stdout, stderr); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	return 0
+}
+
+// roceIPv4RestoreWithTx runs the restore under an armed transaction: it
+// sets every recorded device back to its original value (each step
+// journaled first) and removes the policy file, like the oracle's
+// roce_ipv4_local restore. Purge and self --rollback call it.
+func roceIPv4RestoreWithTx(r runner, tr *tx.Tx, stdout, stderr io.Writer) error {
+	si, err := r.statPath(sysctl.RoCEIPv4ConfPath, true)
+	if err != nil {
+		return err
+	}
+	if si.kind == "absent" {
+		return nil
+	}
+	raw, err := r.readPath(sysctl.RoCEIPv4ConfPath, true)
+	if err != nil {
+		return fmt.Errorf("tune: roce-ipv4-only: read policy %s: %w", sysctl.RoCEIPv4ConfPath, err)
+	}
+	prior, err := parseRoCEPolicy(sysctl.RoCEIPv4ConfPath, raw)
+	if err != nil {
+		return err
+	}
+	// A policy with no devices cannot verify; the oracle fails the plan.
+	if len(prior) == 0 {
+		return fmt.Errorf("tune: roce-ipv4-only: A recorded RoCE device is missing")
+	}
+	if _, err := snapshotAndJournal(r, tr, sysctl.RoCEIPv4ConfPath, true); err != nil {
+		return err
+	}
+	names := make([]string, 0, len(prior))
+	for name := range prior {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	host, _ := os.Hostname()
+	w := &printer{w: stdout}
+	for _, name := range names {
+		meta := prior[name]
+		current, err := readDisableIPv6(r, name)
+		if err != nil {
+			return err
+		}
+		addr, err := r.readPath("/sys/class/net/"+name+"/address", false)
+		if err != nil || strings.TrimSpace(string(addr)) != meta.mac {
+			return fmt.Errorf("tune: roce-ipv4-only: RoCE interface identity or IPv6 state changed: %s", name)
+		}
+		if current != meta.original {
+			key := "net/ipv6/conf/" + name + "/disable_ipv6"
+			if err := tr.Journal(fmt.Sprintf("sudo sysctl -q -w %s=%s", key, current)); err != nil {
+				return err
+			}
+			if _, serr, code, err := r.localRun("sudo", []string{"sysctl", "-q", "-w", key + "=" + meta.original}, nil, nil); err != nil || code != 0 {
+				if serr != "" {
+					return fmt.Errorf("tune: roce-ipv4-only: restore %s: %s", name, strings.TrimRight(serr, "\n"))
+				}
+				return fmt.Errorf("tune: roce-ipv4-only: restore %s: exit %d", name, code)
+			}
+			got, _, code, err := r.localRun("sysctl", []string{"-n", key}, nil, nil)
+			if err != nil || code != 0 || strings.TrimSpace(got) != meta.original {
+				return fmt.Errorf("tune: roce-ipv4-only: verify %s failed", key)
+			}
+		}
+		w.Printf("%s %s disable_ipv6=%s\n", host, name, meta.original)
+	}
+	if _, serr, code, err := r.localRun("sudo", []string{"rm", "--", sysctl.RoCEIPv4ConfPath}, nil, nil); err != nil || code != 0 {
+		if serr != "" {
+			return fmt.Errorf("tune: roce-ipv4-only: remove policy: %s", strings.TrimRight(serr, "\n"))
+		}
+		return fmt.Errorf("tune: roce-ipv4-only: remove policy: exit %d", code)
+	}
+	return nil
+}
+
+func readDisableIPv6(r runner, name string) (string, error) {
+	raw, err := r.readPath("/proc/sys/net/ipv6/conf/"+name+"/disable_ipv6", false)
+	if err != nil {
+		return "", fmt.Errorf("tune: roce-ipv4-only: RoCE interface identity or IPv6 state changed: %s", name)
+	}
+	return strings.TrimSpace(string(raw)), nil
 }
 
 // hostnameOrEmpty returns the local hostname ("" when unavailable).

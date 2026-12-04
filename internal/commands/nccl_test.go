@@ -6,12 +6,14 @@ package commands
 import (
 	"bytes"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/beardedeagle/dgx/internal/nccl"
 	"github.com/beardedeagle/dgx/internal/state"
+	"github.com/beardedeagle/dgx/internal/tx"
 )
 
 const ncclHex32 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -49,7 +51,24 @@ func ncclFake() *fakeRunner {
 		case "nproc":
 			return "2\n", "", 0, nil
 		case "git":
-			return "abc123\trefs/tags/v1\n", "", 0, nil
+			if len(args) >= 2 && args[0] == "-C" && args[2] == "rev-parse" {
+				return "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n", "", 0, nil
+			}
+			if len(args) >= 1 && args[0] == "ls-remote" {
+				return "abc123\trefs/tags/v1\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		case "timeout":
+			for i, a := range args {
+				if a == "-b" && i+1 < len(args) && args[i+1] == "1M" {
+					return ncclCapture(1048576, 268435456, "20"), "", 0, nil
+				}
+			}
+			return ncclCapture(134217728, 2147483648, "20"), "", 0, nil
+		case "sudo":
+			return "", "", 0, nil
+		case "make":
+			return "", "", 0, nil
 		default:
 			return "", "", 0, nil
 		}
@@ -60,6 +79,11 @@ func ncclFake() *fakeRunner {
 // runBuildNCCL runs buildNCCL with an isolated HOME.
 func runBuildNCCL(t *testing.T, f *fakeRunner, args ...string) (code int, out, serr string) {
 	t.Helper()
+	t.Cleanup(func() {
+		if held := tx.HeldTx(); held != nil {
+			held.Release()
+		}
+	})
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("SPARK_RUN_ID", "")
@@ -67,6 +91,11 @@ func runBuildNCCL(t *testing.T, f *fakeRunner, args ...string) (code int, out, s
 	t.Setenv("SPARK_NCCL_TESTS_REF", "v1")
 	var oBuf, eBuf bytes.Buffer
 	code = buildNCCL(f, args, &oBuf, &eBuf)
+	defer func() {
+		if held := tx.HeldTx(); held != nil {
+			held.Release()
+		}
+	}()
 	return code, oBuf.String(), eBuf.String()
 }
 
@@ -78,6 +107,9 @@ func runBenchNCCL(t *testing.T, f *fakeRunner, command string, args ...string) (
 	t.Setenv("SPARK_RUN_ID", "")
 	var oBuf, eBuf bytes.Buffer
 	code = benchNCCL(f, command, args, &oBuf, &eBuf)
+	if held := tx.HeldTx(); held != nil {
+		held.Release()
+	}
 	return code, oBuf.String(), eBuf.String()
 }
 
@@ -88,6 +120,9 @@ func runCleanNCCL(t *testing.T, f *fakeRunner, args ...string) (code int, out, s
 	t.Setenv("HOME", home)
 	var oBuf, eBuf bytes.Buffer
 	code = cleanNCCL(f, args, &oBuf, &eBuf)
+	if held := tx.HeldTx(); held != nil {
+		held.Release()
+	}
 	return code, oBuf.String(), eBuf.String()
 }
 
@@ -693,8 +728,8 @@ func TestTrialArgv(t *testing.T) {
 	if LibPathEnv("/h/lib", "") != "/h/lib" || LibPathEnv("/h/lib", "/usr") != "/h/lib:/usr" {
 		t.Error("lib path registration wrong")
 	}
-	env := TrialEnv("", "", "default", "default", "", nil)
-	if len(env) != 1 || env[0] != "NCCL_DEBUG=WARN" {
+	env := TrialEnv("", "", "default", "default", nil)
+	if len(env) != 0 {
 		t.Errorf("empty env = %v", env)
 	}
 }
@@ -847,11 +882,11 @@ func TestStateShapes(t *testing.T) {
 		len(updates) != 6 || updates[5] != (StateUpdate{"nccl_active_digest", "d"}) {
 		t.Errorf("verified legacy = %+v", updates)
 	}
-	updates = BusbwUpdate("20", "1", true)
+	updates = BusbwUpdate("20", "1", true, "")
 	if len(updates) != 1 || updates[0].Key != "nccl_busbw_merged" {
 		t.Errorf("busbw merged = %+v", updates)
 	}
-	updates = BusbwUpdate("20", "0", false)
+	updates = BusbwUpdate("20", "0", false, "")
 	if len(updates) != 2 || updates[0].Key != "nccl_busbw_control" || updates[1].Value != "" {
 		t.Errorf("busbw control = %+v", updates)
 	}
@@ -954,8 +989,8 @@ func TestBuildNCCLCommand(t *testing.T) {
 	if !strings.Contains(out, "Building NCCL v1 for GB10 (sm_121) and nccl-tests v1") {
 		t.Errorf("banner missing: %q", out)
 	}
-	if !strings.Contains(out, "NCCL build plan ready (refs v1/v1)") {
-		t.Errorf("ready line missing: %q", out)
+	if !strings.Contains(out, "staged and verified") {
+		t.Errorf("staged line missing: %q", out)
 	}
 	// Usage failure: no probe work, die text exact.
 	f := ncclFake()
@@ -1050,4 +1085,350 @@ func TestCleanNCCLCommand(t *testing.T) {
 	if code != 1 || eBuf.String() != "Error: run clean-nccl on the paired head\n" {
 		t.Errorf("head = %d %q", code, eBuf.String())
 	}
+}
+
+// High-signal execution tests for N1–N7 (fakeRunner only, no live builds).
+
+func TestTrialArgvDebugOnce(t *testing.T) {
+	flags, _ := ParseNCCLBenchArgs("test-nccl", nil)
+	args, err := TrialArgv(TrialInput{
+		Hosts: "h1,h2", RankCount: 2, Iface: "cx0", Merge: "1", Proto: "default", Algo: "default",
+		RankCmd: []string{"env"}, Executable: "/x/all_reduce_perf", LibDir: "/h/lib", Config: flags,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, a := range args {
+		if a == "NCCL_DEBUG=WARN" {
+			count++
+		}
+		if len(a) >= 11 && a[:11] == "NCCL_DEBUG=" {
+			count++
+			// The above counts the exact string twice; correct below.
+			count-- // undo double count for the exact check, count the prefix
+		}
+	}
+	// Count occurrences of the exact argv word.
+	count = 0
+	for _, a := range args {
+		if a == "NCCL_DEBUG=WARN" {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Errorf("NCCL_DEBUG count = %d, want 1; argv=%q", count, args)
+	}
+	// Order: NCCL_DEBUG sits before assignments (LD_LIBRARY_PATH).
+	joined := ""
+	for _, a := range args {
+		joined += a + " "
+	}
+	if !strings.Contains(joined, "NCCL_DEBUG=WARN LD_LIBRARY_PATH=") {
+		t.Errorf("debug should precede assignments: %q", joined)
+	}
+}
+
+func TestTuneSeedSweepIsValidation(t *testing.T) {
+	f, err := ParseNCCLBenchArgs("tune-nccl", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.SeedFrom != "128M" || f.SeedTo != "2G" || f.SeedStartSize != 134217728 || f.SeedEndSize != 2147483648 {
+		t.Errorf("seed sweep = %s..%s %d..%d, want 128M..2G", f.SeedFrom, f.SeedTo, f.SeedStartSize, f.SeedEndSize)
+	}
+	if f.From != "1M" || f.To != "256M" {
+		t.Errorf("candidate sweep = %s..%s, want 1M..256M", f.From, f.To)
+	}
+}
+
+func TestBusbwActiveMedian(t *testing.T) {
+	updates := BusbwUpdate("20.6", "1", true, "20")
+	if len(updates) != 2 || updates[0].Key != "nccl_busbw_merged" || updates[0].Value != "20.6" || updates[1].Key != "nccl_busbw_control" || updates[1].Value != "20" {
+		t.Errorf("active median = %+v", updates)
+	}
+	updates = BusbwUpdate("20", "1", true, "")
+	if len(updates) != 1 {
+		t.Errorf("active seed should be single: %+v", updates)
+	}
+	updates = BusbwUpdate("20.6", "1", false, "20")
+	if len(updates) != 2 || updates[1].Value != "" {
+		t.Errorf("candidate should clear opposite: %+v", updates)
+	}
+}
+
+func TestLegacyGuardStates(t *testing.T) {
+	// Oracle allows when (verified==legacy or merge in {retained,rejected}) and verify ok.
+	cases := []struct {
+		verified, merge string
+		ok              bool
+		want            bool // guard fires
+	}{
+		{"legacy", "retained", true, false},
+		{"legacy", "rejected", true, false},
+		{"legacy", "", true, false},        // verified alone suffices
+		{"other", "retained", true, false}, // merge alone suffices
+		{"other", "", true, true},          // neither suffices
+		{"other", "bogus", true, true},
+		{"legacy", "retained", false, true}, // verify fails always fires
+		{"legacy", "rejected", false, true},
+		{"other", "retained", false, true},
+	}
+	for _, tc := range cases {
+		msg := LegacyPreservationGuard("legacy", ncclHex32, tc.verified, tc.merge, tc.ok)
+		if (msg != "") != tc.want {
+			t.Errorf("verified=%q merge=%q ok=%v guard=%q wantFire=%v", tc.verified, tc.merge, tc.ok, msg, tc.want)
+		}
+	}
+	// Non-legacy active or no candidate never fires.
+	if LegacyPreservationGuard("managed", ncclHex32, "other", "", false) != "" {
+		t.Error("non-legacy active should not fire")
+	}
+	if LegacyPreservationGuard("legacy", "", "other", "", false) != "" {
+		t.Error("no candidate should not fire")
+	}
+}
+
+func TestCompareScoresRoundingAndFormat(t *testing.T) {
+	// 20 vs 20.535: delta = 2.675% -> half-even to 2.68% (float 2.67 is wrong).
+	_, _, promoted, delta, err := CompareScores("20 20 20", "20.535 20.535 20.535", 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = promoted
+	if delta != "+2.68%" {
+		t.Errorf("delta = %q, want +2.68%%", delta)
+	}
+	// Format keeps source scale: median of 20.0 stays 20.0, not 20.
+	med, err := MedianBandwidth("20.0 20.0 20.0")
+	if err != nil || med != "20.0" {
+		t.Errorf("median format = %q,%v want 20.0", med, err)
+	}
+	med, err = MedianBandwidth("20 20.2")
+	if err != nil || med != "20.1" {
+		t.Errorf("even median = %q,%v", med, err)
+	}
+	med, err = MedianBandwidth("20.0 20.0")
+	if err != nil || med != "20.0" {
+		t.Errorf("even 20.0 median = %q,%v", med, err)
+	}
+}
+
+func TestRouteMixedAndFullMesh(t *testing.T) {
+	// Mixed rails: one /24, rest /30 should still be 30 (preferred wins when within bounds).
+	mixed := "10.1.0.1/24 10.0.0.5/30\n10.1.0.2/24 10.0.0.9/30\n10.0.0.6/30 10.0.0.10/30"
+	// Use nccl.SelectRoute via PlanSelectRoute.
+	got, err := PlanSelectRoute(mixed)
+	if err != nil || got != "30" {
+		t.Errorf("mixed = %q,%v want 30", got, err)
+	}
+	// Two ranks need no routing.
+	got, err = PlanSelectRoute("10.0.1.1/24 10.0.2.1/24\n10.0.1.2/24 10.0.2.2/24")
+	if err != nil || got != "off" {
+		t.Errorf("two ranks = %q,%v", got, err)
+	}
+	// Full mesh where every rank touches every rail is off (via nccl).
+	full := "10.0.1.1/24 10.0.2.1/24\n10.0.1.2/24 10.0.2.2/24\n10.0.1.3/24 10.0.2.3/24"
+	got, err = PlanSelectRoute(full)
+	if err != nil || got != "off" {
+		t.Errorf("full mesh = %q,%v want off", got, err)
+	}
+	// Incomplete inventory (single rank) is an error.
+	if _, err := PlanSelectRoute("10.0.1.1/24"); err == nil {
+		t.Error("single rank should error")
+	}
+}
+
+func TestRankCIDRsRejectShortOverlong(t *testing.T) {
+	ibdev := "mlx5_0 port 1 ==> ens1 (Up)\nmlx5_1 port 1 ==> ens2 (Up)\n"
+	good := map[string]string{
+		"ens1": "2: ens1 inet 10.0.1.1/24 brd 10.0.1.255 scope global ens1\n",
+		"ens2": "2: ens2 inet 10.0.2.1/24 brd 10.0.2.255 scope global ens2\n",
+	}
+	if _, err := PlanRankCIDRs(ibdev, good); err != nil {
+		t.Fatalf("good = %v", err)
+	}
+	// Short: second iface has no address (empty output -> awk gives empty -> invalid).
+	short := map[string]string{
+		"ens1": "2: ens1 inet 10.0.1.1/24 brd 10.0.1.255 scope global ens1\n",
+		"ens2": "",
+	}
+	if _, err := PlanRankCIDRs(ibdev, short); err == nil {
+		t.Error("short row accepted")
+	}
+	// Overlong: one iface has two addresses (awk joins with newline -> invalid pattern).
+	over := map[string]string{
+		"ens1": "2: ens1 inet 10.0.1.1/24 brd 10.0.1.255 scope global ens1\n3: ens1 inet 10.0.9.1/24 brd 10.0.9.255 scope global ens1\n",
+		"ens2": "2: ens2 inet 10.0.2.1/24 brd 10.0.2.255 scope global ens2\n",
+	}
+	if _, err := PlanRankCIDRs(ibdev, over); err == nil {
+		t.Error("overlong row accepted")
+	}
+	// Missing iface output is an error, not a partial row.
+	if _, err := PlanRankCIDRs(ibdev, map[string]string{"ens1": good["ens1"]}); err == nil {
+		t.Error("missing iface accepted")
+	}
+}
+
+func TestBuildExecutionArgv(t *testing.T) {
+	f := ncclFake()
+	code, _, _ := runBuildNCCL(t, f, "--no-test")
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	// sudo apt-get update + install
+	sudos := f.callsTo("sudo")
+	if len(sudos) < 2 {
+		t.Fatalf("sudo calls = %d, want >=2 (update+install)", len(sudos))
+	}
+	foundInstall := false
+	for _, c := range sudos {
+		joined := strings.Join(c.Args, " ")
+		if strings.Contains(joined, "install") && strings.Contains(joined, "build-essential") {
+			foundInstall = true
+		}
+	}
+	if !foundInstall {
+		t.Errorf("sudo install not found: %v", sudos)
+	}
+	// git clone twice (nccl + tests)
+	gits := f.callsTo("git")
+	cloneCount := 0
+	for _, c := range gits {
+		if len(c.Args) > 0 && c.Args[0] == "clone" {
+			cloneCount++
+			if !strings.Contains(strings.Join(c.Args, " "), "--branch") {
+				t.Errorf("clone missing branch: %v", c.Args)
+			}
+		}
+	}
+	if cloneCount != 2 {
+		t.Errorf("clone count = %d want 2", cloneCount)
+	}
+	// make twice
+	makes := f.callsTo("make")
+	if len(makes) != 2 {
+		t.Errorf("make count = %d want 2", len(makes))
+	} else {
+		for _, c := range makes {
+			joined := strings.Join(c.Args, " ")
+			if !strings.Contains(joined, "src.build") && !strings.Contains(joined, "MPI=1") {
+				t.Errorf("make argv missing expected: %v", c.Args)
+			}
+		}
+	}
+}
+
+func TestBenchExecutionArgv(t *testing.T) {
+	f := ncclFake()
+	code, out, _ := runBenchNCCL(t, f, "test-nccl", "--trials", "1")
+	if code != 0 {
+		t.Fatalf("code=%d out=%q", code, out)
+	}
+	timeouts := f.callsTo("timeout")
+	if len(timeouts) == 0 {
+		t.Fatal("no timeout/mpirun calls")
+	}
+	for _, c := range timeouts {
+		joined := strings.Join(c.Args, " ")
+		if !strings.Contains(joined, "mpirun") || !strings.Contains(joined, "--host") || !strings.Contains(joined, "-np") {
+			t.Errorf("timeout argv not mpirun: %v", c.Args)
+		}
+		if !strings.Contains(joined, "all_reduce_perf") {
+			t.Errorf("missing all_reduce_perf: %v", c.Args)
+		}
+		// NCCL_DEBUG appears exactly once in the argv.
+		count := 0
+		for _, a := range c.Args {
+			if a == "NCCL_DEBUG=WARN" {
+				count++
+			}
+		}
+		if count != 1 {
+			t.Errorf("NCCL_DEBUG count in argv = %d want 1: %v", count, c.Args)
+		}
+	}
+}
+
+func TestCleanPruneExecution(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SPARK_RUN_ID", "")
+	t.Cleanup(func() {
+		if held := tx.HeldTx(); held != nil {
+			held.Release()
+		}
+	})
+	// Seed an orphan build and terminal detail/run logs.
+	// Create a fake managed build directory with a manifest.
+	buildID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	root := filepath.Join(home, ".local/share/spark-pair-nccl/builds", buildID)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".spark-owner"), []byte("dgx-nccl-v1 "+buildID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manifest := `{"version":1,"id":"` + buildID + `","refs":["v1","v1"],"commits":["` + strings.Repeat("a", 40) + `","` + strings.Repeat("a", 40) + `"],"digest":"` + strings.Repeat("b", 64) + `","tree":"` + strings.Repeat("c", 64) + `"}`
+	if err := os.WriteFile(filepath.Join(root, ".spark-manifest"), []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Seed state with active legacy and candidate = orphan.
+	statePath := filepath.Join(home, ".spark-pair-state")
+	if err := os.WriteFile(statePath, []byte("nccl_candidate_build="+buildID+"\nnccl_candidate_digest="+strings.Repeat("b", 64)+"\nnccl_candidate_ref=v1\nnccl_candidate_tests_ref=v1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Ensure an accepted build exists so the legacy guard allows pruning.
+	if err := os.WriteFile(statePath, []byte("nccl_verified_build=legacy\nnccl_verified_digest="+strings.Repeat("b", 64)+"\nnccl_merge_nics=retained\nnccl_candidate_build="+buildID+"\nnccl_candidate_digest="+strings.Repeat("b", 64)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeRunner{reads: map[string][]byte{}}
+	var oBuf, eBuf bytes.Buffer
+	code := cleanNCCL(f, nil, &oBuf, &eBuf)
+	if held := tx.HeldTx(); held != nil {
+		held.Release()
+	}
+	if code != 0 {
+		t.Fatalf("prune code=%d out=%q serr=%q", code, oBuf.String(), eBuf.String())
+	}
+	if _, err := os.Stat(root); !os.IsNotExist(err) {
+		t.Errorf("orphan build still exists after prune")
+	}
+	// Preview should not delete.
+	root2 := filepath.Join(home, ".local/share/spark-pair-nccl/builds", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+	_ = os.MkdirAll(root2, 0o700)
+	_ = os.WriteFile(filepath.Join(root2, ".spark-manifest"), []byte(manifest), 0o644)
+	_ = os.WriteFile(filepath.Join(root2, ".spark-owner"), []byte("dgx-nccl-v1 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600)
+	// Seed candidate to root2 for preview check.
+	_ = os.WriteFile(statePath, []byte("nccl_verified_build=legacy\nnccl_verified_digest="+strings.Repeat("b", 64)+"\nnccl_merge_nics=retained\nnccl_candidate_build=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600)
+	oBuf.Reset()
+	eBuf.Reset()
+	code = cleanNCCL(f, []string{"--dry-run"}, &oBuf, &eBuf)
+	if held := tx.HeldTx(); held != nil {
+		held.Release()
+	}
+	if code != 0 {
+		t.Fatalf("preview code=%d out=%q serr=%q", code, oBuf.String(), eBuf.String())
+	}
+	if _, err := os.Stat(root2); err != nil {
+		t.Errorf("preview removed build")
+	}
+	// Non-terminal run blocks prune.
+	logDir := tx.LogDirFor(home)
+	_ = os.MkdirAll(logDir, 0o700)
+	runID := "cccccccccccccccccccccccccccccccc"
+	_ = os.WriteFile(filepath.Join(logDir, "decision-"+runID), []byte(runID+" pending\n"), 0o600)
+	_ = os.MkdirAll(filepath.Join(logDir, "run-"+runID), 0o700)
+	f2 := &fakeRunner{reads: map[string][]byte{}}
+	oBuf.Reset()
+	eBuf.Reset()
+	code = cleanNCCL(f2, nil, &oBuf, &eBuf)
+	serr := eBuf.String()
+	if held := tx.HeldTx(); held != nil {
+		held.Release()
+	}
+	if code == 0 {
+		t.Errorf("non-terminal prune should fail, out=%q serr=%q", oBuf.String(), serr)
+	}
+	_ = os.Remove(filepath.Join(logDir, "decision-"+runID))
 }

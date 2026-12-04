@@ -1,0 +1,268 @@
+package fabric
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+type ipNIC2 struct {
+	Ifname   string `json:"ifname"`
+	AddrInfo []struct {
+		Local     string `json:"local"`
+		Prefixlen int    `json:"prefixlen"`
+		Scope     string `json:"scope"`
+	} `json:"addr_info"`
+}
+
+// PlanExistingFabric validates the existing-fabric inventories for roster
+// in directory, writes the per-node hosts/aliases and NCCL data, and
+// returns the control interface name.
+func PlanExistingFabric(directory, roster string) (string, error) {
+	type node struct {
+		name      string
+		rank      int
+		control   string
+		controlIP netip.Addr
+		hcas      map[string]string
+		fabric    map[netip.Prefix]netip.Addr
+	}
+	var nodes []node
+	seenAddr := make(map[netip.Addr]bool)
+	var coordinator netip.Addr
+	var first node
+	for i, entry := range strings.Fields(roster) {
+		name, rankStr, ok := strings.Cut(entry, "=")
+		if !ok {
+			return "", fmt.Errorf("fabric: existing plan: invalid roster")
+		}
+		rank := 0
+		if _, err := fmt.Sscanf(rankStr, "%d", &rank); err != nil {
+			return "", fmt.Errorf("fabric: existing plan: invalid roster")
+		}
+		raw, err := os.ReadFile(filepath.Join(directory, fmt.Sprintf("inventory-%d", rank)))
+		if err != nil {
+			return "", err
+		}
+		sc := bufio.NewScanner(bytes.NewReader(raw))
+		if !sc.Scan() {
+			return "", fmt.Errorf("fabric: existing plan: missing ssh connection")
+		}
+		connLine := strings.TrimSpace(sc.Text())
+		var mgmt netip.Addr
+		if i == 0 {
+			fields := strings.Fields(connLine)
+			if len(fields) != 1 {
+				return "", fmt.Errorf("fabric: existing plan: invalid coordinator")
+			}
+			addr, err := netip.ParseAddr(fields[0])
+			if err != nil {
+				return "", fmt.Errorf("fabric: existing plan: invalid management")
+			}
+			coordinator = addr
+			mgmt = addr
+		} else {
+			fields := strings.Fields(connLine)
+			if len(fields) != 4 {
+				return "", fmt.Errorf("fabric: existing plan: %s: invalid connection", name)
+			}
+			if fields[0] != coordinator.String() || fields[3] != "22" {
+				return "", fmt.Errorf("fabric: existing plan: %s: expected wired source", name)
+			}
+			addr, err := netip.ParseAddr(fields[2])
+			if err != nil {
+				return "", fmt.Errorf("fabric: existing plan: %s: invalid dst", name)
+			}
+			mgmt = addr
+		}
+		if !sc.Scan() {
+			return "", fmt.Errorf("fabric: existing plan: %s: missing hcas", name)
+		}
+		hcas := make(map[string]string)
+		for _, tok := range strings.Fields(sc.Text()) {
+			hca, iface, ok := strings.Cut(tok, "=")
+			if !ok {
+				return "", fmt.Errorf("fabric: existing plan: %s: invalid hcas", name)
+			}
+			hcas[hca] = iface
+		}
+		if len(hcas) == 0 {
+			return "", fmt.Errorf("fabric: existing plan: %s: invalid RoCE inventory", name)
+		}
+		for hca, iface := range hcas {
+			if !regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`).MatchString(hca) || !reIfaceName.MatchString(iface) {
+				return "", fmt.Errorf("fabric: existing plan: %s: invalid name", name)
+			}
+		}
+		var jsonBuf bytes.Buffer
+		for sc.Scan() {
+			jsonBuf.WriteString(sc.Text())
+			jsonBuf.WriteByte('\n')
+		}
+		var nics []ipNIC2
+		if err := json.Unmarshal(jsonBuf.Bytes(), &nics); err != nil {
+			return "", fmt.Errorf("fabric: existing plan: %s: invalid ip json", name)
+		}
+		interfaces := make(map[string][]netip.Prefix)
+		for _, nic := range nics {
+			for _, a := range nic.AddrInfo {
+				if a.Scope != "global" {
+					continue
+				}
+				addr, err := netip.ParseAddr(a.Local)
+				if err != nil {
+					continue
+				}
+				interfaces[nic.Ifname] = append(interfaces[nic.Ifname], netip.PrefixFrom(addr, a.Prefixlen).Masked())
+			}
+		}
+		var controlIface string
+		var controlPref netip.Prefix
+		for iface, prefs := range interfaces {
+			for _, p := range prefs {
+				if p.Addr() == mgmt {
+					controlIface = iface
+					controlPref = p
+				}
+			}
+		}
+		if controlIface == "" {
+			return "", fmt.Errorf("fabric: existing plan: %s: management not separate", name)
+		}
+		for _, iface := range hcas {
+			if iface == controlIface {
+				return "", fmt.Errorf("fabric: existing plan: %s: management must be separate", name)
+			}
+		}
+		fabricMap := make(map[netip.Prefix]netip.Addr)
+		for _, iface := range hcas {
+			prefs := interfaces[iface]
+			if len(prefs) != 1 {
+				return "", fmt.Errorf("fabric: existing plan: %s: ambiguous fabric", name)
+			}
+			p := prefs[0]
+			if _, ok := fabricMap[p]; ok {
+				return "", fmt.Errorf("fabric: existing plan: %s: overlapping fabric", name)
+			}
+			if p.Overlaps(controlPref) || controlPref.Overlaps(p) {
+				return "", fmt.Errorf("fabric: existing plan: %s: overlapping fabric", name)
+			}
+			fabricMap[p] = p.Addr()
+		}
+		for _, addr := range append([]netip.Addr{mgmt}, func() []netip.Addr {
+			var v []netip.Addr
+			for _, a := range fabricMap {
+				v = append(v, a)
+			}
+			return v
+		}()...) {
+			if seenAddr[addr] {
+				return "", fmt.Errorf("fabric: existing plan: %s: duplicate address %s", name, addr)
+			}
+			seenAddr[addr] = true
+		}
+		nd := node{name: name, rank: rank, control: controlIface, controlIP: mgmt, hcas: hcas, fabric: fabricMap}
+		nodes = append(nodes, nd)
+		if i == 0 {
+			first = nd
+		}
+	}
+	for _, nd := range nodes[1:] {
+		if nd.control != first.control {
+			return "", fmt.Errorf("fabric: existing plan: %s: management interface mismatch", nd.name)
+		}
+		if len(nd.hcas) != len(first.hcas) {
+			return "", fmt.Errorf("fabric: existing plan: %s: hcas mismatch", nd.name)
+		}
+		for k, v := range first.hcas {
+			if nd.hcas[k] != v {
+				return "", fmt.Errorf("fabric: existing plan: %s: hcas mismatch", nd.name)
+			}
+		}
+	}
+	for i := 0; i < len(nodes); i++ {
+		for j := i + 1; j < len(nodes); j++ {
+			common := 0
+			for sn := range nodes[i].fabric {
+				if _, ok := nodes[j].fabric[sn]; ok {
+					common++
+				}
+			}
+			if common < 1 || common > 4 {
+				return "", fmt.Errorf("fabric: existing plan: %s and %s need shared subnets", nodes[i].name, nodes[j].name)
+			}
+		}
+	}
+	var ncclLines []string
+	for _, nd := range nodes {
+		var hosts []string
+		hosts = append(hosts, "# spark-pair-begin")
+		for _, peer := range nodes {
+			hosts = append(hosts, fmt.Sprintf("%s %s-mgmt", peer.controlIP.String(), peer.name))
+			if peer.name != nd.name {
+				var shared []netip.Prefix
+				for sn := range nd.fabric {
+					if _, ok := peer.fabric[sn]; ok {
+						shared = append(shared, sn)
+					}
+				}
+				sort.Slice(shared, func(a, b int) bool { return shared[a].Addr().Compare(shared[b].Addr()) < 0 })
+				for idx, sn := range shared {
+					hosts = append(hosts, fmt.Sprintf("%s %s-cx%d", peer.fabric[sn].String(), peer.name, idx))
+				}
+			}
+		}
+		hosts = append(hosts, "# spark-pair-end")
+		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("existing-hosts-%d", nd.rank)), []byte(strings.Join(hosts, "\n")+"\n"), 0o600); err != nil {
+			return "", err
+		}
+		var aliases []string
+		aliases = append(aliases, nd.name+"-mgmt", nd.controlIP.String())
+		var fabricIPs []netip.Addr
+		for _, ip := range nd.fabric {
+			fabricIPs = append(fabricIPs, ip)
+		}
+		sort.Slice(fabricIPs, func(a, b int) bool { return fabricIPs[a].Compare(fabricIPs[b]) < 0 })
+		for _, ip := range fabricIPs {
+			aliases = append(aliases, ip.String())
+		}
+		maxLanes := 0
+		for _, peer := range nodes {
+			if peer.name == nd.name {
+				continue
+			}
+			cnt := 0
+			for sn := range nd.fabric {
+				if _, ok := peer.fabric[sn]; ok {
+					cnt++
+				}
+			}
+			if cnt > maxLanes {
+				maxLanes = cnt
+			}
+		}
+		for i := 0; i < maxLanes; i++ {
+			aliases = append(aliases, fmt.Sprintf("%s-cx%d", nd.name, i))
+		}
+		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("existing-aliases-%d", nd.rank)), []byte(strings.Join(aliases, ",")+"\n"), 0o600); err != nil {
+			return "", err
+		}
+		var cidrs []string
+		for sn, ip := range nd.fabric {
+			cidrs = append(cidrs, fmt.Sprintf("%s/%d", ip.String(), sn.Bits()))
+		}
+		sort.Strings(cidrs)
+		ncclLines = append(ncclLines, strings.Join(cidrs, " "))
+	}
+	if err := os.WriteFile(filepath.Join(directory, "nccl-cidrs"), []byte(strings.Join(ncclLines, "\n")+"\n"), 0o600); err != nil {
+		return "", err
+	}
+	return first.control, nil
+}

@@ -114,8 +114,8 @@ func TestMACArgGrid(t *testing.T) {
 		f := &fakeRunner{look: map[string]bool{}}
 		var out, serr bytes.Buffer
 		code := mac(f, ws, argv, &out, &serr)
-		if code != 1 {
-			t.Errorf("%q: code %d, want 1 (stderr %q)", argv, code, serr.String())
+		if code != 2 {
+			t.Errorf("%q: code %d, want 2 (stderr %q)", argv, code, serr.String())
 		}
 	}
 	// Successful parses run operation paths; on a bare temp workspace the
@@ -149,7 +149,7 @@ func TestMACSSHShapes(t *testing.T) {
 	if got := masterExitArgs("spark-1", "master"); !reflect.DeepEqual(got, want) {
 		t.Errorf("exit argv\n got: %q\n want: %q", got, want)
 	}
-	if got := stopRemote("vllm"); got != `exec dgx vllm-down` {
+	if got := stopRemote("vllm"); got != `exec $HOME/.local/bin/dgx vllm-down` {
 		t.Errorf("stop = %q", got)
 	}
 	argv := deployArgv("tok", "vllm", "m", nil, serving.MacArgs{ServerConfig: "/c.yaml", APIName: "alias", APIRoot: "/api", RemotePort: 8001})
@@ -164,7 +164,7 @@ func TestMACSSHShapes(t *testing.T) {
 		t.Errorf("remote = %q", remote)
 	}
 	remote = deployRemote(argv, "", "")
-	if remote != `exec dgx `+shellJoinWords(argv) {
+	if remote != `exec $HOME/.local/bin/dgx `+shellJoinWords(argv) {
 		t.Errorf("remote no-certs = %q", remote)
 	}
 	t.Setenv("SPARK_MAC_API_KEY", "secret")
@@ -384,19 +384,19 @@ func TestMeasureAndWorkload(t *testing.T) {
 }
 
 func TestParseCandidates(t *testing.T) {
-	if _, err := parseCandidates("vllm", `{"a": {}, "b": {}}`); err != nil {
+	if _, _, err := parseCandidates("vllm", `{"a": {}, "b": {}}`); err != nil {
 		t.Errorf("good: %v", err)
 	}
-	if _, err := parseCandidates("vllm", `{"a": {}}`); err == nil || err.Error() != "supply at least two named candidate configurations" {
+	if _, _, err := parseCandidates("vllm", `{"a": {}}`); err == nil || err.Error() != "supply at least two named candidate configurations" {
 		t.Errorf("single: %v", err)
 	}
-	if _, err := parseCandidates("vllm", `{"a": {}, "bad label!": {}}`); err == nil {
+	if _, _, err := parseCandidates("vllm", `{"a": {}, "bad label!": {}}`); err == nil {
 		t.Error("bad label accepted")
 	}
-	if _, err := parseCandidates("vllm", `{"a": {"nope": 1}, "b": {}}`); err == nil {
+	if _, _, err := parseCandidates("vllm", `{"a": {"nope": 1}, "b": {}}`); err == nil {
 		t.Error("bad setting accepted")
 	}
-	if _, err := parseCandidates("vllm", `{"a": 5, "b": {}}`); err == nil || err.Error() != "a configuration must be an object" {
+	if _, _, err := parseCandidates("vllm", `{"a": 5, "b": {}}`); err == nil || err.Error() != "a configuration must be an object" {
 		t.Errorf("non-object: %v", err)
 	}
 }

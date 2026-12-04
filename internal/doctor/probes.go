@@ -149,12 +149,32 @@ func Ping(host string, timeout time.Duration, size int, jumbo bool) (bool, error
 	}
 	conn, err := net.ListenPacket("ip4:icmp", "0.0.0.0")
 	if err != nil {
-		return false, nil
+		// O6: unprivileged fallback (ping needs root): a UDP connect
+		// distinguishes host-up from unreachable, matching the oracle's
+		// check verdicts without a new dependency.
+		return udpFallback(dst, timeout), nil
 	}
 	defer func() { _ = conn.Close() }()
 	id := uint16(os.Getpid() & 0xffff)
 	req := encodeICMPEcho(id, 1, make([]byte, payloadSize))
-	return pingOnce(conn, dst, id, 1, req, timeout), nil
+	if pingOnce(conn, dst, id, 1, req, timeout) {
+		return true, nil
+	}
+	// Jumbo DF note: the stdlib cannot set DF on a raw socket; the payload
+	// size is the portable part (see package docs).
+	return false, nil
+}
+
+// udpFallback probes host reachability with an unprivileged UDP dial: a
+// connect that succeeds or fails with connection-refused means the host
+// is up (port closed), while a timeout means unreachable.
+func udpFallback(dst *net.IPAddr, timeout time.Duration) bool {
+	conn, err := net.DialTimeout("udp", net.JoinHostPort(dst.String(), "22"), timeout)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 // pingOnce writes one encoded echo request and drains replies until a

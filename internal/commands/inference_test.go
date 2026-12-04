@@ -313,7 +313,7 @@ func wantDropIn(host string) []byte {
 		"Environment=\"OLLAMA_FLASH_ATTENTION=1\"\n" +
 		"Environment=\"OLLAMA_KV_CACHE_TYPE=q8_0\"\n" +
 		"Environment=\"OLLAMA_HOST=" + host + "\"\n" +
-		"EnvironmentFile=-$HOME/.spark-fabric.systemd.env\n" +
+		"EnvironmentFile=-" + filepath.Join(os.Getenv("HOME"), ".spark-fabric.systemd.env") + "\n" +
 		"LimitMEMLOCK=infinity\n" +
 		"LimitNOFILE=1048576\n")
 }

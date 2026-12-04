@@ -457,7 +457,11 @@ func TestHardenSudoVisudoFailureRemoves(t *testing.T) {
 }
 
 func sshdHappyFake() *fakeRunner {
-	f := &fakeRunner{}
+	f := &fakeRunner{
+		stats:   map[string]statInfo{sparkSSHDCfgPath: {kind: "file", mode: 0o644, uid: 0, gid: 0}},
+		reads:   map[string][]byte{sparkSSHDCfgPath: []byte("Port 22\n")},
+		resolve: map[string]string{sparkSSHDCfgPath: sparkSSHDCfgPath},
+	}
 	settings := "listenaddress 0.0.0.0:22\nhostkey /etc/ssh/ssh_host_ed25519_key\n"
 	policy := "passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\nauthenticationmethods publickey\n"
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
@@ -507,14 +511,32 @@ func TestHardenSSHDHappy(t *testing.T) {
 	if !strings.Contains(out, "  password auth disabled (/etc/ssh/sshd_config.d/60-spark-pair.conf); fresh local key login verified; existing sessions unaffected.\n") {
 		t.Errorf("stdout missing success line: %q", out)
 	}
-	if len(f.writes) != 2 {
-		t.Fatalf("writes = %d, want 2 (drop-in + record)", len(f.writes))
+	if len(f.writes) != 3 {
+		t.Fatalf("writes = %d, want 3 (main marker + drop-in + record)", len(f.writes))
 	}
-	if f.writes[0].Path != "/etc/ssh/sshd_config.d/60-spark-pair.conf" {
-		t.Errorf("write 0 path = %q, want drop-in", f.writes[0].Path)
+	var mainWrite *writeRecord
+	for i := range f.writes {
+		if f.writes[i].Path == sparkSSHDCfgPath {
+			mainWrite = &f.writes[i]
+		}
 	}
-	if string(f.writes[0].Content) != string(sshdDropinContent()) {
-		t.Errorf("drop-in write not byte-identical")
+	if mainWrite == nil {
+		t.Fatalf("main config write missing; writes = %+v", f.writes)
+	}
+	if !strings.HasPrefix(string(mainWrite.Content), sshdMarker) || !strings.Contains(string(mainWrite.Content), "Port 22\n") {
+		t.Errorf("main write = %q, want marker + original", mainWrite.Content)
+	}
+	foundDropin := false
+	for _, w := range f.writes {
+		if w.Path == "/etc/ssh/sshd_config.d/60-spark-pair.conf" {
+			foundDropin = true
+			if string(w.Content) != string(sshdDropinContent()) {
+				t.Errorf("drop-in write not byte-identical")
+			}
+		}
+	}
+	if !foundDropin {
+		t.Errorf("drop-in write missing; writes = %+v", f.writes)
 	}
 	// sshd -t ran at least twice (pre and post).
 	tCount := 0
@@ -591,6 +613,62 @@ func TestHardenSSHDPolicyFailure(t *testing.T) {
 	}
 	if !strings.Contains(serr, "Effective sshd policy is incompatible") {
 		t.Errorf("stderr = %q, want policy incompatibility", serr)
+	}
+}
+
+func TestSSHDMatchEdit(t *testing.T) {
+	f := sshdHappyFake()
+	const child = "/etc/ssh/sshd_config.d/50-test.conf"
+	f.stats = map[string]statInfo{
+		sparkSSHDCfgPath: {kind: "file", mode: 0o644},
+		child:            {kind: "file", mode: 0o644},
+	}
+	f.reads = map[string][]byte{
+		sparkSSHDCfgPath: []byte("Include \"/etc/ssh/sshd_config.d/*.conf\"\nPort 22\n"),
+		child:            []byte("Match User admin\n    PasswordAuthentication yes\n"),
+	}
+	f.resolve = map[string]string{sparkSSHDCfgPath: sparkSSHDCfgPath, child: child}
+	prevList := sshdListChildren
+	sshdListChildren = func(pattern string) []string { return []string{child} }
+	t.Cleanup(func() { sshdListChildren = prevList })
+	plan, err := sshdConfigEditPlan(f)
+	if err != nil {
+		t.Fatalf("sshdConfigEditPlan: %v", err)
+	}
+	childText, ok := plan.changes[child]
+	if !ok {
+		t.Fatalf("child change missing; changes = %+v", plan.changes)
+	}
+	if !strings.Contains(string(childText), sshdMarker) || !strings.Contains(string(childText), "PasswordAuthentication yes") {
+		t.Errorf("child = %q, want marker before the conflict", childText)
+	}
+	if !strings.Contains(string(plan.changes[sparkSSHDCfgPath]), sshdMarker) {
+		t.Errorf("main = %q, want head marker", plan.changes[sparkSSHDCfgPath])
+	}
+	if !strings.Contains(string(plan.changes[sparkSSHRecordPath]), child) {
+		t.Errorf("record = %q, want child listed", plan.changes[sparkSSHRecordPath])
+	}
+}
+
+func TestRemoveSSHDHardening(t *testing.T) {
+	f := sshdHappyFake()
+	mainWithMarker := sshdMarker + "Port 22\n"
+	f.reads[sparkSSHDCfgPath] = []byte(mainWithMarker)
+	f.reads[sparkSSHRecordPath] = sshdRecordContent([]string{sparkSSHDCfgPath})
+	if err := removeSSHDHardening(f); err != nil {
+		t.Fatalf("removeSSHDHardening: %v", err)
+	}
+	if len(f.writes) != 1 || string(f.writes[0].Content) != "Port 22\n" {
+		t.Errorf("writes = %+v, want marker stripped", f.writes)
+	}
+	removed := 0
+	for _, c := range f.callsTo("sudo") {
+		if len(c.Args) == 3 && c.Args[0] == "rm" && c.Args[1] == "-f" {
+			removed++
+		}
+	}
+	if removed != 2 {
+		t.Errorf("rm calls = %d, want 2 (drop-in + record)", removed)
 	}
 }
 
@@ -912,3 +990,34 @@ func readJournalForTest(path string) ([]byte, error) {
 }
 
 func filepathJoinForTest(path string) string { return path }
+
+// TestReadLineOneLine pins O9 single-line reads.
+func TestReadLineOneLine(t *testing.T) {
+	got, err := readLine(strings.NewReader("n\ny\n"))
+	if err != nil || got != "n" {
+		t.Fatalf("readLine = %q, %v want n", got, err)
+	}
+}
+
+// TestGrantRootRefused pins O7.
+func TestGrantRootRefused(t *testing.T) {
+	var out, serr bytes.Buffer
+	f := &fakeRunner{}
+	f.isRootVal = true
+	if code := grant(f, []string{"ssh-ed25519 AAAA test"}, &out, &serr); code != 1 || !strings.Contains(serr.String(), "run as your regular user") {
+		t.Fatalf("grant root code=%d serr=%q", code, serr.String())
+	}
+}
+
+// TestRevokeOptionsField pins O2 quoted-options handling.
+func TestRevokeOptionsField(t *testing.T) {
+	pub := "ssh-ed25519 AAAAB3 test@host"
+	auth := []byte("command=\"echo hello world\",no-port-forwarding ssh-ed25519 AAAAB3 test@host\nssh-ed25519 AAAA personal@x\n")
+	got := string(revokeSharedKey(auth, pub))
+	if strings.Contains(got, "AAAAB3") {
+		t.Fatalf("revoke kept cluster key: %q", got)
+	}
+	if !strings.Contains(got, "AAAA") {
+		t.Fatalf("revoke dropped personal key: %q", got)
+	}
+}

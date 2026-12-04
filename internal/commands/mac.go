@@ -81,18 +81,46 @@ func resolveMacWorkspace() macWorkspace {
 	}
 }
 
+// pyJSONList renders parts like Python json.dumps with default spaced
+// separators so digests match spark-mac's key() byte-for-byte.
+func pyJSONList(parts []any) string {
+	elems := make([]string, len(parts))
+	for i, p := range parts {
+		switch v := p.(type) {
+		case nil:
+			elems[i] = "null"
+		case string:
+			raw, _ := json.Marshal(v)
+			elems[i] = string(raw)
+		case int:
+			elems[i] = strconv.Itoa(v)
+		case int64:
+			elems[i] = strconv.FormatInt(v, 10)
+		case bool:
+			if v {
+				elems[i] = "true"
+			} else {
+				elems[i] = "false"
+			}
+		default:
+			raw, _ := json.Marshal(v)
+			elems[i] = string(raw)
+		}
+	}
+	return "[" + strings.Join(elems, ", ") + "]"
+}
+
 // tunnelKey mirrors spark-mac key(): the first 24 hex chars of the SHA-256
-// of the JSON list of key parts.
-func tunnelKey(parts ...string) string {
-	raw, _ := json.Marshal(parts)
-	sum := sha256.Sum256(raw)
+// of the spaced-JSON list of key parts.
+func tunnelKey(parts ...any) string {
+	sum := sha256.Sum256([]byte(pyJSONList(parts)))
 	return hex.EncodeToString(sum[:])[:24]
 }
 
 // tunnelPaths resolves the control/master paths for one (head, port) pair:
 // <runtime>/<key>.ctl and <key>.ssh.
 func tunnelPaths(ws macWorkspace, head string, remotePort int) (control, master string) {
-	prefix := filepath.Join(ws.runtimeDir, tunnelKey(head, strconv.Itoa(remotePort)))
+	prefix := filepath.Join(ws.runtimeDir, tunnelKey(head, remotePort))
 	return prefix + ".ctl", prefix + ".ssh"
 }
 
@@ -102,9 +130,16 @@ func operationLockPath(ws macWorkspace, head string) string {
 }
 
 // profilePath is the saved-winner profile for one launch identity:
-// <state>/<key(head,engine,model,server_config)>.json.
+// <state>/<key(head,engine,model,server_config)>.json. An absent server
+// config hashes as null like spark-mac's None.
 func profilePath(ws macWorkspace, head, engine, model, serverConfig string) string {
-	return filepath.Join(ws.stateDir, tunnelKey(head, engine, model, serverConfig)+".json")
+	var cfg any
+	if serverConfig == "" {
+		cfg = nil
+	} else {
+		cfg = serverConfig
+	}
+	return filepath.Join(ws.stateDir, tunnelKey(head, engine, model, cfg)+".json")
 }
 
 // macSSHArgs mirrors spark-mac ssh(): the fixed BatchMode/strict-host-key /
@@ -136,10 +171,17 @@ func macSSHEnv() map[string]string {
 	return env
 }
 
+// headBinary reports the head-side entry point. The head runs dgx from a
+// stable location so Mac launches work without PATH guessing; the remote
+// shell expands $HOME on the head.
+func headBinary() string {
+	return "$HOME/.local/bin/dgx"
+}
+
 // stopRemote mirrors spark-mac's stop command string: run the same
-// dgx binary (from PATH on the head) with <engine>-down.
+// dgx binary (from the stable head location) with <engine>-down.
 func stopRemote(engine string) string {
-	return `exec dgx ` + engine + "-down"
+	return `exec ` + headBinary() + ` ` + engine + "-down"
 }
 
 // deployArgv assembles the _client-serve argv from the parsed launch
@@ -175,7 +217,7 @@ func hasSetting(settings []string, key string) bool {
 }
 
 // deployRemote wraps the _client-serve argv in spark-mac's remote string:
-// `exec dgx <argv...>` with an optional
+// `exec $HOME/.local/bin/dgx <argv...>` with an optional
 // `exec env SPARK_API_CLIENT_CERT=... SPARK_API_CLIENT_KEY=...` head-certs
 // prefix.
 func deployRemote(argv []string, headCert, headKey string) string {
@@ -183,7 +225,7 @@ func deployRemote(argv []string, headCert, headKey string) string {
 	if headCert != "" && headKey != "" {
 		prefix = "exec " + shellJoinWords([]string{"env", "SPARK_API_CLIENT_CERT=" + headCert, "SPARK_API_CLIENT_KEY=" + headKey}) + " "
 	}
-	return prefix + "dgx " + shellJoinWords(argv)
+	return prefix + headBinary() + " " + shellJoinWords(argv)
 }
 
 // controlRequest sends one byte to the tunnel control socket and returns
@@ -213,11 +255,52 @@ func controlRequest(path, request string) string {
 // forks them into the child; a test fake accepts on them directly).
 var macDaemon = func(tcp, ctl net.Listener, daemonArgs []string) error {
 	cmd := osexec.Command(daemonArgs[0], daemonArgs[1:]...)
+	env := make([]string, 0, len(os.Environ()))
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "SPARK_MAC_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = env
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	cmd.ExtraFiles = []*os.File{tcpFile(tcp), ctlFile(ctl)}
 	return cmd.Start()
+}
+
+// macSSHRun runs one ssh argv with SPARK_MAC_* variables stripped so Mac
+// secrets never reach the peer. A real runner executes directly with a
+// filtered environment; fakes receive the filtered map for assertion.
+func macSSHRun(r runner, args []string, stdin []byte) (string, string, int, error) {
+	if _, ok := r.(realRunner); ok {
+		env := make([]string, 0, len(os.Environ()))
+		for _, kv := range os.Environ() {
+			k, _, _ := strings.Cut(kv, "=")
+			if strings.HasPrefix(k, "SPARK_MAC_") {
+				continue
+			}
+			env = append(env, kv)
+		}
+		cmd := osexec.Command("ssh", args...)
+		cmd.Env = env
+		if stdin != nil {
+			cmd.Stdin = bytes.NewReader(stdin)
+		}
+		var outBuf, errBuf bytes.Buffer
+		cmd.Stdout = &outBuf
+		cmd.Stderr = &errBuf
+		if err := cmd.Run(); err != nil {
+			if exitErr, ok := err.(*osexec.ExitError); ok {
+				return outBuf.String(), errBuf.String(), exitErr.ExitCode(), nil
+			}
+			return "", "", -1, err
+		}
+		return outBuf.String(), errBuf.String(), 0, nil
+	}
+	return r.localRun("ssh", args, macSSHEnv(), stdin)
 }
 
 // tcpFile / ctlFile expose the *os.File behind one listener for forking.
@@ -259,7 +342,7 @@ func masterExitArgs(head, master string) []string {
 
 // masterExit runs one master exit (debugged: discarded output, best effort).
 func masterExit(r runner, head, master string) {
-	_, _, _, _ = r.localRun("ssh", masterExitArgs(head, master), nil, nil)
+	_, _, _, _ = macSSHRun(r, masterExitArgs(head, master), nil)
 }
 
 // tunnelOpen opens (or reuses) the tunnel for head/remote. It mirrors
@@ -297,7 +380,7 @@ func tunnelOpen(r runner, ws macWorkspace, args serving.MacArgs) (int, bool, err
 		_ = ctl.Close()
 		_ = os.Remove(control)
 	}
-	if _, serr, code, err := r.localRun("ssh", tunnelMasterArgs(args.Head, master), nil, nil); err != nil || code != 0 {
+	if _, serr, code, err := macSSHRun(r, tunnelMasterArgs(args.Head, master), nil); err != nil || code != 0 {
 		masterExit(r, args.Head, master)
 		cleanup()
 		msg := strings.TrimSpace(serr)
@@ -348,6 +431,193 @@ func tunnelClose(r runner, ws macWorkspace, args serving.MacArgs) error {
 		return fmt.Errorf("tunnel shutdown was not acknowledged")
 	}
 	return nil
+}
+
+// Forward implements `_forward`: the tunnel daemon's TCP + control forwarder.
+func Forward(args []string, stdout, stderr io.Writer) int {
+	if len(args) != 5 {
+		_, _ = fmt.Fprintf(stderr, "serving: forward: want head, remote-port, master, tcp-fd, control-fd\n")
+		return 1
+	}
+	head := args[0]
+	remotePort, err := strconv.Atoi(args[1])
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "serving: forward: invalid remote port %q\n", args[1])
+		return 1
+	}
+	if err := serving.ValidateHead(head); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	master := args[2]
+	tcpFD, err := strconv.Atoi(args[3])
+	if err != nil || tcpFD <= 0 {
+		_, _ = fmt.Fprintf(stderr, "serving: forward: invalid tcp fd %q\n", args[3])
+		return 1
+	}
+	ctlFD, err := strconv.Atoi(args[4])
+	if err != nil || ctlFD <= 0 {
+		_, _ = fmt.Fprintf(stderr, "serving: forward: invalid control fd %q\n", args[4])
+		return 1
+	}
+	if err := serveTunnel(head, remotePort, master, uintptr(tcpFD), uintptr(ctlFD)); err != nil {
+		_, _ = fmt.Fprintf(stderr, "serving: forward: %v\n", err)
+		return 1
+	}
+	return 0
+}
+
+func serveTunnel(head string, remotePort int, master string, tcpFD, ctlFD uintptr) error {
+	tcpFile := os.NewFile(tcpFD, "tcp")
+	ctlFile := os.NewFile(ctlFD, "control")
+	if tcpFile == nil || ctlFile == nil {
+		return fmt.Errorf("invalid inherited fds")
+	}
+	tcpListener, err := net.FileListener(tcpFile)
+	if err != nil {
+		return fmt.Errorf("tcp listener: %w", err)
+	}
+	defer func() { _ = tcpListener.Close() }()
+	ctlListener, err := net.FileListener(ctlFile)
+	if err != nil {
+		return fmt.Errorf("control listener: %w", err)
+	}
+	defer func() { _ = ctlListener.Close() }()
+	controlPath := ""
+	if ua, ok := ctlListener.Addr().(*net.UnixAddr); ok {
+		controlPath = ua.Name
+	}
+	var mu sync.Mutex
+	var children []*osexec.Cmd
+	addChild := func(c *osexec.Cmd) func() {
+		mu.Lock()
+		children = append(children, c)
+		mu.Unlock()
+		return func() {
+			mu.Lock()
+			defer mu.Unlock()
+			for i, e := range children {
+				if e == c {
+					children = append(children[:i], children[i+1:]...)
+					break
+				}
+			}
+		}
+	}
+	killChildren := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		for _, c := range children {
+			if c.Process != nil {
+				_ = c.Process.Signal(syscall.SIGTERM)
+			}
+		}
+	}
+	done := make(chan struct{})
+	var doneOnce sync.Once
+	closeDone := func() { doneOnce.Do(func() { close(done) }) }
+	go func() {
+		for {
+			conn, err := ctlListener.Accept()
+			if err != nil {
+				return
+			}
+			go handleControlConn(conn, tcpListener, controlPath, closeDone, done)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			killChildren()
+			env := []string{}
+			for _, kv := range os.Environ() {
+				k, _, _ := strings.Cut(kv, "=")
+				if strings.HasPrefix(k, "SPARK_MAC_") {
+					continue
+				}
+				env = append(env, kv)
+			}
+			cmd := osexec.Command("ssh", macSSHArgs(head, "-S", master, "-O", "exit")...)
+			cmd.Env = env
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
+			_ = cmd.Run()
+			if controlPath != "" {
+				_ = os.Remove(controlPath)
+			}
+			return nil
+		default:
+		}
+		conn, err := tcpListener.Accept()
+		if err != nil {
+			select {
+			case <-done:
+				continue
+			default:
+			}
+			if isClosed(err) {
+				continue
+			}
+			return fmt.Errorf("tcp accept: %w", err)
+		}
+		go forwardTCP(conn, head, master, remotePort, addChild)
+	}
+}
+
+func isClosed(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "closed")
+}
+
+func handleControlConn(conn net.Conn, tcpListener net.Listener, controlPath string, closeDone func(), done chan struct{}) {
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 1)
+	n, err := conn.Read(buf)
+	if err != nil || n == 0 {
+		return
+	}
+	switch string(buf[:n]) {
+	case "?":
+		var port int
+		if addr, ok := tcpListener.Addr().(*net.TCPAddr); ok {
+			port = addr.Port
+		} else if addr := tcpListener.Addr(); addr != nil {
+			_, p, _ := net.SplitHostPort(addr.String())
+			port, _ = strconv.Atoi(p)
+		}
+		_, _ = fmt.Fprintf(conn, "%d", port)
+	case "X":
+		_, _ = conn.Write([]byte("closed"))
+		_ = tcpListener.Close()
+		closeDone()
+	default:
+	}
+}
+
+func forwardTCP(conn net.Conn, head, master string, remotePort int, addChild func(*osexec.Cmd) func()) {
+	defer func() { _ = conn.Close() }()
+	args := macSSHArgs(head, "-S", master, "-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-W", fmt.Sprintf("127.0.0.1:%d", remotePort))
+	cmd := osexec.Command("ssh", args...)
+	env := []string{}
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if strings.HasPrefix(k, "SPARK_MAC_") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	cmd.Env = env
+	tcpConn, ok := conn.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	cmd.Stdin = tcpConn
+	cmd.Stdout = tcpConn
+	cmd.Stderr = nil
+	_ = cmd.Start()
+	if cmd.Process != nil {
+		defer addChild(cmd)()
+	}
+	_ = cmd.Wait()
 }
 
 // endpointURL mirrors spark-mac's Endpoint.url: scheme (TLS only when the
@@ -654,37 +924,104 @@ func sameKeySet(item map[string]any, want []string) bool {
 	return true
 }
 
+// decodeSettingsObject decodes one settings object with json.Number so
+// integer settings distinguish `2` from `2.0` like Python's type check.
+func decodeSettingsObject(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var m map[string]any
+	if err := dec.Decode(&m); err != nil || m == nil {
+		return nil, fmt.Errorf("a configuration must be an object")
+	}
+	return m, nil
+}
+
 // parseCandidates reads and validates one tune candidates file: an object
 // of at least two named configurations, each a valid serving settings
-// object with a companion-legal label.
-func parseCandidates(engine, text string) (map[string]map[string]any, error) {
+// object with a companion-legal label. It preserves file order for the tune
+// loop (spark-mac iterates candidates in file order, not sorted).
+func parseCandidates(engine, text string) ([]string, map[string]map[string]any, error) {
+	var order []string
 	var configs map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(text), &configs); err != nil || len(configs) < 2 {
-		return nil, fmt.Errorf("supply at least two named candidate configurations")
+		return nil, nil, fmt.Errorf("supply at least two named candidate configurations")
+	}
+	if err := func() error {
+		d := json.NewDecoder(strings.NewReader(text))
+		t, err := d.Token()
+		if err != nil {
+			return err
+		}
+		if delim, ok := t.(json.Delim); !ok || delim != '{' {
+			return fmt.Errorf("supply at least two named candidate configurations")
+		}
+		seen := map[string]bool{}
+		for d.More() {
+			tok, err := d.Token()
+			if err != nil {
+				return err
+			}
+			label, ok := tok.(string)
+			if !ok {
+				return fmt.Errorf("supply at least two named candidate configurations")
+			}
+			if !seen[label] {
+				seen[label] = true
+				order = append(order, label)
+			}
+			var raw json.RawMessage
+			if err := d.Decode(&raw); err != nil {
+				return err
+			}
+		}
+		return nil
+	}(); err != nil {
+		return nil, nil, fmt.Errorf("supply at least two named candidate configurations")
 	}
 	out := map[string]map[string]any{}
-	for label, raw := range configs {
-		if err := serving.ValidateCandidateLabel(label); err != nil {
-			return nil, err
+	for _, label := range order {
+		raw, ok := configs[label]
+		if !ok {
+			continue
 		}
-		var settings map[string]any
-		if err := json.Unmarshal(raw, &settings); err != nil || settings == nil {
-			return nil, fmt.Errorf("a configuration must be an object")
+		if err := serving.ValidateCandidateLabel(label); err != nil {
+			return nil, nil, err
+		}
+		settings, err := decodeSettingsObject(raw)
+		if err != nil {
+			return nil, nil, err
 		}
 		if _, err := serving.SettingsFlags(engine, settings); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		out[label] = settings
 	}
-	return out, nil
+	if len(order) != len(configs) {
+		for label := range configs {
+			if _, ok := out[label]; !ok {
+				if err := serving.ValidateCandidateLabel(label); err != nil {
+					return nil, nil, err
+				}
+				settings, err := decodeSettingsObject(configs[label])
+				if err != nil {
+					return nil, nil, err
+				}
+				if _, err := serving.SettingsFlags(engine, settings); err != nil {
+					return nil, nil, err
+				}
+				out[label] = settings
+			}
+		}
+	}
+	return order, out, nil
 }
 
 // parseSettingsObject validates one serving settings JSON object (the
 // shared "must be an object" gate before SettingsFlags).
 func parseSettingsObject(engine, text string) (map[string]any, error) {
-	var settings map[string]any
-	if err := json.Unmarshal([]byte(text), &settings); err != nil || settings == nil {
-		return nil, fmt.Errorf("a configuration must be an object")
+	settings, err := decodeSettingsObject([]byte(text))
+	if err != nil {
+		return nil, err
 	}
 	if _, err := serving.SettingsFlags(engine, settings); err != nil {
 		return nil, err
@@ -918,16 +1255,50 @@ func runDeployment(p deployProc, token string, accept bool, verify func() error,
 // Args: args are the subcommand plus its arguments; stdout and stderr
 // receive the command's output.
 //
-// Returns: 0 on success; 1 on a usage, validation or operational error.
+// Returns: 0 on success, 2 on a usage or validation error (argparse), 1 on
+// an operational error.
 func Mac(args []string, stdout, stderr io.Writer) int {
 	return mac(realRunner{}, resolveMacWorkspace(), args, stdout, stderr)
 }
 
+// macHelp prints the Mac subcommand reference (argparse -h).
+func macHelp(stdout io.Writer) {
+	_, _ = fmt.Fprint(stdout, "usage: dgx mac <command> [options]\n"+
+		"  tunnel <head> <remote-port> [--local-port N]\n"+
+		"  close <head> <remote-port>\n"+
+		"  stop <head> [--engine vllm|sglang] [--remote-port N]\n"+
+		"  launch <head> <model> [--engine vllm|sglang] [--remote-port N] [--local-port N] [--server-config PATH] [--api-name NAME] [--api-root PATH] [--https] [--settings FILE]\n"+
+		"  tune <head> <model> --candidates FILE --workload FILE [--engine vllm|sglang] [--remote-port N] [--local-port N] [--server-config PATH] [--api-name NAME] [--api-root PATH] [--https] [--repeats N] [--concurrency N]\n"+
+		"  -h, --help  show this help\n")
+}
+
 // mac is Mac with injectable runner/workspace for tests.
 func mac(r runner, ws macWorkspace, args []string, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		_, _ = fmt.Fprintf(stderr, "usage: dgx mac <command> [options]\nserving: mac: missing command\n")
+		return 2
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		macHelp(stdout)
+		return 0
+	}
+	for _, a := range args {
+		if a == "-h" || a == "--help" {
+			if len(args) == 1 {
+				macHelp(stdout)
+				return 0
+			}
+			break
+		}
+	}
 	parsed, err := serving.ParseMacArgs(args)
 	if err != nil {
-		return requireFail(stderr, err.Error())
+		if parsed.Command == "" {
+			_, _ = fmt.Fprintf(stderr, "usage: dgx mac <command> [options]\nserving: mac: %s\n", err.Error())
+			return 2
+		}
+		_, _ = fmt.Fprintf(stderr, "usage: dgx mac %s [options]\nserving: mac: %s\n", parsed.Command, err.Error())
+		return 2
 	}
 	if err := privateDir(ws.runtimeDir); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -945,9 +1316,15 @@ func mac(r runner, ws macWorkspace, args []string, stdout, stderr io.Writer) int
 	}
 	switch parsed.Command {
 	case "stop":
-		if _, serr, code, err := r.localRun("ssh", append(macSSHArgs(parsed.Head, "-S", "none"), stopRemote(parsed.Engine)), nil, nil); err != nil || code != 0 {
+		out, serr, code, err := macSSHRun(r, append(macSSHArgs(parsed.Head, "-S", "none"), stopRemote(parsed.Engine)), nil)
+		if out != "" {
+			_, _ = fmt.Fprint(stdout, out)
+		}
+		if serr != "" {
+			_, _ = fmt.Fprint(stderr, serr)
+		}
+		if err != nil || code != 0 {
 			_, _ = fmt.Fprintf(stderr, "Command 'ssh %s' returned non-zero exit status %d.\n", stopRemote(parsed.Engine), code)
-			_ = serr
 			return 1
 		}
 		if err := tunnelClose(r, ws, parsed); err != nil {
@@ -984,6 +1361,7 @@ func macModel(r runner, ws macWorkspace, args serving.MacArgs, stdout, stderr io
 	}
 	profile := profilePath(ws, args.Head, args.Engine, args.Model, args.ServerConfig)
 	var configs map[string]map[string]any
+	var configOrder []string
 	var samples []map[string]any
 	var settings map[string]any
 	if args.Command == "tune" {
@@ -991,7 +1369,7 @@ func macModel(r runner, ws macWorkspace, args serving.MacArgs, stdout, stderr io
 		if err != nil {
 			return fmt.Errorf("serving: candidates %s: %w", args.Candidates, err)
 		}
-		configs, err = parseCandidates(args.Engine, string(raw))
+		configOrder, configs, err = parseCandidates(args.Engine, string(raw))
 		if err != nil {
 			return err
 		}
@@ -1065,11 +1443,7 @@ func macModel(r runner, ws macWorkspace, args serving.MacArgs, stdout, stderr io
 	if args.Command == "tune" {
 		scores := map[string]map[string]any{}
 		var rejected []string
-		labels := make([]string, 0, len(configs))
-		for label := range configs {
-			labels = append(labels, label)
-		}
-		sort.Strings(labels)
+		labels := configOrder
 		for _, label := range labels {
 			_, _ = fmt.Fprintf(stderr, "Measuring %s\n", label)
 			serverFlags, err := settingsFlagsFor(args.Engine, configs[label])
