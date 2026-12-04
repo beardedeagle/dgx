@@ -17,14 +17,9 @@
 // Divergences, deliberate and documented:
 //   - cmd_prepare_peer's save_run_context is only partly ported: the Go tx
 //     context records RUN_ID/RUN_DIR/LOG_DIR (tx contextLines) and Round-trip
-//     recovery reads it back via Load. Coordinator/log-dir/alias have no Go
-//     context slot yet (no resolve_run_decision port), so preparePeer also
-//     writes them to <RunDir>/coordinator for a future recovery port.
-//   - snapshotAndJournal is tune-only (file/absent/link, never directory), so
-//     the $HOME/.ssh directory snapshot in prepare-peer and trust-local fails
-//     closed when ~/.ssh exists as a directory. Tests snapshot it as absent;
-//     the oracle captures directory metadata only. A directory snapshot would
-//     need a tx WriteSnapshot fallback.
+//     recovery reads it back via Load. Coordinator/log-dir/alias live in
+//     <RunDir>/coordinator; recovery also reads the oracle's context file as
+//     a fallback (coordinatorRoute).
 //   - mesh_guard_prepare/commit have no Go equivalent (embedded Python
 //     guard). PrepareCommit fails when mesh-netplan is present, and
 //     CommitLocal skips the mesh commit after Accept.
@@ -168,13 +163,13 @@ func preparePeer(r runner, args []string, hostsFn func() string, stdout, stderr 
 }
 
 // PrepareCommit implements _prepare-commit. It loads the peer run, checks
-// that it is pending, and writes the prepared marker.
+// that it is pending, and writes the prepared marker. Direct-mesh runs
+// verify the staged netplan is owned before voting.
 //
-// Args: stdout is unused; stderr receives load errors and the direct-mesh
-// guard diagnostic.
+// Args: stdout is unused; stderr receives load and guard errors.
 //
 // Returns: 0 once the prepared marker is written; 1 when the run is absent,
-// not pending, or a direct-mesh guard is required but unported.
+// not pending, or the mesh netplan is not owned.
 func PrepareCommit(stdout, stderr io.Writer) int {
 	return prepareCommit(stdout, stderr)
 }
@@ -194,8 +189,15 @@ func prepareCommit(stdout, stderr io.Writer) int {
 		return 1
 	}
 	if _, err := os.Stat(filepath.Join(tr.RunDir, "mesh-netplan")); err == nil {
-		_, _ = fmt.Fprintln(stderr, "mesh prepare is not implemented for direct mesh (mesh-netplan present)")
-		return 1
+		live, err := os.ReadFile(directNetplan)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, "mesh prepare: missing direct netplan")
+			return 1
+		}
+		if _, err := fabric.ParseDirectPrior(live); err != nil {
+			_, _ = fmt.Fprintln(stderr, "mesh prepare: direct netplan is not owned")
+			return 1
+		}
 	}
 	if err := atomic.Publish(filepath.Join(tr.RunDir, "prepared"), []byte(tr.RunID+"\n"), ""); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -205,11 +207,14 @@ func prepareCommit(stdout, stderr io.Writer) int {
 }
 
 // CommitLocal implements _commit-local. It loads the peer run and accepts
-// it; the direct-mesh commit has no Go guard and is skipped after Accept.
+// it, then finishes cleanup (transaction_cleanup): accepted done with the
+// artifacts dropped, like the coordinator. The direct-mesh commit has no
+// Go guard and is skipped after Accept.
 //
 // Args: stdout is unused; stderr receives load and accept errors.
 //
-// Returns: 0 after Accept; 1 when the run is missing or the accept fails.
+// Returns: 0 after Accept and cleanup; 1 when the run is missing or the
+// accept or cleanup fails.
 func CommitLocal(stdout, stderr io.Writer) int {
 	return commitLocal(stdout, stderr)
 }
@@ -226,6 +231,10 @@ func commitLocal(stdout, stderr io.Writer) int {
 		return 1
 	}
 	if err := tr.Accept(); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if err := tr.CleanupAccepted(); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}

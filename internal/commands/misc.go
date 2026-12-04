@@ -81,6 +81,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/beardedeagle/dgx/internal/nccl"
 	"github.com/beardedeagle/dgx/internal/state"
 	"github.com/beardedeagle/dgx/internal/sysctl"
 	"github.com/beardedeagle/dgx/internal/tune"
@@ -994,6 +995,10 @@ func parseSSHDLine(line string) (keyword, rest string, ok bool) {
 		rest = strings.TrimLeft(rest[1:], " \t")
 	case ' ', '\t', '\r', '\n':
 		rest = strings.TrimLeft(rest, " \t")
+		// sshd allows "Keyword = value" with spaces around "=".
+		if strings.HasPrefix(rest, "=") {
+			rest = strings.TrimLeft(rest[1:], " \t")
+		}
 	default:
 		return "", "", false
 	}
@@ -1323,6 +1328,10 @@ func statePublish(r runner, args []string, stdin io.Reader, stdout, stderr io.Wr
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
+	// An interrupt rollback wins: never publish after abort.
+	if tr.IsAborted() {
+		return 1
+	}
 	if err := state.PublishPayload(statePath(), payload, digest); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -1504,23 +1513,23 @@ func grant(r runner, args []string, stdout, stderr io.Writer) int {
 		}
 		w.Printf("  key added on %s\n", peer)
 	}
-	_ = ensureSharedKeyConfigBlock()
+	if err := ensureSharedKeyConfigBlock(); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
 	return 0
 }
 
-// purgePeerRun runs one _purge-local phase on a peer. Tests substitute a
-// fake.
+// purgePeerRun runs one _purge-local phase on a peer. Purge is manual with
+// no coordinator run, so the staged binary is invoked directly without env
+// placeholders. Tests substitute a fake.
 var purgePeerRun = func(target, phase string) error {
-	tr := tx.HeldTx()
-	if tr == nil {
-		return fmt.Errorf("commands: peer %s %s: no transaction", target, phase)
-	}
 	dgxPath := peerStaged[target]
 	if dgxPath == "" {
 		return fmt.Errorf("commands: peer %s %s: not prepared", target, phase)
 	}
-	code, err := peerRunBinaryTTY(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
-		nil, io.Discard, nil, dgxPath, "_purge-local", phase)
+	remote := shellJoinWords([]string{dgxPath, "_purge-local", phase})
+	code, err := sshPeerTTY(target, true, remote, nil, io.Discard, nil)
 	if err != nil || code != 0 {
 		return fmt.Errorf("commands: peer %s %s (exit %d): %w", target, phase, code, err)
 	}
@@ -1682,6 +1691,58 @@ func purgeLocal(r runner, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// purgeNetplanTargets selects the fabric netplan removals for one layout.
+// An existing (externally owned) fabric keeps every file; a direct layout
+// removes only the direct file, switched only the switched file. An empty
+// layout (unpaired) removes both managed candidates.
+func purgeNetplanTargets(layout string) []string {
+	switch layout {
+	case "existing":
+		return nil
+	case "direct":
+		return []string{"/etc/netplan/40-spark-direct.yaml", sysctl.RoCEIPv4ConfPath}
+	case "switched":
+		return []string{"/etc/netplan/40-cx7.yaml", sysctl.RoCEIPv4ConfPath}
+	default:
+		return []string{"/etc/netplan/40-cx7.yaml", "/etc/netplan/40-spark-direct.yaml", sysctl.RoCEIPv4ConfPath}
+	}
+}
+
+// purgeDockerContainer stops and removes one serving container. An absent
+// container is tolerated (idempotent purge); a present container is removed
+// only when dgx owns it, and a stop/removal failure is reported.
+func purgeDockerContainer(r runner, name string, stderr io.Writer) bool {
+	out, _, code, err := r.localRun("docker", []string{"ps", "-a", "--no-trunc", "--filter", "name=^/" + name + "$", "--format", "{{.ID}}"}, nil, nil)
+	id := strings.TrimSpace(out)
+	if err != nil || code != 0 || id == "" {
+		// Absent or unqueryable: best-effort stop/removal as before.
+		_, _, _, _ = r.localRun("docker", []string{"stop", "-t", "5", name}, nil, nil)
+		_, _, _, _ = r.localRun("docker", []string{"rm", "-f", name}, nil, nil)
+		return true
+	}
+	service := strings.TrimPrefix(name, "spark-")
+	env := resolveServeEnv()
+	if err := servingOwned(r, env, "", "local", id, service, ""); err != nil {
+		_, _ = fmt.Fprintf(stderr, "Preserving unmanaged container %s (%s)\n", id, name)
+		return true
+	}
+	if _, serr, code, err := r.localRun("docker", []string{"stop", "-t", "5", name}, nil, nil); err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprintf(stderr, "%s", serr)
+		}
+		_, _ = fmt.Fprintf(stderr, "commands: purge: stop container %s\n", name)
+		return false
+	}
+	if _, serr, code, err := r.localRun("docker", []string{"rm", "-f", name}, nil, nil); err != nil || code != 0 {
+		if serr != "" {
+			_, _ = fmt.Fprintf(stderr, "%s", serr)
+		}
+		_, _ = fmt.Fprintf(stderr, "commands: purge: remove container %s\n", name)
+		return false
+	}
+	return true
+}
+
 // purgeConfig removes the local managed system config (the oracle's
 // purge_local config phase). Policy baselines, serving containers and the
 // sshd drop-in removal are omitted here; see RunCommand's gap list and the
@@ -1690,27 +1751,36 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 	// O1: serving containers, fabric netplan/hosts, RoCE undo, sshd
 	// hardening and first-tune baselines must all go before the
 	// "all removed" line is printed.
+	if err := roceRestoreDirect(r, stdout, stderr); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
 	if r.lookPath("docker") {
-		for _, name := range []string{"ray-gateway", "vllm", "sglang"} {
-			_, _, _, _ = r.localRun("docker", []string{"stop", "-t", "5", name}, nil, nil)
-			_, _, _, _ = r.localRun("docker", []string{"rm", "-f", name}, nil, nil)
+		for _, name := range []string{"spark-ray-gateway", "spark-vllm", "spark-sglang"} {
+			if !purgeDockerContainer(r, name, stderr) {
+				return 1
+			}
 		}
 	}
-	for _, p := range []string{"/etc/netplan/40-cx7.yaml", "/etc/netplan/40-spark-direct.yaml", "/etc/netplan/99-nvidia-sync-cluster.yaml", sysctl.RoCEIPv4ConfPath} {
+	// Fabric netplan removal honors the recorded layout: an existing
+	// (externally owned) fabric keeps its files and addresses.
+	layout := stateGet("fabric_layout")
+	for _, p := range purgeNetplanTargets(layout) {
 		if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", p}, nil, nil); err != nil || code != 0 {
 			_, _ = fmt.Fprintln(stderr, "commands: purge: remove fabric netplan")
 			return 1
 		}
 	}
 	_ = stdout
+	// Undo the sshd hardening: strip marker Includes, remove drop-in/record
+	// (oracle sshd_config_edit remove), then validate below.
+	if err := removeSSHDHardening(r); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
 	if _, _, code, err := r.localRun("sudo", []string{"sshd", "-t"}, nil, nil); err != nil || code != 0 {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: sshd -t")
 		return 1
-	}
-	// Undo the sshd hardening: drop-in + marker Includes (oracle
-	// sshd_config_edit remove), then reload below.
-	for _, p := range []string{sparkSSHDDropinPath, sparkSSHRecordPath} {
-		_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", p}, nil, nil)
 	}
 	// sysctl_roce undo: remove the RoCE IPv4 conf and reload.
 	_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", sysctl.RoCEIPv4ConfPath}, nil, nil)
@@ -1766,13 +1836,19 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	// fstab: restore the backup when present, else remount relatime.
-	fstabBak := "/etc/fstab.spark-bak"
-	if si, err := r.statPath(fstabBak, true); err == nil && si.kind == "file" {
-		if _, serr, code, err := r.localRun("sudo", []string{"mv", "-f", fstabBak, "/etc/fstab"}, nil, nil); err != nil || code != 0 {
-			if serr != "" {
-				_, _ = fmt.Fprint(stderr, serr)
-			}
+	// Restore swap/oom policy baselines when present.
+	for _, policy := range []string{tune.PolicySwap, tune.PolicyOOM} {
+		if err := restorePolicyBaseline(r, tx.LogDirFor(os.Getenv("HOME")), policy, stdout, stderr); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	}
+	// fstab: restore the baseline when present, else the legacy backup.
+	logDir := tx.LogDirFor(os.Getenv("HOME"))
+	fstabBase := filepath.Join(logDir, "baseline-fstab")
+	if _, err := os.Lstat(fstabBase); err == nil {
+		if err := restoreFileBaseline(r, logDir, "baseline-fstab", "/etc/fstab"); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
 		if _, serr, code, err := r.localRun("sudo", []string{"mount", "-o", "remount,relatime", "/"}, nil, nil); err != nil || code != 0 {
@@ -1781,9 +1857,26 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 			}
 			return 1
 		}
-	} else if si, err := r.statPath(fstabBak, true); err == nil && si.kind == "link" {
-		_, _ = fmt.Fprintln(stderr, "Cannot restore fstab: the backup target is missing; retaining its link.")
-		return 1
+		_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", "--", "/etc/fstab.spark-bak"}, nil, nil)
+		_, _, _, _ = r.localRun("sudo", []string{"rm", "-rf", "--", fstabBase}, nil, nil)
+	} else if fstabBak := "/etc/fstab.spark-bak"; true {
+		if si, err := r.statPath(fstabBak, true); err == nil && si.kind == "file" {
+			if _, serr, code, err := r.localRun("sudo", []string{"mv", "-f", fstabBak, "/etc/fstab"}, nil, nil); err != nil || code != 0 {
+				if serr != "" {
+					_, _ = fmt.Fprint(stderr, serr)
+				}
+				return 1
+			}
+			if _, serr, code, err := r.localRun("sudo", []string{"mount", "-o", "remount,relatime", "/"}, nil, nil); err != nil || code != 0 {
+				if serr != "" {
+					_, _ = fmt.Fprint(stderr, serr)
+				}
+				return 1
+			}
+		} else if si, err := r.statPath(fstabBak, true); err == nil && si.kind == "link" {
+			_, _ = fmt.Fprintln(stderr, "Cannot restore fstab: the backup target is missing; retaining its link.")
+			return 1
+		}
 	}
 	// CPU performance unit (when installed); the missing-unit disable
 	// is tolerated like the original's grep guard.
@@ -1792,11 +1885,22 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: remove cpu unit")
 		return 1
 	}
-	// Docker daemon config: restore the legacy backup when present, then
-	// validate and restart (the oracle restarts only in that branch).
+	// Docker daemon config: restore the baseline when present, else the
+	// legacy backup, then validate and restart.
+	dockerBase := filepath.Join(logDir, "baseline-docker")
 	dockerBak := sysctl.DockerDaemonPath + ".spark-bak"
+	_, dockerBaseErr := os.Lstat(dockerBase)
+	restoredDocker := false
+	if dockerBaseErr == nil {
+		if err := restoreFileBaseline(r, logDir, "baseline-docker", sysctl.DockerDaemonPath); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		restoredDocker = true
+	}
 	si, err := r.statPath(dockerBak, true)
-	if err == nil && (si.kind == "file" || si.kind == "link") {
+	legacyDocker := err == nil && (si.kind == "file" || si.kind == "link")
+	if legacyDocker && !restoredDocker {
 		if si.kind == "file" {
 			if _, serr, code, err := r.localRun("sudo", []string{"cp", "-a", "--remove-destination", "--", dockerBak, sysctl.DockerDaemonPath}, nil, nil); err != nil || code != 0 {
 				if serr != "" {
@@ -1805,6 +1909,8 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 				return 1
 			}
 		}
+	}
+	if restoredDocker || legacyDocker {
 		// dockerd --validate gate (skipped when --validate is absent,
 		// exactly as validateStaged does for tune-docker).
 		if _, _, code, err := r.localRun("sudo", []string{"dockerd", "--help"}, nil, nil); err == nil && code == 0 {
@@ -1828,6 +1934,8 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 			}
 			return 1
 		}
+		_, _, _, _ = r.localRun("sudo", []string{"rm", "-rf", "--", dockerBase}, nil, nil)
+		_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", "--", dockerBak}, nil, nil)
 	}
 	// Shell init block and fabric env.
 	bashrc := filepath.Join(os.Getenv("HOME"), ".bashrc")
@@ -1899,31 +2007,34 @@ func purgeAccess(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: remove hosts backup")
 		return 1
 	}
-	// First-tune baselines: remove baseline dirs when present.
-	for _, p := range []string{filepath.Join(tx.LogDirFor(os.Getenv("HOME")), "baseline-fstab"), filepath.Join(tx.LogDirFor(os.Getenv("HOME")), "baseline-docker")} {
-		_, _, _, _ = r.localRun("rm", []string{"-rf", p}, nil, nil)
-	}
+	// First-tune baselines are kept: they are the only copies of the
+	// pre-tune config, and deleting them before restoring would lose it.
+	// (Baseline restore itself is tracked in the header gap list.)
 	// Revoke the shared key from authorized_keys (the oracle's python
-	// regex skips comments and removes the key's lines).
-	if si, err := r.statPath(sharedKeyPath()+".pub", false); err == nil && si.kind == "file" {
-		pubRaw, err := r.readPath(sharedKeyPath()+".pub", false)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		if err := validatePublicKey(r, strings.TrimRight(string(pubRaw), "\n")); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		keys := authorizedKeysPath()
-		// O2: a failed read is an error, never "missing": revocation must
-		// not silently skip (no skip-on-missing).
+	// regex skips comments and removes the key's lines; a missing
+	// authorized_keys skips, and comment lines are removed even when the
+	// pub file is already gone).
+	keys := authorizedKeysPath()
+	if ksi, kerr := r.statPath(keys, false); kerr == nil && ksi.kind != "absent" {
 		old, err := r.readPath(keys, false)
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
-		kept := revokeSharedKey(old, string(pubRaw))
+		pubRaw := ""
+		if si, err := r.statPath(sharedKeyPath()+".pub", false); err == nil && si.kind == "file" {
+			raw, rerr := r.readPath(sharedKeyPath()+".pub", false)
+			if rerr != nil {
+				_, _ = fmt.Fprintln(stderr, rerr.Error())
+				return 1
+			}
+			if err := validatePublicKey(r, strings.TrimRight(string(raw), "\n")); err != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+				return 1
+			}
+			pubRaw = string(raw)
+		}
+		kept := revokeSharedKey(old, pubRaw)
 		if !bytes.Equal(kept, old) {
 			if err := r.writeTarget(keys, kept, 0o600, false); err != nil {
 				_, _ = fmt.Fprintln(stderr, err.Error())
@@ -2099,30 +2210,367 @@ func parseTypeBlob(s string) (string, string, string, bool) {
 	return typ, blob, tail, true
 }
 
-// RunCommand implements the _run-command internal dispatcher stub. The
-// oracle's cmd_run_command executes arbitrary shell functions ("$@") on a
-// peer under SPARK_RUN_ID: `manual` takes the manual lock and runs the
-// command, while `provisional`, `cleanup` and `recovery` take the
-// mutation lock, load the run, check its decision state, and then run the
-// command.
-//
-// There is no Go equivalent of "run an arbitrary bash function": the
-// commands executed this way (roce_ipv4_plan, roce_ipv4_local, mtu_paths,
-// bench_peer, nccl_* helpers, `bash -c ...` one-liners, state_set, rsync)
-// are shell-library functions that only exist inside spark-pair-setup.sh.
-// Porting _run-command would mean reimplementing that shell surface as
-// Go subcommands, which is a separate milestone (the pair/bench/nccl
-// orchestration seams own it), not a routine translation. This stub
-// therefore reports not-implemented for every mode, with the mode named
-// so pilots can see which dispatcher path was attempted. It takes no
-// locks and arms no transaction: dispatch lists _run-command as a tail
-// opt-out, so the dispatch tail skips accept/rollback for it.
-func RunCommand(args []string, stdout, stderr io.Writer) int {
-	mode := ""
-	if len(args) > 0 {
-		mode = args[0]
+// RunCommand implements the _run-command internal dispatcher: `manual`
+// takes the manual lock and runs the command, while `provisional`,
+// `cleanup` and `recovery` take the mutation lock, load the run, check
+// its decision state, and then run the command. Inner verbs implemented
+// so far: roce_ipv4_plan/local, bash -c, state_set, and the nccl peer
+// helpers; anything else reports not-implemented. Dispatch lists
+// _run-command as a tail opt-out, so the tail skips accept/rollback.
+func RunCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) < 1 {
+		return 1
 	}
-	_ = stdout
-	_, _ = fmt.Fprintf(stderr, "dgx: _run-command %s: not yet implemented: shell-function dispatcher has no Go equivalent\n", mode)
-	return 1
+	mode := args[0]
+	inner := args[1:]
+	switch mode {
+	case "manual":
+		held, ok := lockInstallDeps(stderr, tx.LogDirFor(os.Getenv("HOME")))
+		if !ok {
+			return 1
+		}
+		defer unlockInstallDeps(held)
+		return runInnerCommand(inner, nil, stdin, stdout, stderr)
+	case "provisional", "cleanup", "recovery":
+		runID := os.Getenv("SPARK_RUN_ID")
+		if runID == "" {
+			runID = os.Getenv("RUN_ID")
+		}
+		tr, err := tx.Load(tx.LogDirFor(os.Getenv("HOME")), runID)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		defer tr.Release()
+		switch mode {
+		case "provisional":
+			if tr.Decision != tx.DecisionPending {
+				return 1
+			}
+			if _, err := os.Stat(tr.RunDir); err != nil {
+				return 1
+			}
+			if _, err := os.Stat(filepath.Join(tr.RunDir, "prepared")); err == nil {
+				return 1
+			}
+		case "cleanup":
+			if tr.Decision != tx.DecisionAccepted {
+				return 1
+			}
+		default: // recovery
+			if _, err := os.Stat(filepath.Join(tr.RunDir, "rolled-back")); err == nil {
+				if readActivePointer(tx.LogDirFor(os.Getenv("HOME"))) != runID {
+					return 1
+				}
+			}
+			if _, err := os.Stat(filepath.Join(tr.RunDir, "prepared")); err == nil {
+				if code := ResolveRunDecision(tr, stderr); code != 0 {
+					return code
+				}
+			}
+			if tr.Decision == tx.DecisionAccepted {
+				return 1
+			}
+		}
+		return runInnerCommand(inner, tr, stdin, stdout, stderr)
+	default:
+		return 1
+	}
+}
+
+// runInnerCommand dispatches one _run-command inner verb. tr is the loaded
+// peer run (nil for manual).
+func runInnerCommand(inner []string, tr *tx.Tx, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(inner) == 0 {
+		return 1
+	}
+	switch inner[0] {
+	case "bash":
+		if len(inner) < 3 || inner[1] != "-c" {
+			_, _ = fmt.Fprintf(stderr, "dgx: _run-command bash: want -c <script> [args...]\n")
+			return 1
+		}
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		out, serr, code, rerr := realRunner{}.localRun("bash", inner[1:], nil, data)
+		_, _ = fmt.Fprint(stdout, out)
+		_, _ = fmt.Fprint(stderr, serr)
+		if rerr != nil {
+			_, _ = fmt.Fprintln(stderr, rerr.Error())
+			return 1
+		}
+		return code
+	case "sudo":
+		if len(inner) < 1 {
+			return 1
+		}
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		out, serr, code, rerr := realRunner{}.localRun("sudo", inner[1:], nil, data)
+		_, _ = fmt.Fprint(stdout, out)
+		_, _ = fmt.Fprint(stderr, serr)
+		if rerr != nil {
+			_, _ = fmt.Fprintln(stderr, rerr.Error())
+			return 1
+		}
+		return code
+	case "state_set":
+		rest := inner[1:]
+		if len(rest) == 0 || len(rest)%2 != 0 {
+			_, _ = fmt.Fprintf(stderr, "dgx: _run-command state_set: want key/value pairs\n")
+			return 1
+		}
+		r := realRunner{}
+		if tr != nil {
+			if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+				return 1
+			}
+		}
+		var updates [][2]string
+		for i := 0; i < len(rest); i += 2 {
+			updates = append(updates, [2]string{rest[i], rest[i+1]})
+		}
+		if err := PublishPairState(os.Getenv("HOME"), updates); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		return 0
+	case "roce_ipv4_plan":
+		if len(inner) != 2 || inner[1] != "apply" {
+			return 1
+		}
+		r := realRunner{}
+		envRaw, _ := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".spark-fabric.env"))
+		if _, err := selectRoCEDevices(r, string(envRaw), "", os.Getenv("SSH_CONNECTION")); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		return 0
+	case "roce_ipv4_local":
+		if len(inner) != 2 || inner[1] != "apply" {
+			return 1
+		}
+		if tr == nil {
+			return 1
+		}
+		r := realRunner{}
+		envRaw, _ := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".spark-fabric.env"))
+		rows, err := selectRoCEDevices(r, string(envRaw), "", os.Getenv("SSH_CONNECTION"))
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if len(rows) == 0 {
+			return 1
+		}
+		// No tune.Plan for peer apply; write the policy directly via the
+		// local apply path with an empty plan (values come from rows).
+		return rocePeerApply(r, tr, rows, stdout, stderr)
+	case "nccl_reserve_stage":
+		if len(inner) != 2 {
+			return 1
+		}
+		if err := ncclReserveStage(inner[1]); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		return 0
+	case "nccl_build_id":
+		id, err := ReadActiveBuildID(mustLedger())
+		if err != nil || id == "" {
+			// Legacy when unset.
+			_, _ = fmt.Fprint(stdout, "legacy")
+			return 0
+		}
+		_, _ = fmt.Fprint(stdout, id)
+		return 0
+	case "nccl_artifact":
+		if len(inner) != 3 || inner[1] != "inventory" {
+			return 1
+		}
+		digest, err := ncclInventoryDigest(inner[2])
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		_, _ = fmt.Fprint(stdout, digest)
+		return 0
+	case "mesh_netplan_stage":
+		if tr == nil {
+			_, _ = fmt.Fprintf(stderr, "dgx: _run-command mesh_netplan_stage: no transaction\n")
+			return 1
+		}
+		data, err := io.ReadAll(stdin)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if len(data) == 0 {
+			_, _ = fmt.Fprintf(stderr, "dgx: _run-command mesh_netplan_stage: empty netplan\n")
+			return 1
+		}
+		r := realRunner{}
+		mode, err := snapshotAndJournal(r, tr, directNetplan, true)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if err := r.writeTarget(directNetplan, data, mode, true); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		return 0
+	case "mesh_netplan_apply":
+		r := realRunner{}
+		if _, serr, code, err := r.localRun("sudo", []string{"netplan", "apply"}, nil, nil); err != nil || code != 0 {
+			if serr != "" {
+				_, _ = fmt.Fprint(stderr, serr)
+			}
+			_, _ = fmt.Fprintf(stderr, "dgx: _run-command mesh_netplan_apply: netplan apply (exit %d)\n", code)
+			return 1
+		}
+		return 0
+	default:
+		_, _ = fmt.Fprintf(stderr, "dgx: _run-command: not yet implemented: %s\n", inner[0])
+		return 1
+	}
+}
+
+// rocePeerApply applies roce-ipv4-only locally on a peer under its loaded
+// run (no tune.Plan: rows carry the values, the policy is rendered here).
+func rocePeerApply(r runner, tr *tx.Tx, rows []sysctl.RoCEIPv4Row, stdout, stderr io.Writer) int {
+	confStat, err := r.statPath(sysctl.RoCEIPv4ConfPath, true)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	mode, err := snapshotAndJournal(r, tr, sysctl.RoCEIPv4ConfPath, true)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	if confStat.kind == "absent" {
+		content, err := sysctl.RoCEIPv4Conf(rows)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if err := r.writeTarget(sysctl.RoCEIPv4ConfPath, content, mode, true); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+	}
+	host, _ := os.Hostname()
+	w := &printer{w: stdout}
+	for _, row := range rows {
+		key := "net/ipv6/conf/" + row.Name + "/disable_ipv6"
+		raw, err := r.readPath("/proc/sys/net/ipv6/conf/"+row.Name+"/disable_ipv6", false)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		current := strings.TrimSpace(string(raw))
+		addr, err := r.readPath("/sys/class/net/"+row.Name+"/address", false)
+		if err != nil || strings.TrimSpace(string(addr)) != row.MAC {
+			_, _ = fmt.Fprintln(stderr, "tune: roce-ipv4-only: identity changed on "+row.Name)
+			return 1
+		}
+		if current != "1" {
+			if err := tr.Journal(fmt.Sprintf("sudo sysctl -q -w %s=%s", key, current)); err != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+				return 1
+			}
+			if _, serr, code, err := r.localRun("sudo", []string{"sysctl", "-q", "-w", key + "=1"}, nil, nil); err != nil || code != 0 {
+				_, _ = fmt.Fprint(stderr, serr)
+				return 1
+			}
+			got, _, code, err := r.localRun("sysctl", []string{"-n", key}, nil, nil)
+			if err != nil || code != 0 || strings.TrimSpace(got) != "1" {
+				_, _ = fmt.Fprintln(stderr, "tune: roce-ipv4-only: verify "+key+" failed")
+				return 1
+			}
+		}
+		w.Printf("%s %s disable_ipv6=1\n", host, row.Name)
+	}
+	if err := verifyRoCE(r, rows); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
+	}
+	return 0
+}
+
+// ncclReserveStage mirrors nccl_reserve_stage: validate the run id, journal
+// the discard inverse, and create the stage dir with the dgx owner marker.
+func ncclReserveStage(id string) error {
+	runID := os.Getenv("SPARK_RUN_ID")
+	if runID == "" {
+		runID = os.Getenv("RUN_ID")
+	}
+	if id != runID || !validNCCLHex32(id) {
+		return fmt.Errorf("commands: nccl reserve: id does not match run")
+	}
+	home := os.Getenv("HOME")
+	root := filepath.Join(home, ".local", "share", "spark-pair-nccl", "builds")
+	dir := filepath.Join(root, id)
+	if err := os.MkdirAll(root, 0o700); err != nil {
+		return err
+	}
+	if info, err := os.Lstat(root); err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("commands: nccl reserve: unsafe store")
+	}
+	if _, err := os.Lstat(dir); err == nil {
+		return fmt.Errorf("commands: nccl reserve: stage exists")
+	}
+	tr := tx.HeldTx()
+	if tr != nil {
+		// Journals the discard inverse with the oracle name so oracle
+		// replay also understands it (handler added for that purpose).
+		if err := tr.Journal("nccl_discard_stage " + id); err != nil {
+			return err
+		}
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, ".spark-owner"), []byte("dgx-nccl-v1 "+id+"\n"), 0o600)
+}
+
+// mustLedger loads the state ledger, empty on failure.
+func mustLedger() *state.Ledger {
+	ledger, _ := ledgerFromPath(statePath())
+	if ledger == nil {
+		ledger, _ = state.Load(statePath())
+	}
+	return ledger
+}
+
+// ncclInventoryDigest fingerprints the staged build artifacts.
+func ncclInventoryDigest(id string) (string, error) {
+	home := os.Getenv("HOME")
+	ncclSource, testsSource, _, err := SelectBuildPaths(id, home)
+	if err != nil {
+		return "", err
+	}
+	libPath := filepath.Join(ncclSource, "build", "lib", "libnccl.so.2")
+	if _, err := os.Stat(libPath); err != nil {
+		return "", fmt.Errorf("nccl: inventory: %w", err)
+	}
+	binPath := filepath.Join(testsSource, "build", "all_reduce_perf")
+	if _, err := os.Stat(binPath); err != nil {
+		return "", fmt.Errorf("nccl: inventory: %w", err)
+	}
+	if resolved, err := filepath.EvalSymlinks(libPath); err == nil {
+		libPath = resolved
+	}
+	if resolved, err := filepath.EvalSymlinks(binPath); err == nil {
+		binPath = resolved
+	}
+	return nccl.Fingerprint(libPath, binPath)
 }

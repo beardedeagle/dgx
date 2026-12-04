@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/beardedeagle/dgx/internal/atomic"
@@ -49,9 +50,8 @@ const (
 )
 
 // elevatedStatFormat is the GNU stat -c format for elevated capture: raw mode
-// (hex), uid, gid, atime and mtime in epoch seconds (%x/%y), one per line.
-// Times come back at second precision (restore re-applies them within a
-// second). Linux-only (the DGX target); BSD stat has no -c.
+// (hex), uid, gid, atime and mtime (human %x/%y with nanoseconds), one per
+// line. Linux-only (the DGX target); BSD stat has no -c.
 var elevatedStatFormat = "%f\n%u\n%g\n%x\n%y\n"
 
 // SnapshotName returns the snapshot key for path: sha256hex(path),
@@ -407,10 +407,15 @@ func elevatedCaptureArgv(path string) (statArgv, readlinkArgv, catArgv []string)
 	return statArgv, readlinkArgv, catArgv
 }
 
-// parseGNUStatTime parses one GNU stat -c %x/%y line (epoch seconds) to
-// ns since the epoch.
+// parseGNUStatTime parses one GNU stat -c %x/%y line (human time with
+// nanoseconds) to ns since the epoch. A bare integer is accepted as seconds.
 func parseGNUStatTime(s string) (int64, error) {
 	s = strings.TrimSpace(s)
+	for _, layout := range []string{"2006-01-02 15:04:05.999999999 -0700", "2006-01-02 15:04:05 -0700"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UnixNano(), nil
+		}
+	}
 	sec, err := strconv.ParseInt(s, 10, 64)
 	if err != nil {
 		return 0, fmt.Errorf("tx: capture: parse stat time %q: %w", s, err)

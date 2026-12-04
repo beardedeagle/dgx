@@ -1109,15 +1109,27 @@ func self(r runner, args []string, stdout, stderr io.Writer) int {
 }
 
 // RollbackLocal implements self --rollback and the local half of pair
-// --rollback: a journaled mesh-netplan/hosts removal with the published
-// layout cleared. Direct ownership removes the mesh guard netplan; the
-// existing layout keeps the owner's addresses with an explanatory line.
-// Other layouts remove the switched netplan via the reset helper or a
-// journaled sudo rm. Per-node failures are reported and exit non-zero.
+// --rollback: a manual mesh-netplan/hosts removal with the published layout
+// cleared. It runs under the manual lock with no transaction, like the
+// oracle's manual_mutation rollback_local, so it never leaves a pending run
+// for recover to undo. Direct ownership removes the mesh guard netplan, the
+// hosts block, the ownership store, and the layout; the existing layout keeps
+// the owner's addresses with an explanatory line. Other layouts remove the
+// switched netplan via the reset helper or a direct sudo rm. The RoCE IPv4
+// restore runs first; direct steps stop on the first failure.
 func RollbackLocal(r runner, stdout, stderr io.Writer) int {
 	printer := &printer{w: stdout}
 	if !requireNotRoot() || r.isRoot() {
 		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
+	}
+	held, ok := lockInstallDeps(stderr, tx.LogDirFor(os.Getenv("HOME")))
+	if !ok {
+		return 1
+	}
+	defer unlockInstallDeps(held)
+	if err := roceRestoreDirect(r, stdout, stderr); err != nil {
+		_, _ = fmt.Fprintln(stderr, err.Error())
+		return 1
 	}
 	hostname, _ := os.Hostname()
 	token, err := probeMeshOwnership(r, meshStoreDir, directNetplan)
@@ -1128,39 +1140,44 @@ func RollbackLocal(r runner, stdout, stderr io.Writer) int {
 	if err != nil {
 		return requireFail(stderr, "unable to verify direct fabric ownership on "+hostname)
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
-	if err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
-		return 1
-	}
-	defer tr.Release()
-	var failed bool
 	if ownership == "direct" {
-		if err := meshNetplanRemove(r, tr); err != nil {
+		// Inverse of apply: hosts block and ownership store first, the
+		// netplan apply last so removal never races the live config.
+		if err := removeHostsBlockDirect(r); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
-			failed = true
+			return 1
 		}
-		if err := RemoveHostsBlock(tr, r); err != nil {
+		if err := clearOwnershipStore(r); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
-			failed = true
+			return 1
 		}
-		if err := publishLayoutClear(r, tr); err != nil {
+		if err := meshNetplanRemoveDirect(r); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
-			failed = true
+			return 1
 		}
-		if !failed {
-			printer.Printf("Removed %s and the mesh registration.\n", directNetplan)
+		if err := PublishPairState(os.Getenv("HOME"), [][2]string{{"fabric_layout", ""}}); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
 		}
-	} else if fabric.ExistingFabric(fabricLayout()) || (pathExists(r, syncNetplanFile) && !pathExists(r, netplanFile)) {
+		printer.Printf("Removed %s and the mesh registration.\n", directNetplan)
+		printer.Printf("Note: SSH keys, ~/.ssh/config, sudo/sysctl/sshd changes left in place.\n")
+		return 0
+	}
+	var failed bool
+	if fabric.ExistingFabric(fabricLayout()) || (pathExists(r, syncNetplanFile) && !pathExists(r, netplanFile)) {
 		printer.Printf("Existing fabric addresses and MTU are managed outside spark-pair-setup.\n")
 	} else {
-		// Switched layout: reset helper when present, else journaled removal.
+		// Switched layout: reset helper when executable, else direct removal.
 		helper := "/usr/local/sbin/spark-net-reset"
-		if _, _, code, err := r.localRun("sudo", []string{"-n", helper}, nil, nil); err == nil && code == 0 {
-			printer.Printf("Reset network config via %s (no password needed).\n", helper)
-		} else if _, serr, code, err := r.localRun("sudo", []string{helper}, nil, nil); err == nil && code == 0 {
-			printer.Printf("Reset network config via %s.\n", helper)
-			_ = serr
+		if isExecutablePath(r, helper) {
+			if _, _, code, err := r.localRun("sudo", []string{"-n", helper}, nil, nil); err == nil && code == 0 {
+				printer.Printf("Reset network config via %s (no password needed).\n", helper)
+			} else if _, serr, code, err := r.localRun("sudo", []string{helper}, nil, nil); err == nil && code == 0 {
+				printer.Printf("Reset network config via %s.\n", helper)
+				_ = serr
+			} else {
+				failed = true
+			}
 		} else if pathExists(r, netplanFile) {
 			if _, serr, code, err := r.localRun("sudo", []string{"rm", "-f", netplanFile}, nil, nil); err != nil || code != 0 {
 				if serr != "" {
@@ -1181,11 +1198,11 @@ func RollbackLocal(r runner, stdout, stderr io.Writer) int {
 			printer.Printf("Nothing to roll back here (%s not present).\n", netplanFile)
 		}
 	}
-	if err := RemoveHostsBlock(tr, r); err != nil {
+	if err := removeHostsBlockDirect(r); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		failed = true
 	}
-	if ownership != "direct" && failed {
+	if failed {
 		_, _ = fmt.Fprintln(stderr, "Network rollback incomplete; run 'self --rollback' on this node.")
 	}
 	printer.Printf("Note: SSH keys, ~/.ssh/config, sudo/sysctl/sshd changes left in place.\n")
@@ -1196,15 +1213,22 @@ func RollbackLocal(r runner, stdout, stderr io.Writer) int {
 }
 
 // RollbackPair implements pair --rollback: local first for switched,
-// peers first for direct, mirroring rollback_pair. Each peer is rolled
-// back via peer self --rollback with a PTY for sudo prompting; failures
-// are reported per node and the command exits non-zero.
+// peers first for direct, mirroring rollback_pair. Direct comes from the
+// recorded layout or the flag. Each peer is rolled back via peer
+// self --rollback with a PTY for sudo prompting; failures are reported
+// per node and the command exits non-zero.
 func RollbackPair(r runner, flags PairFlags, stdout, stderr io.Writer) int {
 	w := &printer{w: stdout}
 	if !requireNotRoot() || r.isRoot() {
 		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
 	}
-	plan := PairRollbackPlan(flags.Positional, flags.Direct)
+	held, ok := lockInstallDeps(stderr, tx.LogDirFor(os.Getenv("HOME")))
+	if !ok {
+		return 1
+	}
+	defer unlockInstallDeps(held)
+	isDirect := flags.Direct || fabric.DirectFabric(fabricLayout())
+	plan := PairRollbackPlan(flags.Positional, isDirect)
 	var failedNodes []string
 	if !plan.Direct {
 		if code := rollbackLocalDirect(r, stdout, stderr); code != 0 {
@@ -1221,14 +1245,14 @@ func RollbackPair(r runner, flags PairFlags, stdout, stderr io.Writer) int {
 			failedNodes = append(failedNodes, peer)
 			continue
 		}
-		t, _ := os.Hostname()
-		code, runErr := peerRunBinaryTTY(peer, "0", "192.168", nil, stdout, stderr, dgxPath, "self", "--rollback")
-		_ = t
+		// Peer rollback is a manual mutation with no coordinator run:
+		// invoke the staged binary directly without env placeholders.
+		remote := shellJoinWords([]string{dgxPath, "self", "--rollback"})
+		code, runErr := sshPeerTTY(peer, true, remote, nil, stdout, stderr)
 		if runErr != nil || code != 0 {
 			_, _ = fmt.Fprintf(stderr, "Warning: rollback failed on %s; run 'self --rollback' there manually.\n", peer)
 			failedNodes = append(failedNodes, peer)
 		}
-		_ = plan
 	}
 	if plan.Direct {
 		if len(failedNodes) == 0 {
@@ -1256,32 +1280,52 @@ func rollbackLocalDirect(r runner, stdout io.Writer, stderr io.Writer) int {
 	return RollbackLocal(r, stdout, stderr)
 }
 
-// meshNetplanRemove journals and removes the direct-mesh netplan file.
-func meshNetplanRemove(r runner, tr *tx.Tx) error {
-	mode, err := snapshotAndJournal(r, tr, directNetplan, true)
-	if err != nil {
-		return err
-	}
-	_ = mode
-	if tr != nil {
-		if err := tr.Journal("sudo netplan apply"); err != nil {
-			return err
-		}
-	}
+// meshNetplanRemoveDirect removes the direct-mesh netplan file and reapplies
+// netplan, without a transaction (manual rollback path).
+func meshNetplanRemoveDirect(r runner) error {
 	if _, serr, code, err := r.localRun("sudo", []string{"rm", "-f", directNetplan}, nil, nil); err != nil || code != 0 {
-		return fmt.Errorf("commands: rollback: remove %s (exit %d): %w", directNetplan, code, fmt.Errorf("%s", serr))
+		return fmt.Errorf("commands: rollback: remove %s (exit %d): %s", directNetplan, code, trimmedErr(serr))
 	}
 	if _, serr, code, err := r.localRun("sudo", []string{"netplan", "apply"}, nil, nil); err != nil || code != 0 {
-		return fmt.Errorf("commands: rollback: netplan apply (exit %d): %w", code, fmt.Errorf("%s", serr))
+		return fmt.Errorf("commands: rollback: netplan apply (exit %d): %s", code, trimmedErr(serr))
 	}
 	return nil
 }
 
-// publishLayoutClear publishes fabric_layout="" through a journaled
-// snapshot so rollback itself is recoverable.
-func publishLayoutClear(r runner, tr *tx.Tx) error {
-	if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+// removeHostsBlockDirect strips the managed hosts block without a
+// transaction, preserving the file mode.
+func removeHostsBlockDirect(r runner) error {
+	si, err := r.statPath(hostsPathFile, true)
+	if err != nil {
 		return err
 	}
-	return PublishPairState(os.Getenv("HOME"), [][2]string{{"fabric_layout", ""}})
+	mode := os.FileMode(0o644)
+	if si.kind == "file" {
+		mode = os.FileMode(si.mode)
+	}
+	raw, err := r.readPath(hostsPathFile, true)
+	if err != nil {
+		return err
+	}
+	return r.writeTarget(hostsPathFile, []byte(RenderHostsRemove(string(raw))), mode, true)
+}
+
+// clearOwnershipStore removes the root-owned mesh store so a fresh self can
+// proceed after a direct rollback. The mesh guard is not yet ported, so the
+// store is removed directly; Sync-file and timer cleanup stays with the
+// future guard work.
+func clearOwnershipStore(r runner) error {
+	if _, serr, code, err := r.localRun("sudo", []string{"rm", "-rf", "--", meshStoreDir}, nil, nil); err != nil || code != 0 {
+		return fmt.Errorf("commands: rollback: clear ownership %s (exit %d): %s", meshStoreDir, code, trimmedErr(serr))
+	}
+	return nil
+}
+
+// isExecutablePath reports whether path is an executable regular file.
+func isExecutablePath(r runner, path string) bool {
+	si, err := r.statPath(path, false)
+	if err != nil {
+		return false
+	}
+	return si.kind == "file" && si.mode&0o111 != 0
 }

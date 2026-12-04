@@ -1,7 +1,9 @@
 package commands
 
 import (
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -257,9 +259,20 @@ func capturePolicyBaseline(r runner, tr *tx.Tx, logDir, policy string) error {
 		return fmt.Errorf("commands: invalid %s baseline: %s", policy, baseline)
 	}
 	if !doneExists {
-		marker := tune.BaselineMarker(policy)
+		markers := []string{tune.BaselineMarker(policy), "dgx tune-" + policy}
 		for _, idx := range []int{0, len(paths) - 1} {
-			if raw, rerr := r.readPath(paths[idx], true); rerr == nil && bytesContains(raw, []byte(marker)) {
+			raw, rerr := r.readPath(paths[idx], true)
+			if rerr != nil {
+				continue
+			}
+			tuned := false
+			for _, marker := range markers {
+				if bytesContains(raw, []byte(marker)) {
+					tuned = true
+					break
+				}
+			}
+			if tuned {
 				//nolint:staticcheck // verbatim oracle diagnostic
 				return fmt.Errorf("commands: cannot restore %s policy: missing %s; retaining managed files.", policy, baseline)
 			}
@@ -311,6 +324,145 @@ func capturePolicyBaseline(r runner, tr *tx.Tx, logDir, policy string) error {
 		return fmt.Errorf("commands: baseline %s: publish: %w", baseline, err)
 	}
 	return nil
+}
+
+// restoreSnapshotDir restores target from one tx snapshot directory
+// (metadata.json, before, elevated, link/referent sidecars).
+func restoreSnapshotDir(r runner, snapDir, target string) error {
+	type snapMeta struct {
+		Kind string `json:"kind"`
+		Mode int64  `json:"mode"`
+	}
+	raw, err := os.ReadFile(filepath.Join(snapDir, "metadata.json"))
+	if err != nil {
+		return fmt.Errorf("commands: baseline restore %s: %w", target, err)
+	}
+	var meta snapMeta
+	if err := json.Unmarshal(raw, &meta); err != nil {
+		return fmt.Errorf("commands: baseline restore %s: %w", target, err)
+	}
+	elevatedRaw, _ := os.ReadFile(filepath.Join(snapDir, "elevated"))
+	elevated := strings.TrimSpace(string(elevatedRaw)) == "1"
+	mode := os.FileMode(0o644)
+	if meta.Mode != 0 {
+		mode = os.FileMode(meta.Mode)
+	}
+	switch meta.Kind {
+	case "absent":
+		_, _, _, err := r.localRun("sudo", []string{"rm", "-f", "--", target}, nil, nil)
+		return err
+	case "directory":
+		if _, serr, code, err := r.localRun("sudo", []string{"mkdir", "-p", "--", target}, nil, nil); err != nil || code != 0 {
+			return fmt.Errorf("commands: baseline restore %s: mkdir (exit %d): %s", target, code, trimmedErr(serr))
+		}
+		if err := r.writeTarget(target, []byte{}, mode, elevated); err == nil {
+			_ = err
+		}
+		// Mode fixup via chmod (writeTarget on a dir writes a file; use chmod).
+		if _, serr, code, err := r.localRun("sudo", []string{"chmod", fmt.Sprintf("%04o", mode), "--", target}, nil, nil); err != nil || code != 0 {
+			return fmt.Errorf("commands: baseline restore %s: chmod (exit %d): %s", target, code, trimmedErr(serr))
+		}
+		return nil
+	case "link":
+		data, err := os.ReadFile(filepath.Join(snapDir, "link"))
+		if err != nil {
+			return fmt.Errorf("commands: baseline restore %s: %w", target, err)
+		}
+		args := []string{"ln", "-sfn", "--", string(data), target}
+		if elevated {
+			args = append([]string{"sudo"}, args...)
+			_, serr, code, err := r.localRun(args[0], args[1:], nil, nil)
+			if err != nil || code != 0 {
+				return fmt.Errorf("commands: baseline restore %s: symlink (exit %d): %s", target, code, trimmedErr(serr))
+			}
+		} else {
+			if _, serr, code, err := r.localRun(args[0], args[1:], nil, nil); err != nil || code != 0 {
+				return fmt.Errorf("commands: baseline restore %s: symlink (exit %d): %s", target, code, trimmedErr(serr))
+			}
+		}
+		if refPath, err := os.ReadFile(filepath.Join(snapDir, "referent-path")); err == nil {
+			refDir := filepath.Join(snapDir, "referent")
+			if _, err := os.Stat(refDir); err == nil {
+				return restoreSnapshotDir(r, refDir, strings.TrimSpace(string(refPath)))
+			}
+		}
+		return nil
+	case "file":
+		before, err := os.ReadFile(filepath.Join(snapDir, "before"))
+		if err != nil {
+			return fmt.Errorf("commands: baseline restore %s: %w", target, err)
+		}
+		return r.writeTarget(target, before, mode, elevated)
+	default:
+		return fmt.Errorf("commands: baseline restore %s: unsupported kind %q", target, meta.Kind)
+	}
+}
+
+// restoreFileBaseline restores one single-file baseline (fstab/docker).
+// A missing baseline is a no-op (legacy .spark-bak handling covers it).
+func restoreFileBaseline(r runner, logDir, name, target string) error {
+	dir := tune.FileBaselineDir(logDir, name)
+	if _, err := os.Lstat(dir); err != nil {
+		return nil
+	}
+	return restoreSnapshotDir(r, dir, target)
+}
+
+// restorePolicyBaseline restores one policy baseline (swap/oom): files in
+// reverse, then policy state, recording .done and dropping the baseline.
+// Missing baselines are a no-op.
+func restorePolicyBaseline(r runner, logDir, policy string, stdout, stderr io.Writer) error {
+	paths, err := tune.BaselinePaths(policy)
+	if err != nil {
+		return err
+	}
+	baseline := tune.BaselineDir(logDir, policy)
+	if _, err := os.Lstat(baseline); err != nil {
+		return nil
+	}
+	raw, err := os.ReadFile(filepath.Join(baseline, "state"))
+	if err != nil {
+		return fmt.Errorf("commands: invalid %s baseline: %s", policy, baseline)
+	}
+	if err := tune.ParsePolicyState(raw, policy); err != nil {
+		return fmt.Errorf("commands: invalid %s baseline: %s", policy, baseline)
+	}
+	for i := len(paths) - 1; i >= 0; i-- {
+		slot := tune.BaselineSlot(baseline, i)
+		if _, err := os.Stat(filepath.Join(slot, "metadata.json")); err != nil {
+			return fmt.Errorf("commands: invalid %s baseline: %s", policy, baseline)
+		}
+		// Directory slot that was absent and is now a dir: rmdir (oracle).
+		if metaRaw, err := os.ReadFile(filepath.Join(slot, "metadata.json")); err == nil {
+			var meta struct {
+				Kind string `json:"kind"`
+			}
+			if _ = json.Unmarshal(metaRaw, &meta); meta.Kind == "absent" {
+				if info, err := r.statPath(paths[i], true); err == nil && info.kind == "directory" {
+					if _, _, _, err := r.localRun("sudo", []string{"rmdir", "--ignore-fail-on-non-empty", "--", paths[i]}, nil, nil); err != nil {
+						return err
+					}
+					continue
+				}
+			}
+		}
+		if err := restoreSnapshotDir(r, slot, paths[i]); err != nil {
+			return err
+		}
+	}
+	if err := policyStateRestore(r, policy, filepath.Join(baseline, "state"), stdout, stderr); err != nil {
+		return err
+	}
+	if policy == tune.PolicySwap {
+		if _, serr, code, err := r.localRun("sudo", []string{"sysctl", "--system"}, nil, nil); err != nil || code != 0 {
+			return fmt.Errorf("commands: policy restore %s: sysctl --system (exit %d): %s", policy, code, trimmedErr(serr))
+		}
+	}
+	if err := os.WriteFile(tune.BaselineDonePath(logDir, policy), []byte("restored\n"), 0o600); err != nil {
+		return err
+	}
+	_, _, _, err = r.localRun("sudo", []string{"rm", "-rf", "--", baseline}, nil, nil)
+	return err
 }
 
 func bytesContains(b, sub []byte) bool {

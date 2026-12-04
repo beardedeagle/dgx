@@ -30,6 +30,9 @@ import (
 //
 // Returns: 0 on accept (or successful restore), 1 otherwise.
 func ClientServe(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	// A dropped Mac channel must not SIGPIPE-kill the process (141);
+	// writes fail with EPIPE instead and rollback goes to the log file.
+	signal.Ignore(syscall.SIGPIPE)
 	done := make(chan struct{})
 	defer close(done)
 	sigCh := make(chan os.Signal, 1)
@@ -53,7 +56,7 @@ func ClientServe(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 				}
 				held.Release()
 			}
-			os.Exit(1)
+			os.Exit(129)
 		case <-done:
 			return
 		}
@@ -105,7 +108,17 @@ func ClientServe(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 0
 	default:
 		if held := tx.HeldTx(); held != nil {
-			_ = held.Rollback(held.LogFile, stderr)
+			// A dropped channel leaves stderr closed; log the rollback.
+			if held.LogFile != "" {
+				if f, err := os.OpenFile(held.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600); err == nil {
+					_ = held.Rollback(held.LogFile, f)
+					_ = f.Close()
+				} else {
+					_ = held.Rollback(held.LogFile, stderr)
+				}
+			} else {
+				_ = held.Rollback(held.LogFile, stderr)
+			}
 			held.Release()
 		}
 		return 1

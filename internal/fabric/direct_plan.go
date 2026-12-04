@@ -41,14 +41,22 @@ func PlanDirectFabric(roster, directory, base, mtu string, prior DirectPrior, ta
 
 func planDirectFabric(roster, directory, base, mtu string, prior DirectPrior, takingSync bool) error {
 	nodes := make(map[string]struct {
-		rank    int
-		control string
-		mgmt    netip.Prefix
+		rank     int
+		control  string
+		mgmtAddr netip.Addr
+		mgmtNet  netip.Prefix
 	})
-	ports := make(map[string]map[string]string)
+	// ports records per-iface hca and mtu for link MTU selection.
+	type portInfo struct {
+		hca string
+		mtu int
+	}
+	ports := make(map[string]map[string]portInfo)
 	observations := make(map[string]map[string][]string)
 	rankOf := make(map[string]int)
 	seenMACs := make(map[string]string)
+	macByEnd := make(map[string]string)
+	var order []string
 	for _, entry := range strings.Fields(roster) {
 		name, rankStr, ok := strings.Cut(entry, "=")
 		if !ok {
@@ -84,20 +92,28 @@ func planDirectFabric(roster, directory, base, mtu string, prior DirectPrior, ta
 			return fmt.Errorf("fabric: direct plan: %s: invalid control", name)
 		}
 		mgmt, err := netip.ParsePrefix(inv.Management)
+		var mgmtAddr netip.Addr
+		var mgmtNet netip.Prefix
 		if err != nil {
 			addr, err2 := netip.ParseAddr(inv.Management)
 			if err2 != nil {
 				return fmt.Errorf("fabric: direct plan: %s: invalid management", name)
 			}
-			mgmt = netip.PrefixFrom(addr, 24)
+			mgmtAddr = addr
+			mgmtNet = netip.PrefixFrom(addr, 24).Masked()
+		} else {
+			mgmtAddr = mgmt.Addr()
+			mgmtNet = mgmt.Masked()
 		}
 		nodes[name] = struct {
-			rank    int
-			control string
-			mgmt    netip.Prefix
-		}{rank: rank, control: inv.Control, mgmt: mgmt.Masked()}
+			rank     int
+			control  string
+			mgmtAddr netip.Addr
+			mgmtNet  netip.Prefix
+		}{rank: rank, control: inv.Control, mgmtAddr: mgmtAddr, mgmtNet: mgmtNet}
 		rankOf[name] = rank
-		ports[name] = make(map[string]string)
+		order = append(order, name)
+		ports[name] = make(map[string]portInfo)
 		observations[name] = make(map[string][]string)
 		for iface, pp := range inv.Ports {
 			mac := strings.ToLower(pp.Mac)
@@ -108,7 +124,8 @@ func planDirectFabric(roster, directory, base, mtu string, prior DirectPrior, ta
 				return fmt.Errorf("fabric: direct plan: duplicate MAC")
 			}
 			seenMACs[mac] = name + "/" + iface
-			ports[name][iface] = pp.HCA
+			macByEnd[name+"/"+iface] = mac
+			ports[name][iface] = portInfo{hca: pp.HCA, mtu: pp.MTU}
 			obs := probe[iface]
 			if len(obs) == 0 {
 				return fmt.Errorf("fabric: direct plan: %s/%s: no neighbor", name, iface)
@@ -123,9 +140,9 @@ func planDirectFabric(roster, directory, base, mtu string, prior DirectPrior, ta
 	first := true
 	for _, v := range nodes {
 		if first {
-			mgmtNet = v.mgmt
+			mgmtNet = v.mgmtNet
 			first = false
-		} else if v.mgmt != mgmtNet {
+		} else if v.mgmtNet != mgmtNet {
 			return fmt.Errorf("fabric: direct plan: subnet mismatch")
 		}
 	}
@@ -153,43 +170,71 @@ func planDirectFabric(roster, directory, base, mtu string, prior DirectPrior, ta
 			pools = append(pools, p.Masked())
 		}
 	}
-	// Build edges: complete graph for simplicity (probe already validated)
+	// Build one edge per observed lane (parallel cables stay separate).
 	type edge struct{ left, right string }
 	var edges []edge
-	for name := range nodes {
+	seenEdge := map[string]bool{}
+	for _, name := range order {
 		for peer := range nodes {
-			if name >= peer {
+			if name == peer {
 				continue
 			}
-			// Use first iface pair for offline (assume one link per pair)
-			// Find one iface from each that observes the other
 			for iface := range ports[name] {
 				for _, mac := range observations[name][iface] {
 					if peerEnd, ok := seenMACs[strings.ToLower(mac)]; ok {
-						peerName, peerIface, _ := strings.Cut(peerEnd, "/")
+						peerName, _, _ := strings.Cut(peerEnd, "/")
 						if peerName == peer {
-							edges = append(edges, edge{left: name + "/" + iface, right: peerName + "/" + peerIface})
-							goto nextPair
+							key := name + "/" + iface + "|" + peerEnd
+							rev := peerEnd + "|" + name + "/" + iface
+							if seenEdge[key] || seenEdge[rev] {
+								continue
+							}
+							seenEdge[key] = true
+							edges = append(edges, edge{left: name + "/" + iface, right: peerEnd})
 						}
 					}
 				}
 			}
-		nextPair:
 		}
 	}
-	// Allocate /30s sequentially
-	addresses := make(map[string]netip.Prefix)
-	appliedMTU := make(map[string]int)
+	sort.Slice(edges, func(i, j int) bool {
+		if edges[i].left != edges[j].left {
+			return edges[i].left < edges[j].left
+		}
+		return edges[i].right < edges[j].right
+	})
+	// Allocate /30s sequentially: left gets .1, right gets .2.
+	addresses := make(map[string]netip.Addr)
+	applMTU := make(map[string]int)
+	appliedMTU := applMTU
 	allocated := []netip.Prefix{}
 	var occupied []netip.Prefix
 	for _, e := range edges {
-		target := 9000
+		ln, li, _ := strings.Cut(e.left, "/")
+		rn, ri, _ := strings.Cut(e.right, "/")
+		var target int
 		if mtu != "" {
 			v, err := strconv.Atoi(mtu)
 			if err != nil {
 				return fmt.Errorf("fabric: direct plan: invalid mtu")
 			}
 			target = v
+		} else {
+			a := ports[ln][li].mtu
+			b := ports[rn][ri].mtu
+			if a == 0 {
+				a = b
+			}
+			if b == 0 {
+				b = a
+			}
+			target = a
+			if b < target {
+				target = b
+			}
+			if target == 0 {
+				target = 9000
+			}
 		}
 		appliedMTU[e.left] = target
 		appliedMTU[e.right] = target
@@ -200,8 +245,12 @@ func planDirectFabric(roster, directory, base, mtu string, prior DirectPrior, ta
 		if err != nil {
 			return err
 		}
-		addresses[e.left] = net
-		addresses[e.right] = net
+		hosts := hostsOf(net)
+		if len(hosts) < 2 {
+			return fmt.Errorf("fabric: direct plan: bad /30")
+		}
+		addresses[e.left] = hosts[0]
+		addresses[e.right] = hosts[1]
 		occupied = append(occupied, net)
 		allocated = append(allocated, net)
 	}
@@ -209,10 +258,11 @@ func planDirectFabric(roster, directory, base, mtu string, prior DirectPrior, ta
 		return err
 	}
 	// Write per-node files
-	for name, rank := range rankOf {
+	for _, name := range order {
+		rank := rankOf[name]
 		hosts := []string{"# spark-pair-begin"}
-		for other := range nodes {
-			hosts = append(hosts, fmt.Sprintf("%s %s-mgmt", nodes[other].mgmt.Addr().String(), other))
+		for _, other := range order {
+			hosts = append(hosts, fmt.Sprintf("%s %s-mgmt", nodes[other].mgmtAddr.String(), other))
 		}
 		var config []string
 		var paths []string
@@ -227,19 +277,14 @@ func planDirectFabric(roster, directory, base, mtu string, prior DirectPrior, ta
 				peerName, _, _ := strings.Cut(dir.peer, "/")
 				idx := counts[peerName]
 				counts[peerName]++
-				addr := addresses[dir.me]
-				hosts2 := hostsOf(addr)
-				if len(hosts2) < 2 {
-					continue
-				}
-				own := hosts2[0].String() + "/30"
-				other := hosts2[1].String()
+				own := addresses[dir.me].String() + "/30"
+				other := addresses[dir.peer].String()
 				hosts = append(hosts, fmt.Sprintf("%s %s-cx%d", other, peerName, idx))
 				config = append(config, fmt.Sprintf("%s\t%s\t%d", meIface, own, appliedMTU[dir.me]))
-				peerMAC := seenMACs[dir.peer]
+				peerMAC := macByEnd[dir.peer]
 				paths = append(paths, fmt.Sprintf("%s\t%s\t%s\t%s\t%s", meIface, own, peerName, other, peerMAC))
-				if hca, ok := ports[name][meIface]; ok {
-					hcas = append(hcas, hca)
+				if pi, ok := ports[name][meIface]; ok {
+					hcas = append(hcas, pi.hca)
 				}
 			}
 		}
@@ -268,7 +313,7 @@ func planDirectFabric(roster, directory, base, mtu string, prior DirectPrior, ta
 		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("mesh-hcas-%d", rank)), []byte(strings.Join(hcaList, ",")+"\n"), 0o600); err != nil {
 			return err
 		}
-		aliases := []string{name + "-mgmt", nodes[name].mgmt.Addr().String()}
+		aliases := []string{name + "-mgmt", nodes[name].mgmtAddr.String()}
 		for _, c := range config {
 			parts := strings.Split(c, "\t")
 			if len(parts) >= 2 {

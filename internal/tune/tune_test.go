@@ -142,12 +142,9 @@ func TestPlanInstallDepsConditioning(t *testing.T) {
 		if !slices.Equal(plan.Update, []string{"apt-get", "update", "--error-on=any"}) {
 			t.Errorf("%s: Update = %v", tc.name, plan.Update)
 		}
-		wantInstall := append([]string{"apt-get", "install", "-y", "--no-install-recommends", "--no-remove"}, tc.want...)
+		wantInstall := append([]string{"DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "--no-remove"}, tc.want...)
 		if !slices.Equal(plan.Install, wantInstall) {
 			t.Errorf("%s: Install = %v, want %v", tc.name, plan.Install, wantInstall)
-		}
-		if !slices.Equal([]string{plan.InstallEnv["DEBIAN_FRONTEND"]}, []string{"noninteractive"}) {
-			t.Errorf("%s: InstallEnv = %v", tc.name, plan.InstallEnv)
 		}
 	}
 }
@@ -168,7 +165,7 @@ func TestPlanInstallDepsNoWorkAndOrder(t *testing.T) {
 	if err != nil {
 		t.Fatalf("PlanInstallDeps(none missing): %v", err)
 	}
-	if len(plan.Missing) != 0 || plan.Update != nil || plan.Install != nil || plan.InstallEnv != nil {
+	if len(plan.Missing) != 0 || plan.Update != nil || plan.Install != nil {
 		t.Errorf("none-missing plan = %+v, want empty", plan)
 	}
 }

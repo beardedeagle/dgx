@@ -588,3 +588,33 @@ func TestRollbackRestoresSnapshot(t *testing.T) {
 		t.Errorf("rolled-back marker missing: %v", err)
 	}
 }
+
+func TestRollbackRestoresOracleFileSnapshot(t *testing.T) {
+	tx, logDir := armTx(t)
+	path := filepath.Join(t.TempDir(), "oracle-cfg")
+	if err := os.WriteFile(path, []byte("old\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Capture(path, false); err != nil {
+		t.Fatalf("Capture: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	snapDir := filepath.Join(tx.RunDir, "file-"+SnapshotName(path))
+	oracle := "file_snapshot restore " + bashQuote(snapDir) + " " + bashQuote(path)
+	if err := tx.Journal(oracle); err != nil {
+		t.Fatalf("Journal: %v", err)
+	}
+	logPath := filepath.Join(logDir, "recovery.log")
+	if err := tx.Rollback(logPath, nil); err != nil {
+		t.Fatalf("Rollback: %v", err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "old\n" {
+		t.Errorf("content = %q, want old", got)
+	}
+}

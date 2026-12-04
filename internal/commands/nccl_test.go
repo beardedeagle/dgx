@@ -68,6 +68,28 @@ func ncclFake() *fakeRunner {
 		case "sudo":
 			return "", "", 0, nil
 		case "make":
+			// Simulate a real build product for each -C source dir.
+			for i, a := range args {
+				if a == "-C" && i+1 < len(args) {
+					src := args[i+1]
+					// Tests make carries MPI=1; NCCL make does not.
+					isTests := false
+					for _, b := range args {
+						if b == "MPI=1" {
+							isTests = true
+							break
+						}
+					}
+					if isTests {
+						_ = os.MkdirAll(filepath.Join(src, "build"), 0o755)
+						_ = os.WriteFile(filepath.Join(src, "build", "all_reduce_perf"), []byte("fake-perf\n"), 0o755)
+					} else {
+						_ = os.MkdirAll(filepath.Join(src, "build", "lib"), 0o755)
+						_ = os.WriteFile(filepath.Join(src, "build", "lib", "libnccl.so.2"), []byte("fake-nccl\n"), 0o644)
+						_ = os.Symlink("libnccl.so.2", filepath.Join(src, "build", "lib", "libnccl.so"))
+					}
+				}
+			}
 			return "", "", 0, nil
 		default:
 			return "", "", 0, nil
@@ -85,6 +107,10 @@ func runBuildNCCL(t *testing.T, f *fakeRunner, args ...string) (code int, out, s
 		}
 	})
 	home := t.TempDir()
+	// Resolve /var -> /private/var on macOS so owner validation passes.
+	if real, err := filepath.EvalSymlinks(home); err == nil {
+		home = real
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("SPARK_RUN_ID", "")
 	t.Setenv("SPARK_NCCL_REF", "v1")
@@ -982,9 +1008,18 @@ func TestCleanHelpers(t *testing.T) {
 }
 
 func TestBuildNCCLCommand(t *testing.T) {
-	code, out, _ := runBuildNCCL(t, ncclFake())
+	f := ncclFake()
+	code, out, _ := runBuildNCCL(t, f)
 	if code != 0 {
 		t.Fatalf("code = %d", code)
+	}
+	// One rank per host (two hosts -> -np 2, never 3).
+	for _, c := range f.callsTo("timeout") {
+		for i, a := range c.Args {
+			if a == "-np" && i+1 < len(c.Args) && c.Args[i+1] != "2" {
+				t.Errorf("-np = %s, want 2", c.Args[i+1])
+			}
+		}
 	}
 	if !strings.Contains(out, "Building NCCL v1 for GB10 (sm_121) and nccl-tests v1") {
 		t.Errorf("banner missing: %q", out)
@@ -993,7 +1028,7 @@ func TestBuildNCCLCommand(t *testing.T) {
 		t.Errorf("staged line missing: %q", out)
 	}
 	// Usage failure: no probe work, die text exact.
-	f := ncclFake()
+	f = ncclFake()
 	code, _, serr := runBuildNCCL(t, f, "--no-test", "extra")
 	if code != 1 || serr != "Error: usage: build-nccl [--no-test]\n" {
 		t.Errorf("usage = %d %q", code, serr)
@@ -1431,4 +1466,43 @@ func TestCleanPruneExecution(t *testing.T) {
 		t.Errorf("non-terminal prune should fail, out=%q serr=%q", oBuf.String(), serr)
 	}
 	_ = os.Remove(filepath.Join(logDir, "decision-"+runID))
+}
+
+func TestActivateBuildSnapshotsState(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SPARK_RUN_ID", "")
+	logDir := tx.LogDirFor(home)
+	tr, err := tx.Arm(logDir, "")
+	if err != nil {
+		t.Fatalf("Arm: %v", err)
+	}
+	defer tr.Release()
+	ledger, err := ledgerFromPath(statePath())
+	if err != nil {
+		t.Fatalf("ledger: %v", err)
+	}
+	f := &fakeRunner{}
+	var out, serr bytes.Buffer
+	if err := activateBuild(f, tr, ledger, home, "legacy", &out, &serr); err != nil {
+		t.Fatalf("activateBuild: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(tr.RunDir, "journal"))
+	if err != nil {
+		t.Fatalf("read journal: %v", err)
+	}
+	journal := string(raw)
+	if !strings.Contains(journal, "_restore-snapshot") || !strings.Contains(journal, ".spark-pair-state") {
+		t.Errorf("journal = %q, want state restore inverse", journal)
+	}
+	if strings.Contains(journal, "state_set") {
+		t.Errorf("journal = %q, want no state_set inverse", journal)
+	}
+	stateRaw, err := os.ReadFile(statePath())
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	if !strings.Contains(string(stateRaw), "nccl_active_build=") {
+		t.Errorf("state = %q, want activation keys", stateRaw)
+	}
 }

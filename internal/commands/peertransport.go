@@ -251,6 +251,7 @@ func peerRollbackInverse(target, dgxPath, runID string) string {
 
 // ensureSharedKeyConfigBlock writes the ~/.ssh/config block that picks the
 // shared key for fabric hosts, so peer undo can log in after revocation.
+// The Host list scopes to fabric aliases, never "*".
 func ensureSharedKeyConfigBlock() error {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -261,8 +262,7 @@ func ensureSharedKeyConfigBlock() error {
 		return err
 	}
 	path := filepath.Join(dir, "config")
-	priv, _ := SharedKeyPaths(home)
-	block := "# spark-pair-begin\nHost *\n\tIdentityFile " + priv + "\n# spark-pair-end\n"
+	block := "# spark-pair-begin\n# Limit automatic key selection to fabric hosts.\nHost *-cx0 *-cx1 *-cx2 *-cx3 *-mgmt\n    IdentityFile ~/.ssh/id_ed25519_shared\n    IdentitiesOnly yes\n# spark-pair-end\n"
 	raw, err := os.ReadFile(path)
 	text := string(raw)
 	if err == nil && strings.Contains(text, "# spark-pair-begin") {
@@ -272,6 +272,52 @@ func ensureSharedKeyConfigBlock() error {
 	}
 	text += block
 	return os.WriteFile(path, []byte(text), 0o600)
+}
+
+// stagedPeersPath is the persisted staged-peer list inside the run dir,
+// so an accepted recovery can resume the commit round in a new process.
+func stagedPeersPath(tr *tx.Tx) string {
+	return filepath.Join(tr.RunDir, "peers")
+}
+
+// saveStagedPeers persists the in-memory staged map into the run dir.
+func saveStagedPeers(tr *tx.Tx) {
+	if tr == nil || tr.RunDir == "" || len(peerStaged) == 0 {
+		return
+	}
+	var b strings.Builder
+	for target, dgxPath := range peerStaged {
+		b.WriteString(target)
+		b.WriteByte('\t')
+		b.WriteString(dgxPath)
+		b.WriteByte('\n')
+	}
+	_ = os.WriteFile(stagedPeersPath(tr), []byte(b.String()), 0o600)
+}
+
+// loadStagedPeers restores the staged map from the run dir when it is empty
+// (a recovery process). Returns true when a persisted list was found.
+func loadStagedPeers(tr *tx.Tx) bool {
+	if tr == nil || len(peerStaged) != 0 {
+		return len(peerStaged) != 0
+	}
+	raw, err := os.ReadFile(stagedPeersPath(tr))
+	if err != nil {
+		return false
+	}
+	loaded := false
+	for _, line := range strings.Split(string(raw), "\n") {
+		if line == "" {
+			continue
+		}
+		target, dgxPath, ok := strings.Cut(line, "\t")
+		if !ok || target == "" || dgxPath == "" {
+			continue
+		}
+		peerStaged[target] = dgxPath
+		loaded = true
+	}
+	return loaded
 }
 
 // PrepareRound asks every staged peer to vote (the oracle's
@@ -284,6 +330,8 @@ func ensureSharedKeyConfigBlock() error {
 //
 // Returns: 0 when every staged peer voted yes; 1 otherwise.
 func PrepareRound(tr *tx.Tx, stderr io.Writer) int {
+	loadStagedPeers(tr)
+	saveStagedPeers(tr)
 	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
 	for target, dgxPath := range peerStaged {
 		code, err := peerRunBinary(target, tr.RunID, base, nil, io.Discard, stderr, dgxPath, "_prepare-commit")
@@ -304,6 +352,7 @@ func PrepareRound(tr *tx.Tx, stderr io.Writer) int {
 //
 // Returns: 0 when every staged peer committed; 1 otherwise.
 func CommitRound(tr *tx.Tx, stderr io.Writer) int {
+	loadStagedPeers(tr)
 	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
 	failed := false
 	for target, dgxPath := range peerStaged {
@@ -314,6 +363,24 @@ func CommitRound(tr *tx.Tx, stderr io.Writer) int {
 		}
 	}
 	if failed {
+		return 1
+	}
+	return 0
+}
+
+// ResumeAcceptedCleanup resumes transaction_cleanup for an accepted run
+// after a coordinator crash: peer commits, then serving retained cleanup.
+// The caller finishes with Rollback (accepted done + delete) only when this
+// returns 0; a failure leaves the run accepted for retry.
+func ResumeAcceptedCleanup(tr *tx.Tx, stderr io.Writer) int {
+	loadStagedPeers(tr)
+	if CommitRound(tr, stderr) != 0 {
+		return 1
+	}
+	if ServingCommit(tr, stderr) != 0 {
+		return 1
+	}
+	if MtuSweepCommit(tr, stderr) != 0 {
 		return 1
 	}
 	return 0
@@ -417,22 +484,93 @@ func ReleaseRollbackOwner(tr *tx.Tx, logDir, runID string, stderr io.Writer) {
 	_, _ = fmt.Fprintf(stderr, "Local restoration finished; run %s remains owned until %s completes recovery.\n", runID, coordinator)
 }
 
-// coordinatorRoute parses the <RunDir>/coordinator payload PreparePeer
-// recorded (RUN_COORDINATOR / RUN_COORD_LOG_DIR / RUN_COORD_ALIAS lines).
+// coordinatorRoute resolves the coordinator route for a peer run. It reads
+// the Go payload (<RunDir>/coordinator) first, then falls back to the
+// oracle's declare -p context (<RunDir>/context, RUN_COORDINATOR /
+// RUN_COORD_LOG_DIR) so a run started by either binary can be resolved.
 func coordinatorRoute(runDir string) (coordinator, coordLogDir string) {
 	raw, err := os.ReadFile(filepath.Join(runDir, "coordinator"))
+	if err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			switch {
+			case strings.HasPrefix(line, "RUN_COORDINATOR="):
+				coordinator = strings.TrimPrefix(line, "RUN_COORDINATOR=")
+			case strings.HasPrefix(line, "RUN_COORD_LOG_DIR="):
+				coordLogDir = strings.TrimPrefix(line, "RUN_COORD_LOG_DIR=")
+			}
+		}
+		if coordinator != "" && coordLogDir != "" {
+			return coordinator, coordLogDir
+		}
+	}
+	return coordinatorFromContext(runDir)
+}
+
+// coordinatorFromContext parses the declare -p lines in <RunDir>/context
+// for RUN_COORDINATOR and RUN_COORD_LOG_DIR.
+func coordinatorFromContext(runDir string) (coordinator, coordLogDir string) {
+	raw, err := os.ReadFile(filepath.Join(runDir, "context"))
 	if err != nil {
 		return "", ""
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		switch {
-		case strings.HasPrefix(line, "RUN_COORDINATOR="):
-			coordinator = strings.TrimPrefix(line, "RUN_COORDINATOR=")
-		case strings.HasPrefix(line, "RUN_COORD_LOG_DIR="):
-			coordLogDir = strings.TrimPrefix(line, "RUN_COORD_LOG_DIR=")
+		for _, key := range []string{"RUN_COORDINATOR=", "RUN_COORD_LOG_DIR="} {
+			idx := strings.Index(line, key)
+			if idx < 0 {
+				continue
+			}
+			value, err := unquoteContextValue(strings.TrimSpace(line[idx+len(key):]))
+			if err != nil {
+				continue
+			}
+			if key == "RUN_COORDINATOR=" {
+				coordinator = value
+			} else {
+				coordLogDir = value
+			}
 		}
 	}
 	return coordinator, coordLogDir
+}
+
+// unquoteContextValue decodes one declare -p value: a double-quoted string
+// with backslash escapes or a plain token.
+func unquoteContextValue(s string) (string, error) {
+	if s == "" {
+		return "", fmt.Errorf("empty")
+	}
+	var b strings.Builder
+	if strings.HasPrefix(s, "\"") {
+		for i := 1; i < len(s); i++ {
+			if s[i] == '"' {
+				return b.String(), nil
+			}
+			if s[i] == '\\' && i+1 < len(s) {
+				i++
+				switch s[i] {
+				case 'n':
+					b.WriteByte('\n')
+				case 't':
+					b.WriteByte('\t')
+				case 'r':
+					b.WriteByte('\r')
+				default:
+					b.WriteByte(s[i])
+				}
+				continue
+			}
+			b.WriteByte(s[i])
+		}
+		return b.String(), nil
+	}
+	if strings.HasPrefix(s, "'") && strings.HasSuffix(s, "'") && len(s) >= 2 {
+		return strings.ReplaceAll(s[1:len(s)-1], `'\''`, `'`), nil
+	}
+	fields := strings.Fields(s)
+	if len(fields) > 0 {
+		return fields[0], nil
+	}
+	return s, nil
 }
 
 // peerPrepareReal mirrors peer_prepare: stage the binary, journal the peer

@@ -250,8 +250,15 @@ func TestCommitLocalHappy(t *testing.T) {
 	if decision != tx.DecisionAccepted {
 		t.Errorf("decision = %q, want accepted", decision)
 	}
-	if _, err := os.Stat(filepath.Join(logDir, "accepted-"+runID)); err != nil {
-		t.Errorf("accepted dir missing: %v", err)
+	record, err := os.ReadFile(filepath.Join(logDir, "decision-"+runID))
+	if err != nil {
+		t.Fatalf("read decision: %v", err)
+	}
+	if string(record) != runID+" accepted done\n" {
+		t.Errorf("decision record = %q, want accepted done", record)
+	}
+	if _, err := os.Stat(filepath.Join(logDir, "accepted-"+runID)); !os.IsNotExist(err) {
+		t.Errorf("accepted dir retained: %v", err)
 	}
 	if held := tx.HeldTx(); held != nil {
 		held.Release()

@@ -161,6 +161,24 @@ func benchFull(r runner, opts benchArgs, stdout, stderr io.Writer, w *printer) i
 	rdmaOK := r.lookPath("ibdev2netdev")
 	_ = stdout
 	w.Printf("Inventory: %d bytes; CUDA toolkit: %v; RDMA links: %v\n", len(inv), cudaOK, rdmaOK)
+	// CUDA/RDMA stages: record toolkit/version checks; bandwidth numbers
+	// need live GPUs/HCAs (hardware-verified separately).
+	if cudaOK {
+		out, _, code, err := r.localRun("nvcc", []string{"--version"}, nil, nil)
+		if err == nil && code == 0 && strings.TrimSpace(out) != "" {
+			w.Printf("CUDA: %s\n", strings.Fields(out)[3])
+		} else {
+			w.Printf("CUDA: version check failed\n")
+		}
+	}
+	if rdmaOK {
+		out, _, code, err := r.localRun("ibdev2netdev", []string{}, nil, nil)
+		if err == nil && code == 0 {
+			w.Printf("RDMA links: %d\n", len(strings.Fields(out)))
+		} else {
+			w.Printf("RDMA: version check failed\n")
+		}
+	}
 	var failed []string
 	for _, p := range peers {
 		target := p
@@ -176,13 +194,19 @@ func benchFull(r runner, opts benchArgs, stdout, stderr io.Writer, w *printer) i
 		return 1
 	}
 	ifaces, _ := detectIfaces()
-	var aggregate float64
-	count := 0
+	// Start every server, then run clients simultaneously (oracle --full
+	// measures per-port throughput concurrently, not sequentially).
+	type task struct {
+		cfg  benchCfg
+		dst  string
+		port int
+	}
+	var tasks []task
 	for _, p := range peers {
 		base := strings.TrimSuffix(strings.TrimSuffix(p, "-mgmt"), "-cx0")
 		indices := peerFabricIndices(hosts, base, ifaces, fabric.ManagementFabric(fabricLayout()))
 		if len(indices) == 0 {
-			indices = []string{"0"}
+			continue
 		}
 		for _, idx := range indices {
 			dst := hostsIP(hosts, base+"-cx"+idx)
@@ -194,23 +218,87 @@ func benchFull(r runner, opts benchArgs, stdout, stderr io.Writer, w *printer) i
 			if err != nil {
 				continue
 			}
-			go func(cfg benchCfg, dst string, port int) {
-				_, _, _, _ = r.localRun("ssh", benchSSHArgs(cfg.user, cfg.target, benchServerCmd(dst, port)), nil, nil)
-			}(cfg, dst, port)
-			time.Sleep(time.Second)
-			out, _, ccode, rerr := r.localRun("timeout", []string{"--kill-after=5", "30", "iperf3", "-c", dst, "-p", strconv.Itoa(port), "-P", "8", "-t", "10", "-J"}, nil, nil)
-			if rerr != nil || ccode != 0 {
-				continue
-			}
-			if sc, err := bench.ParseScore([]byte(out), 10, false); err == nil {
-				aggregate += sc.ScoreGbit
-				count++
-			}
+			tasks = append(tasks, task{cfg: cfg, dst: dst, port: port})
 		}
 	}
+	for _, tk := range tasks {
+		tk := tk
+		go func() {
+			_, _, _, _ = r.localRun("ssh", benchSSHArgs(tk.cfg.user, tk.cfg.target, benchServerCmd(tk.dst, tk.port)), nil, nil)
+		}()
+	}
+	time.Sleep(time.Second)
+	var aggregate float64
+	count := 0
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	for _, tk := range tasks {
+		tk := tk
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			out, _, ccode, rerr := r.localRun("timeout", []string{"--kill-after=5", "30", "iperf3", "-c", tk.dst, "-p", strconv.Itoa(tk.port), "-P", "8", "-t", "10", "-J"}, nil, nil)
+			if rerr != nil || ccode != 0 {
+				return
+			}
+			if sc, err := bench.ParseScore([]byte(out), 10, false); err == nil {
+				mu.Lock()
+				aggregate += sc.ScoreGbit
+				count++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
 	w.Printf("\nBenchmark summary (Gbit/s)\ndirection test source fabric IPs result\naggregate TCP: %s over %d path(s)\n", bench.FormatScore(aggregate), count)
 	if count == 0 {
 		_, _ = fmt.Fprintf(stderr, "Error: bench --full measured no paths\n")
+		return 1
+	}
+	if count != len(tasks) {
+		_, _ = fmt.Fprintf(stderr, "Error: bench --full measured %d of %d paths\n", count, len(tasks))
+		return 1
+	}
+	// All-pairs: ordered peer-to-peer paths so no fabric link is
+	// unmeasured behind a head-relative success.
+	var pairFailed []string
+	hosts2 := hosts
+	names := peerNames(hosts2, hostname, direct)
+	for _, src := range append([]string{hostname}, names...) {
+		for _, dstName := range append([]string{hostname}, names...) {
+			if src == dstName {
+				continue
+			}
+			for _, idx := range peerFabricIndices(hosts2, dstName, ifaces, fabric.ManagementFabric(fabricLayout())) {
+				dstIP := hostsIP(hosts2, dstName+"-cx"+idx)
+				if !ipv4Pattern.MatchString(dstIP) {
+					continue
+				}
+				_ = idx
+				srcIP := hostsIP(hosts2, src+"-cx0")
+				if src == hostname {
+					// Head-sourced pairs are covered by the concurrent aggregate.
+					continue
+				}
+				if srcIP == "" {
+					srcIP = hostsIP(hosts2, src+"-mgmt")
+				}
+				if srcIP == "" {
+					srcIP = src
+				}
+				dstCfg := benchCfgForPeer(dstName)
+				srcCfg := benchCfgForPeer(src)
+				if err := benchTransfer(r, transferSpec{
+					source: srcIP, destination: dstIP, mode: "", duration: 10, output: "report",
+					serverHost: dstCfg.target, serverUser: dstCfg.user, clientHost: srcCfg.target,
+				}, w, stderr); err != nil {
+					pairFailed = append(pairFailed, src+"->"+dstName)
+				}
+			}
+		}
+	}
+	if len(pairFailed) > 0 {
+		_, _ = fmt.Fprintf(stderr, "Failed benchmarks: %s\n", strings.Join(pairFailed, " "))
 		return 1
 	}
 	return 0
@@ -268,21 +356,19 @@ type benchPath struct {
 }
 
 // benchPathsPlan mirrors bench_paths: shared IPv4 subnet discovery between
-// local and remote inventories fetched over the peer transport.
+// local and remote inventories fetched over the peer transport. An
+// unreachable peer yields no paths (never a self-comparison).
 func benchPathsPlan(r runner, peer, inventory string) []benchPath {
 	remote, _, code, err := r.localRun("ssh", benchSSHArgs(peerUser(), peer, "ip -j -4 addr show"), nil, nil)
-	if err != nil || code != 0 {
-		return benchPathsFromInventory(inventory, inventory)
-	}
-	if remote == "" {
-		return benchPathsFromInventory(inventory, inventory)
+	if err != nil || code != 0 || remote == "" {
+		return nil
 	}
 	return benchPathsFromInventory(inventory, remote)
 }
 
 // benchPathsFromInventory computes shared-subnet paths from two JSON
-// inventory blobs (local, remote). It mirrors the python inside
-// bench_paths: intersect /24 IPv4 networks, emit iface/source/destination.
+// inventory blobs (local, remote): intersect IPv4 networks by prefix,
+// emit iface/source/destination.
 func benchPathsFromInventory(local, remote string) []benchPath {
 	type ipNetwork struct {
 		Ifaces  []string
@@ -308,9 +394,11 @@ func benchPathsFromInventory(local, remote string) []benchPath {
 				if ip4 == nil {
 					continue
 				}
-				key := fmt.Sprintf("%d.%d.%d", ip4[0], ip4[1], ip4[2])
-				if a.Prefixlen != 24 {
-					key = a.Local
+				var key string
+				if a.Prefixlen >= 0 && a.Prefixlen <= 32 {
+					key = net.IP(ip4.Mask(net.CIDRMask(a.Prefixlen, 32))).String() + "/" + fmt.Sprint(a.Prefixlen)
+				} else {
+					key = fmt.Sprintf("%d.%d.%d", ip4[0], ip4[1], ip4[2])
 				}
 				existing := out[key]
 				existing.Ifaces = append(existing.Ifaces, e.Ifname)
@@ -449,6 +537,8 @@ func benchTransfer(r runner, spec transferSpec, w *printer, stderr io.Writer) er
 		out, serr, code, runErr = r.localRun("timeout", clientArgs, nil, nil)
 	}
 	if runErr != nil || code != 0 {
+		// Wait out the one-shot server timeout so no iperf3 listener lingers.
+		serverWG.Wait()
 		_, _ = fmt.Fprintf(stderr, "iperf3 client/startup failed: %s (status %d)\n", spec.destination, code)
 		if serr != "" {
 			_, _ = fmt.Fprint(stderr, serr)
@@ -681,6 +771,11 @@ func autotuneCmd(r runner, stdout, stderr io.Writer) int {
 	if err := checkMtuHelperVersion(r, "local", direct); err != nil {
 		return requireFail(stderr, err.Error())
 	}
+	if direct {
+		if err := checkDirectRoutes(r, ifaces); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+	}
 	// Candidate / trial parsing from env.
 	candidatesRaw := os.Getenv("SPARK_MTU_CANDIDATES")
 	if candidatesRaw == "" {
@@ -826,6 +921,18 @@ func guardMtuManagement(r runner, peer string, ifaces []string) error {
 	return nil
 }
 
+// checkDirectRoutes requires every direct fabric interface to carry a
+// route, so the sweep never measures a link without one.
+func checkDirectRoutes(r runner, ifaces []string) error {
+	for _, iface := range ifaces {
+		out, _, code, err := r.localRun("ip", []string{"-o", "-4", "route", "show", "dev", iface}, nil, nil)
+		if err != nil || code != 0 || strings.TrimSpace(out) == "" {
+			return fmt.Errorf("no route via fabric interface %s", iface)
+		}
+	}
+	return nil
+}
+
 // checkBidirTimeout mirrors the per-peer `iperf3 --help | grep -- --bidir` probe.
 func checkBidirTimeout(r runner, peer string) error {
 	lan := stateGet("mtu_lan_" + peer)
@@ -905,18 +1012,32 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
+	// Prepare peers so MTU helper calls take the peer lock via _run-command.
 	if tr != nil {
-		for _, node := range append(peers, "local") {
-			if err := tr.Journal(mtuRestoreInverse(r, node, token)); err != nil {
-				_, _ = fmt.Fprintln(stderr, err.Error())
-				return 1
+		for _, peer := range peers {
+			target := benchPeerTarget(peer)
+			if _, ok := peerStaged[target]; !ok {
+				dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+				if err != nil {
+					_, _ = fmt.Fprintln(stderr, err.Error())
+					return 1
+				}
+				peerStaged[target] = dgxPath
 			}
 		}
 	}
 	for _, node := range append(peers, "local") {
-		if err := mtuControlBegin(r, node, token); err != nil {
+		if err := mtuControlBegin(r, tr, node, token); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
+		}
+		// Journal only after this node was contacted, so recovery never
+		// restores a node that was never begun.
+		if tr != nil {
+			if err := tr.Journal(mtuRestoreInverse(r, node, token)); err != nil {
+				_, _ = fmt.Fprintln(stderr, err.Error())
+				return 1
+			}
 		}
 	}
 	restored := false
@@ -925,17 +1046,17 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 	for _, mtu := range plan.Candidates {
 		w.Printf("MTU %d\n", mtu)
 		for _, p := range peers {
-			if err := mtuControlApply(r, p, token, mtu, false); err != nil {
+			if err := mtuControlApply(r, tr, p, token, mtu, false); err != nil {
 				_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 				restored = true
-				_ = restoreSweepNodes(r, append(peers, "local"), token, stderr)
+				_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 				return 1
 			}
 		}
-		if err := mtuControlApply(r, "local", token, mtu, false); err != nil {
+		if err := mtuControlApply(r, tr, "local", token, mtu, false); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 			restored = true
-			_ = restoreSweepNodes(r, append(peers, "local"), token, stderr)
+			_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 			return 1
 		}
 		var forwardRows [][]float64
@@ -943,11 +1064,11 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 			var row []float64
 			var sum float64
 			for _, path := range plan.Paths {
-				score, err := benchPathScore(r, path, "", bench.DefaultDuration)
+				score, err := benchPathScore(r, tr, path, "", bench.DefaultDuration)
 				if err != nil {
 					_, _ = fmt.Fprintf(stderr, "Error: incomplete forward measurement on %s\n", path)
 					restored = true
-					_ = restoreSweepNodes(r, append(peers, "local"), token, stderr)
+					_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 					return 1
 				}
 				row = append(row, score)
@@ -962,17 +1083,17 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 			restored = true
-			_ = restoreSweepNodes(r, append(peers, "local"), token, stderr)
+			_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 			return 1
 		}
 		w.Printf("  MTU %d forward mean: %s Gbit/s over %d trials\n", mtu, bench.FormatScore(means.AggregateMean), means.Runs)
 		bidirScores := map[string]float64{}
 		for _, path := range plan.Paths {
-			bidir, err := benchPathScore(r, path, "bidir", bench.DefaultDuration)
+			bidir, err := benchPathScore(r, tr, path, "bidir", bench.DefaultDuration)
 			if err != nil {
 				_, _ = fmt.Fprintf(stderr, "Error: incomplete bidirectional measurement on %s\n", path)
 				restored = true
-				_ = restoreSweepNodes(r, append(peers, "local"), token, stderr)
+				_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 				return 1
 			}
 			bidirScores[path] = bidir
@@ -984,7 +1105,7 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 			restored = true
-			_ = restoreSweepNodes(r, append(peers, "local"), token, stderr)
+			_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 			return 1
 		}
 		result := bench.CandidateResult{
@@ -1002,7 +1123,7 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 		restored = true
-		if rerr := restoreSweepNodes(r, append(peers, "local"), token, stderr); rerr != nil {
+		if rerr := restoreSweepNodes(r, tr, append(peers, "local"), token, stderr); rerr != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", rerr.Error())
 		}
 		return 1
@@ -1010,35 +1131,77 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 	best := winner.MTU
 	w.Printf("\nWinner: MTU %d (%s Gbit/s aggregate). Applying everywhere (live + netplan):\n", best, bench.FormatScore(winner.Score))
 	for _, p := range peers {
-		if err := mtuControlApply(r, p, token, best, true); err != nil {
+		if err := mtuControlApply(r, tr, p, token, best, true); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 			restored = true
-			_ = restoreSweepNodes(r, append(peers, "local"), token, stderr)
+			_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 			return 1
 		}
 		w.Printf("  %s -> mtu %d\n", p, best)
 	}
-	if err := mtuControlApply(r, "local", token, best, true); err != nil {
+	if err := mtuControlApply(r, tr, "local", token, best, true); err != nil {
 		_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 		restored = true
-		_ = restoreSweepNodes(r, append(peers, "local"), token, stderr)
+		_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 		return 1
 	}
 	w.Printf("  %s -> mtu %d\n", hostname, best)
 	if best == 1500 {
 		w.Printf("(1500 won; netplan explicitly records mtu 1500.)\n")
 	}
-	for _, node := range append(peers, "local") {
-		if err := mtuControlCommit(r, node, token); err != nil {
-			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
-			return 1
-		}
-	}
 	restored = true
 	if err := recordMtuWinner(r, tr, winner); err != nil {
 		_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 		return 1
 	}
+	// Persist the sweep token for the post-accept commit; helpers stay
+	// armed until the run is accepted so recovery can still restore.
+	if tr != nil {
+		if err := persistSweepToken(tr, token, append(peers, "local")); err != nil {
+			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
+			return 1
+		}
+	}
+	return 0
+}
+
+// persistSweepToken records the sweep token and nodes for the post-accept
+// commit.
+func persistSweepToken(tr *tx.Tx, token string, nodes []string) error {
+	raw, err := json.Marshal(map[string]any{"token": token, "nodes": nodes})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(tr.RunDir, "mtu-sweep.json"), raw, 0o600)
+}
+
+// MtuSweepCommit commits the sweep helpers after acceptance. It is a
+// no-op when no sweep token was persisted. A failure leaves the run
+// accepted so recovery can retry.
+func MtuSweepCommit(tr *tx.Tx, stderr io.Writer) int {
+	if tr == nil || tr.RunDir == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(filepath.Join(tr.RunDir, "mtu-sweep.json"))
+	if err != nil {
+		return 0
+	}
+	var saved struct {
+		Token string   `json:"token"`
+		Nodes []string `json:"nodes"`
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil || saved.Token == "" {
+		_, _ = fmt.Fprintf(stderr, "dgx: mtu commit: invalid sweep token\n")
+		return 1
+	}
+	r := realRunner{}
+	for _, node := range saved.Nodes {
+		if err := mtuControlCommit(r, tr, node, saved.Token); err != nil {
+			_, _ = fmt.Fprintf(stderr, "dgx: mtu commit: %s: %v\n", node, err)
+			return 1
+		}
+	}
+	_ = os.Remove(filepath.Join(tr.RunDir, "mtu-sweep.json"))
 	return 0
 }
 
@@ -1058,7 +1221,7 @@ func writeTrialArtifact(logDir string, plan bench.SweepPlan, step bench.SweepSte
 
 // benchPathScore runs one bench_peer path (local or via the peer transport)
 // and returns the parsed scalar score.
-func benchPathScore(r runner, path, mode string, duration int) (float64, error) {
+func benchPathScore(r runner, tr *tx.Tx, path, mode string, duration int) (float64, error) {
 	parts := strings.Split(path, "/")
 	if len(parts) != 3 {
 		return 0, fmt.Errorf("bench: invalid fabric path %q", path)
@@ -1070,11 +1233,11 @@ func benchPathScore(r runner, path, mode string, duration int) (float64, error) 
 		return 0, fmt.Errorf("bench: missing endpoint %s/cx%s", peer, index)
 	}
 	hostname, _ := os.Hostname()
-	return measurePathScore(r, source, peer, dst, mode, duration, hostname)
+	return measurePathScore(r, tr, source, peer, dst, mode, duration, hostname)
 }
 
 // measurePathScore executes one iperf3 trial for a sweep path.
-func measurePathScore(r runner, source, peer, dst, mode string, duration int, hostname string) (float64, error) {
+func measurePathScore(r runner, tr *tx.Tx, source, peer, dst, mode string, duration int, hostname string) (float64, error) {
 	port, err := freePort()
 	if err != nil {
 		return 0, err
@@ -1104,6 +1267,27 @@ func measurePathScore(r runner, source, peer, dst, mode string, duration int, ho
 	var runErr error
 	if source == hostname {
 		out, _, code, runErr = r.localRun("timeout", clientArgs, nil, nil)
+	} else if tr != nil {
+		// Source peer: run the client under the peer lock via _run-command.
+		target := benchPeerTarget(source)
+		if lan := stateGet("mtu_lan_" + source); lan != "" {
+			target = lan
+		}
+		dgxPath := peerStaged[target]
+		if dgxPath == "" {
+			return 0, fmt.Errorf("bench: peer %s not prepared", source)
+		}
+		quoted := make([]string, len(clientArgs))
+		for i, a := range clientArgs {
+			quoted[i] = serveQuote(a)
+		}
+		script := "timeout " + strings.Join(quoted, " ")
+		var buf bytes.Buffer
+		code, runErr = func() (int, error) {
+			c, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, &buf, io.Discard, dgxPath, "_run-command", "provisional", "bash", "-c", script)
+			return c, err
+		}()
+		out = buf.String()
 	} else {
 		sshArgs := benchSSHArgs(peerUser(), source, "timeout "+strings.Join(clientArgs, " "))
 		if lan := stateGet("mtu_lan_" + source); lan != "" {
@@ -1178,17 +1362,40 @@ func mtuRestoreInverse(r runner, node, token string) string {
 }
 
 // restoreSweepNodes restores the helper on every contacted node.
-func restoreSweepNodes(r runner, nodes []string, token string, stderr io.Writer) error {
+func restoreSweepNodes(r runner, tr *tx.Tx, nodes []string, token string, stderr io.Writer) error {
 	for _, node := range nodes {
-		if err := mtuControlRestore(r, node, token); err != nil {
+		if err := mtuControlRestore(r, tr, node, token); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 		}
 	}
 	return nil
 }
 
+// mtuPeerRun runs one MTU helper operation on a peer under the peer lock
+// via _run-command (the oracle's mtu_control peer path).
+func mtuPeerRun(tr *tx.Tx, node, mode string, helperArgs ...string) (string, error) {
+	if tr == nil {
+		return "", fmt.Errorf("MTU peer %s: no transaction", node)
+	}
+	target := benchPeerTarget(node)
+	if lan := stateGet("mtu_lan_" + node); lan != "" {
+		target = lan
+	}
+	dgxPath := peerStaged[target]
+	if dgxPath == "" {
+		return "", fmt.Errorf("MTU peer %s: not prepared", node)
+	}
+	args := append([]string{"_run-command", mode, "sudo", "-n", "/usr/local/sbin/spark-apply-mtu"}, helperArgs...)
+	var out bytes.Buffer
+	code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, &out, io.Discard, dgxPath, args...)
+	if err != nil || code != 0 {
+		return out.String(), fmt.Errorf("%w (exit %d)", fmt.Errorf("MTU %s on %s", helperArgs[0], node), code)
+	}
+	return out.String(), nil
+}
+
 // mtuControlBegin invokes the helper's snapshot begin step.
-func mtuControlBegin(r runner, node, token string) error {
+func mtuControlBegin(r runner, tr *tx.Tx, node, token string) error {
 	if node == "local" {
 		_, stderr, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/spark-apply-mtu", "begin", token}, nil, nil)
 		if err != nil || code != 0 {
@@ -1199,24 +1406,14 @@ func mtuControlBegin(r runner, node, token string) error {
 		}
 		return nil
 	}
-	lan := stateGet("mtu_lan_" + node)
-	if lan == "" {
-		lan = benchPeerTarget(node)
-	}
-	args := mtuSSHArgs(node, lan)
-	args = append(args, "sudo -n /usr/local/sbin/spark-apply-mtu begin "+token)
-	_, stderr, code, err := r.localRun("ssh", args, nil, nil)
-	if err != nil || code != 0 {
-		if stderr != "" {
-			return fmt.Errorf("MTU snapshot failed on %s: %s", node, strings.TrimSpace(stderr))
-		}
-		return fmt.Errorf("MTU snapshot failed on %s", node)
+	if _, err := mtuPeerRun(tr, node, "provisional", "begin", token); err != nil {
+		return fmt.Errorf("MTU snapshot failed on %s: %w", node, err)
 	}
 	return nil
 }
 
 // mtuControlRestore restores the helper on one node.
-func mtuControlRestore(r runner, node, token string) error {
+func mtuControlRestore(r runner, tr *tx.Tx, node, token string) error {
 	if node == "local" {
 		_, _, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/spark-apply-mtu", "restore", token}, nil, nil)
 		if err != nil || code != 0 {
@@ -1224,21 +1421,28 @@ func mtuControlRestore(r runner, node, token string) error {
 		}
 		return nil
 	}
-	lan := stateGet("mtu_lan_" + node)
-	if lan == "" {
-		lan = benchPeerTarget(node)
+	if tr == nil {
+		// No run held (undo path without a staged peer): direct SSH restore.
+		lan := stateGet("mtu_lan_" + node)
+		if lan == "" {
+			lan = benchPeerTarget(node)
+		}
+		args := mtuSSHArgs(node, lan)
+		args = append(args, "sudo -n /usr/local/sbin/spark-apply-mtu restore "+token)
+		_, _, code, err := r.localRun("ssh", args, nil, nil)
+		if err != nil || code != 0 {
+			return fmt.Errorf("MTU recovery failed on %s", node)
+		}
+		return nil
 	}
-	args := mtuSSHArgs(node, lan)
-	args = append(args, "sudo -n /usr/local/sbin/spark-apply-mtu restore "+token)
-	_, _, code, err := r.localRun("ssh", args, nil, nil)
-	if err != nil || code != 0 {
-		return fmt.Errorf("MTU recovery failed on %s", node)
+	if _, err := mtuPeerRun(tr, node, "recovery", "restore", token); err != nil {
+		return fmt.Errorf("MTU recovery failed on %s: %w", node, err)
 	}
 	return nil
 }
 
 // mtuControlCommit marks the helper snapshot committed on one node.
-func mtuControlCommit(r runner, node, token string) error {
+func mtuControlCommit(r runner, tr *tx.Tx, node, token string) error {
 	if node == "local" {
 		_, _, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/spark-apply-mtu", "commit", token}, nil, nil)
 		if err != nil || code != 0 {
@@ -1246,25 +1450,14 @@ func mtuControlCommit(r runner, node, token string) error {
 		}
 		return nil
 	}
-	lan := stateGet("mtu_lan_" + node)
-	if lan == "" {
-		lan = benchPeerTarget(node)
-	}
-	args := mtuSSHArgs(node, lan)
-	args = append(args, "sudo -n /usr/local/sbin/spark-apply-mtu commit "+token)
-	_, _, code, err := r.localRun("ssh", args, nil, nil)
-	if err != nil || code != 0 {
-		return fmt.Errorf("MTU commit failed on %s", node)
+	if _, err := mtuPeerRun(tr, node, "cleanup", "commit", token); err != nil {
+		return fmt.Errorf("MTU commit failed on %s: %w", node, err)
 	}
 	return nil
 }
 
 // mtuControlApply invokes the helper's apply (live + optional persist).
-func mtuControlApply(r runner, node, token string, mtu int, persist bool) error {
-	suffix := "apply " + token + " " + strconv.Itoa(mtu)
-	if persist {
-		suffix += " persist"
-	}
+func mtuControlApply(r runner, tr *tx.Tx, node, token string, mtu int, persist bool) error {
 	if node == "local" {
 		_, stderr, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/spark-apply-mtu", "apply", token, strconv.Itoa(mtu)}, nil, nil)
 		if err != nil || code != 0 {
@@ -1273,30 +1466,30 @@ func mtuControlApply(r runner, node, token string, mtu int, persist bool) error 
 			}
 			return fmt.Errorf("failed to set MTU %d on %s", mtu, node)
 		}
-		_ = suffix
 		return nil
 	}
-	lan := stateGet("mtu_lan_" + node)
-	if lan == "" {
-		lan = benchPeerTarget(node)
+	args := []string{"apply", token, strconv.Itoa(mtu)}
+	if persist {
+		args = append(args, "persist")
 	}
-	sshArgs := mtuSSHArgs(node, lan)
-	sshArgs = append(sshArgs, "sudo -n /usr/local/sbin/spark-apply-mtu "+suffix)
-	_, stderr, code, err := r.localRun("ssh", sshArgs, nil, nil)
-	if err != nil || code != 0 {
-		if stderr != "" {
-			return fmt.Errorf("failed to set MTU %d on %s: %s", mtu, node, strings.TrimSpace(stderr))
-		}
-		return fmt.Errorf("failed to set MTU %d on %s", mtu, node)
+	if _, err := mtuPeerRun(tr, node, "provisional", args...); err != nil {
+		return fmt.Errorf("failed to set MTU %d on %s: %w", mtu, node, err)
 	}
 	return nil
 }
 
-// recordMtuWinner publishes the three state keys and syncs peers.
+// recordMtuWinner publishes the three state keys and syncs peers. The
+// ledger snapshot is journaled before the publish so rollback restores
+// the pre-winner state.
 func recordMtuWinner(r runner, tr *tx.Tx, winner bench.Winner) error {
 	ledger, err := state.Load(statePath())
 	if err != nil {
 		return fmt.Errorf("commands: record mtu winner: %w", err)
+	}
+	if tr != nil {
+		if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+			return fmt.Errorf("commands: record mtu winner: %w", err)
+		}
 	}
 	if err := ledger.Set("mtu_winner", strconv.Itoa(winner.MTU)); err != nil {
 		return fmt.Errorf("commands: record mtu winner: %w", err)

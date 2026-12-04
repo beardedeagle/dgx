@@ -515,6 +515,67 @@ func TestRollbackPlans(t *testing.T) {
 	}
 }
 
+func TestRollbackLocalLeavesNoRun(t *testing.T) {
+	releaseHeld(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SPARK_RUN_ID", "")
+	f := &fakeRunner{}
+	var o, e bytes.Buffer
+	code := RollbackLocal(f, &o, &e)
+	// Empty fake: hosts read fails, so rollback fails, but it must not arm.
+	if tx.HeldTx() != nil {
+		t.Error("rollback held a transaction")
+	}
+	logDir := tx.LogDirFor(home)
+	if _, err := os.Stat(filepath.Join(logDir, "active")); err == nil {
+		t.Error("active pointer left behind")
+	}
+	if entries, _ := filepath.Glob(filepath.Join(logDir, "run-*")); len(entries) != 0 {
+		t.Errorf("run dirs left: %v", entries)
+	}
+	// Next command must be able to arm.
+	tr, err := tx.Arm(logDir, "")
+	if err != nil {
+		t.Fatalf("arm after rollback: %v", err)
+	}
+	tr.Release()
+	_ = code
+}
+
+func TestRollbackLocalHelperFailureDoesNotFallback(t *testing.T) {
+	releaseHeld(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	f := &fakeRunner{
+		stats: map[string]statInfo{
+			"/usr/local/sbin/spark-net-reset": {kind: "file", mode: 0o755, uid: 0, gid: 0},
+			hostsPathFile:                     {kind: "file", mode: 0o644, uid: 0, gid: 0},
+		},
+		reads: map[string][]byte{hostsPathFile: []byte("127.0.0.1 localhost\n")},
+	}
+	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+		if name == "sudo" {
+			for _, a := range args {
+				if a == "/usr/local/sbin/spark-net-reset" {
+					return "", "helper failed", 1, nil
+				}
+			}
+		}
+		return "", "", 0, nil
+	}
+	var o, e bytes.Buffer
+	if code := RollbackLocal(f, &o, &e); code != 1 {
+		t.Errorf("code = %d, want 1 when helper fails", code)
+	}
+	// Direct rm fallback must not run when the helper exists.
+	for _, c := range f.callsTo("sudo") {
+		if len(c.Args) >= 1 && c.Args[0] == "rm" {
+			t.Errorf("fallback rm ran despite helper failure: %q", c.Args)
+		}
+	}
+}
+
 func TestPairSelfEntryValidation(t *testing.T) {
 	releaseHeld(t)
 	t.Setenv("HOME", t.TempDir())

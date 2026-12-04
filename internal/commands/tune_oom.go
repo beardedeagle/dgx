@@ -261,6 +261,9 @@ func verifySystemdOOMD(r runner, stderr io.Writer) int {
 // kind=directory form: directories capture metadata only, exactly like the
 // oracle's snapshot_file.
 func snapshotDirAware(r runner, tr *tx.Tx, path string, elevated bool) (os.FileMode, error) {
+	if tr.IsAborted() {
+		return 0, fmt.Errorf("commands: snapshot %s: run is already aborted", path)
+	}
 	si, err := r.statPath(path, elevated)
 	if err != nil {
 		return 0, fmt.Errorf("commands: snapshot %s: %w", path, err)

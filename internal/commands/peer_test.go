@@ -1,6 +1,8 @@
 package commands
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 )
@@ -97,5 +99,36 @@ func TestFioRate(t *testing.T) {
 	// Notice lines (single-field) are skipped, not counted.
 	if rate, ok := fioRate("some fio notice\n" + valid); !ok || rate != 20 {
 		t.Errorf("fioRate with notice = (%d,%v), want (20,true)", rate, ok)
+	}
+}
+
+func TestCoordinatorRouteFromContext(t *testing.T) {
+	runDir := t.TempDir()
+	ctx := `declare -g RUN_ID="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+declare -g RUN_COORDINATOR="192.168.44.10"
+declare -g RUN_COORD_LOG_DIR="/home/u/.spark-pair-logs"
+`
+	if err := os.WriteFile(filepath.Join(runDir, "context"), []byte(ctx), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	coord, logDir := coordinatorRoute(runDir)
+	if coord != "192.168.44.10" || logDir != "/home/u/.spark-pair-logs" {
+		t.Errorf("route = (%q, %q), want context values", coord, logDir)
+	}
+}
+
+func TestCoordinatorRoutePrefersCoordinatorFile(t *testing.T) {
+	runDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(runDir, "coordinator"), []byte("RUN_COORDINATOR=10.0.0.1\nRUN_COORD_LOG_DIR=/tmp/logs\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, "context"), []byte(`declare -g RUN_COORDINATOR="192.168.44.10"
+declare -g RUN_COORD_LOG_DIR="/other/logs"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	coord, logDir := coordinatorRoute(runDir)
+	if coord != "10.0.0.1" || logDir != "/tmp/logs" {
+		t.Errorf("route = (%q, %q), want coordinator file", coord, logDir)
 	}
 }

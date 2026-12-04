@@ -97,12 +97,11 @@ const (
 
 // InstallDepsPlan is the argv-level run plan for install-deps. Update and
 // Install are nil when nothing is missing, so the executor has no work.
-// Sudo wrapping is the executor's job; InstallEnv applies only to Install.
+// Sudo wrapping is the executor's job.
 type InstallDepsPlan struct {
-	Missing    []string
-	Update     []string
-	Install    []string
-	InstallEnv map[string]string
+	Missing []string
+	Update  []string
+	Install []string
 }
 
 // SnapshotReq orders one file capture before any write. Root selects the
@@ -170,7 +169,7 @@ var (
 	gpuIndexPattern     = regexp.MustCompile(`^[0-9]+$`)
 	governorPrevPattern = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	roceKeyPattern      = regexp.MustCompile(`^net/ipv6/conf/[A-Za-z0-9_-][A-Za-z0-9_.-]{0,14}/disable_ipv6$`)
-	governorPathPattern = regexp.MustCompile(`^/sys/devices/system/cpu/cpu[0-9]+/cpufreq/(scaling_governor|policy[0-9]+/scaling_governor)$`)
+	governorPathPattern = regexp.MustCompile(`^/sys/devices/system/cpu/(cpu[0-9]+/cpufreq|cpufreq)/(scaling_governor|policy[0-9]+/scaling_governor)$`)
 	requirePattern      = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 
 	requireCommands = map[string]bool{
@@ -283,10 +282,11 @@ func PlanInstallDeps(h deps.Host, installed map[string]bool, hasAptGet, hasDpkgQ
 		return InstallDepsPlan{}, err
 	}
 	return InstallDepsPlan{
-		Missing:    append([]string(nil), missing...),
-		Update:     UpdateArgv(),
-		Install:    install,
-		InstallEnv: map[string]string{"DEBIAN_FRONTEND": "noninteractive"},
+		Missing: append([]string(nil), missing...),
+		Update:  UpdateArgv(),
+		// sudo VAR=value command, as the oracle spells it; sudo strips a
+		// plain sudo environment otherwise.
+		Install: append([]string{"DEBIAN_FRONTEND=noninteractive"}, install...),
 	}, nil
 }
 

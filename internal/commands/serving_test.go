@@ -1121,6 +1121,92 @@ func TestRetainRestoreCycle(t *testing.T) {
 	}
 }
 
+func TestServingCommitRemovesPrevious(t *testing.T) {
+	const oldID = "oldcontainer000000000000000001"
+	ret := &retainedState{
+		service: "vllm",
+		txID:    testTxID,
+		hosts:   []string{"local"},
+		old:     map[string]string{"local": oldID},
+		running: map[string]string{"local": "false"},
+	}
+	var removed []string
+	f := &fakeRunner{runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+		if name == "id" {
+			return "docker\n", "", 0, nil
+		}
+		if name != "docker" {
+			return "", "", 0, nil
+		}
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "ps") && strings.Contains(joined, "id="+oldID):
+			return oldID + "\n", "", 0, nil
+		case strings.Contains(joined, "Config.Labels"):
+			return "dgx vllm " + testTxID + "\n", "", 0, nil
+		case strings.Contains(joined, ".Name"):
+			return "/spark-vllm.previous-" + testTxID + "\n", "", 0, nil
+		case strings.Contains(joined, "rm"):
+			removed = append(removed, strings.Join(args, " "))
+			return "", "", 0, nil
+		}
+		return "", "", 0, nil
+	}}
+	var serr bytes.Buffer
+	if code := servingCommitRun(f, testServeHost(t.TempDir()), testServeEnv(t.TempDir()), ret, &serr); code != 0 {
+		t.Fatalf("servingCommitRun = %d, stderr %q", code, serr.String())
+	}
+	if len(removed) != 1 || !strings.Contains(removed[0], oldID) {
+		t.Errorf("removed = %v, want one rm of %s", removed, oldID)
+	}
+}
+
+func TestServingCommitRefusesWrongName(t *testing.T) {
+	const oldID = "oldcontainer000000000000000001"
+	ret := &retainedState{
+		service: "vllm",
+		txID:    testTxID,
+		hosts:   []string{"local"},
+		old:     map[string]string{"local": oldID},
+		running: map[string]string{"local": "false"},
+	}
+	f := &fakeRunner{runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+		if name == "id" {
+			return "docker\n", "", 0, nil
+		}
+		if name != "docker" {
+			return "", "", 0, nil
+		}
+		joined := strings.Join(args, " ")
+		switch {
+		case strings.Contains(joined, "ps") && strings.Contains(joined, "id="+oldID):
+			return oldID + "\n", "", 0, nil
+		case strings.Contains(joined, "Config.Labels"):
+			return "dgx vllm " + testTxID + "\n", "", 0, nil
+		case strings.Contains(joined, ".Name"):
+			return "/spark-vllm\n", "", 0, nil
+		}
+		return "", "", 0, nil
+	}}
+	var serr bytes.Buffer
+	if code := servingCommitRun(f, testServeHost(t.TempDir()), testServeEnv(t.TempDir()), ret, &serr); code != 1 {
+		t.Fatalf("servingCommitRun = %d, want 1", code)
+	}
+	if !strings.Contains(serr.String(), "Retained-container cleanup pending") {
+		t.Errorf("stderr = %q, want pending line", serr.String())
+	}
+}
+
+func TestWrapRayScriptUsesStdin(t *testing.T) {
+	got := wrapRayScript("echo hi\n")
+	if !strings.Contains(got, "bash -s -- \"$@\"") {
+		t.Errorf("wrapper = %q, want bash -s --", got)
+	}
+	if strings.Contains(got, "dummy") {
+		t.Errorf("wrapper = %q, must not contain dummy", got)
+	}
+}
+
 // makeTestCert generates a self-signed cert/key pair for S8 tests.
 func makeTestCert(certPath, keyPath string) error {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)

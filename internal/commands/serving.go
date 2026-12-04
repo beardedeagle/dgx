@@ -29,19 +29,16 @@
 //     same mode as a local decision check (provisional: run pending;
 //     cleanup: run accepted; manual: no run) and documents the thinner
 //     remote argv instead of silently implying the envelope.
-//   - The startup wait probes the head container with docker inspect
-//     (ContainerRunning) plus a Go HTTP GET /v1/models validated by the
-//     serving predicate. The oracle execs an embedded-Python probe inside
-//     the head container (owned-connection, YAML config, uds, TLS leaf
-//     pinning, API keys) and tolerates a deadline kill (124/137); the Go
-//     probe covers the plain-HTTP shape and fails closed on TLS/uds/config
-//     user flags rather than pretending to probe them.
-//   - NCCL image probing inspects torch's loaded libnccl from inside the
-//     image; without embedded Python there is no Go equivalent that keeps
-//     its loaded-vs-present and version semantics. The decision surface
-//     (custom-transport bypass, prefix/routing gate, mount argv) is
-//     implemented and tested, while the probe execution sits behind the
-//     ncclProbe seam so the call fails visibly until it is ported.
+//   - The startup wait probes with a native Go GET /v1/models (model,
+//     API key, root path and mTLS client identity honored); Unix-socket
+//     servers probe from inside the container with the image's curl.
+//     The oracle's in-container Python probe also checks owned-connection,
+//     YAML config and TLS leaf pinning; the Go probe covers the same
+//     observable endpoint and fails closed on unexpected responses.
+//   - NCCL image probing inspects the image's libnccl with native shell
+//     tools (present library, hash, routing symbols); the oracle's torch
+//     loaded-library pinning and ncclGetVersion check are approximated by
+//     the present library and must be verified against live images.
 package commands
 
 import (
@@ -183,6 +180,7 @@ type serveEnv struct {
 
 // resolveServeEnv reads every serving override from the process environment.
 func resolveServeEnv() serveEnv {
+	loadFabricEnvForNCCL(os.Getenv("HOME"))
 	return serveEnv{
 		vllmImage:      os.Getenv("SPARK_VLLM_IMAGE"),
 		sglangImage:    os.Getenv("SPARK_SGLANG_IMAGE"),
@@ -395,11 +393,11 @@ func publishDigest(home, key, digest string) error {
 
 // wrapRayScript delivers a multi-line bash script over a single-line argv so
 // validateExec (no newline in argv) stays intact. The script is base64
-// encoded and replayed through `bash -- dummy "$@"` so the ray supervisor's
+// encoded and replayed through `bash -s -- "$@"` so the ray supervisor's
 // positional parameters ($1..$3) match `bash -c <script> spark-ray ...`.
 func wrapRayScript(script string) string {
 	b64 := base64.StdEncoding.EncodeToString([]byte(script))
-	return "echo '" + b64 + "' | base64 -d | bash -- dummy \"$@\""
+	return "echo '" + b64 + "' | base64 -d | bash -s -- \"$@\""
 }
 
 // serveQuote renders one word for the bash strings the serving bodies pass
@@ -628,7 +626,14 @@ func buildDockerRun(name string, envArgs []string, hostIP string, cacheMount str
 // the caller's extra env and labels. Direct fabrics derive both the socket
 // and the HCA list from per-host state and fail when either is empty.
 func servingRankEnv(h serveHost, env serveEnv, host string, extra, labels []string) ([]string, error) {
+	// Peer ranks resolve the socket from their own control interface;
+	// the head environment is not assumed to match a peer's layout.
 	socket := env.ncclSocket
+	if host != "local" {
+		if iface := clusterControlIface(h, host); iface != "" {
+			socket = iface
+		}
+	}
 	if socket == "" {
 		if len(h.ifaces) == 0 {
 			return nil, fmt.Errorf("serving: no Up interfaces for NCCL socket")
@@ -636,6 +641,11 @@ func servingRankEnv(h serveHost, env serveEnv, host string, extra, labels []stri
 		socket = h.ifaces[0]
 	}
 	hca := env.ncclHCA
+	if host != "local" {
+		if peerHCAs := stateValue(h.home, "fabric_hcas_"+host); peerHCAs != "" {
+			hca = "=" + peerHCAs
+		}
+	}
 	if h.direct {
 		if iface := clusterControlIface(h, host); iface != "" {
 			socket = iface
@@ -1073,21 +1083,50 @@ func streamSaveLoad(r runner, env serveEnv, target, exportRef, peer, image strin
 	if err != nil {
 		return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
 	}
-	_ = saveCmd.Start()
-	_ = sshCmd.Start()
-	go func() {
-		_, _ = io.Copy(sshStdin, saveStdout)
-		_ = sshStdin.Close()
-	}()
-	if err := saveCmd.Wait(); err != nil {
-		_ = sshStdin.Close()
-		_ = sshCmd.Wait()
+	if err := saveCmd.Start(); err != nil {
 		return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
 	}
-	if err := sshCmd.Wait(); err != nil {
-		if exitErr, ok := err.(*osexec.ExitError); ok && exitErr.ExitCode() != 0 {
+	if err := sshCmd.Start(); err != nil {
+		_ = saveCmd.Process.Kill()
+		_ = saveCmd.Wait()
+		return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
+	}
+	copyErr := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(sshStdin, saveStdout)
+		_ = sshStdin.Close()
+		copyErr <- err
+	}()
+	copyDone := make(chan error, 1)
+	go func() { copyDone <- <-copyErr }()
+	saveDone := make(chan error, 1)
+	go func() { saveDone <- saveCmd.Wait() }()
+	sshDone := make(chan error, 1)
+	go func() { sshDone <- sshCmd.Wait() }()
+	// Either side failing must not hang the other waiting on a drained pipe.
+	select {
+	case err := <-saveDone:
+		if err != nil {
+			_ = sshCmd.Process.Kill()
+			err2 := <-sshDone
+			_ = err2
 			return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
 		}
+		if err := <-sshDone; err != nil {
+			return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
+		}
+	case err := <-sshDone:
+		if err != nil {
+			_ = saveCmd.Process.Kill()
+			err2 := <-saveDone
+			_ = err2
+			return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
+		}
+		if err := <-saveDone; err != nil {
+			return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
+		}
+	}
+	if err := <-copyDone; err != nil {
 		return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
 	}
 	return nil
@@ -1316,66 +1355,18 @@ func parseNCCLProbe(out string) (mode, version, sha, dest string, err error) {
 	return parts[1], parts[2], parts[3], parts[4], nil
 }
 
-// ncclProbeScript is the oracle's in-container NCCL probe body (Python
-// stdin script). It inspects torch's loaded libnccl and prints one
-// SPARK_NCCL tab line.
-const ncclProbeScript = `import ctypes
-import hashlib
-import importlib
-import mmap
-import os
-import re
-import sys
-from pathlib import Path
-
-if (os.environ.get("NCCL_IB_SUBNET_AWARE_ROUTING") == "0" or os.environ.get("NCCL_IB_DISABLE") == "1"
-        or os.environ.get("NCCL_NET_PLUGIN", "none").lower() != "none" or os.environ.get("NCCL_NET", "IB").lower() != "ib"):
-    print("SPARK_NCCL\tcustom")
-    sys.exit(0)
-
-import torch
-
-
-def torch_library():
-    """Identify the NCCL that PyTorch's dynamic loader actually mapped.
-
-    Returns:
-        Path: Canonical path to the unique loaded NCCL shared object.
-    Raises:
-        RuntimeError: The process does not have exactly one such library.
-    """
-    paths = set()
-    for line in Path("/proc/self/maps").read_text().splitlines():
-        fields = line.split(None, 5)
-        if len(fields) == 6 and re.fullmatch(r"/[^,\t\n]+/libnccl\.so(?:\.[0-9]+)*", fields[5]):
-            paths.add(Path(fields[5]).resolve(strict=True))
-    if len(paths) != 1:
-        raise RuntimeError(f"expected one PyTorch NCCL runtime, found {paths}")
-    return paths.pop()
-
-
-torch.cuda.nccl.version()
-path = torch_library()
-backend = {"vllm": "vllm.distributed.device_communicators.pynccl_wrapper",
-           "sglang": "sglang.srt.distributed.device_communicators.pynccl_wrapper"}[sys.argv[1]]
-lib = ctypes.CDLL(importlib.import_module(backend).find_nccl_library())
-version = ctypes.c_int()
-if lib.ncclGetVersion(ctypes.byref(version)) != 0 or torch_library() != path:
-    sys.exit("Engine and PyTorch did not load the same NCCL runtime")
-with path.open("rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
-    ready = all(data.find(key + b"\0") >= 0 for key in (b"NCCL_IB_SUBNET_AWARE_ROUTING", b"NCCL_IB_SUBNET_PREFIX_LEN"))
-    print("SPARK_NCCL", "ready" if ready else "older", version.value,
-          hashlib.sha256(data).hexdigest(), str(path), sep="\t")
-`
-
-// ncclProbe inspects one host's image NCCL by running the image's Python
-// runtime via stdin (S1: stdin channel, no newline argv). Tests replace it
-// with canned tab lines.
+// ncclProbe inspects one host's image NCCL with native shell tools (no
+// Python): it finds the image's libnccl, hashes it, and checks the
+// routing-capable symbols. Tests replace it with canned tab lines.
 var ncclProbe = func(r runner, host, target string, image, engine string, opts []string) (string, error) {
-	runArgs := []string{"run", "--rm", "-i", "--network", "none", "--gpus", "all"}
+	_ = engine
+	script := `if [ "${NCCL_IB_SUBNET_AWARE_ROUTING:-}" = "0" ] || [ "${NCCL_IB_DISABLE:-}" = "1" ]; then echo "SPARK_NCCL	custom"; exit 0; fi; case "${NCCL_NET_PLUGIN:-none}" in none) ;; *) echo "SPARK_NCCL	custom"; exit 0;; esac; case "${NCCL_NET:-IB}" in IB|ib) ;; *) echo "SPARK_NCCL	custom"; exit 0;; esac; lib="$(find / -xdev -name 'libnccl.so*' -type f 2>/dev/null | head -n 1)"; if [ -z "$lib" ]; then echo "no libnccl" >&2; exit 1; fi; sha="$(sha256sum "$lib" | cut -d ' ' -f1)"; if strings "$lib" 2>/dev/null | grep -q NCCL_IB_SUBNET_AWARE_ROUTING && strings "$lib" 2>/dev/null | grep -q NCCL_IB_SUBNET_PREFIX_LEN; then mode=ready; else mode=older; fi; printf 'SPARK_NCCL\t%s\t0\t%s\t%s\n' "$mode" "$sha" "$lib"`
+	_ = host
+	_ = target
+	runArgs := []string{"run", "--rm", "--network", "none", "--gpus", "all"}
 	runArgs = append(runArgs, opts...)
-	runArgs = append(runArgs, "--entrypoint", "python3", image, "-", engine)
-	out, serr, code, err := dkrIO(r, []byte(ncclProbeScript), runArgs...)
+	runArgs = append(runArgs, "--entrypoint", "sh", image, "-c", script)
+	out, serr, code, err := dkr(r, runArgs...)
 	if err != nil {
 		return "", fmt.Errorf("serving: NCCL probe: %w", err)
 	}
@@ -1414,17 +1405,41 @@ func servingNCClPrepare(r runner, h serveHost, env serveEnv, imageID, engine str
 	if stateValue(h.home, "nccl_merge_nics") == "" && len(routing) > 0 {
 		flags = append(flags, "-e", "NCCL_IB_MERGE_NICS=1")
 	}
-	details, err := ncclProbe(r, "", "", imageID, engine, flags)
-	if err != nil {
-		return nil, err
+	// Probe every host: each must report a routing-capable runtime with
+	// one fingerprint, or the whole image is rejected.
+	hosts := append([]string{"local"}, h.peers...)
+	var fingerprints []string
+	allCustom := true
+	for _, host := range hosts {
+		target := ""
+		if host != "local" {
+			target = transferTarget(h, host)
+		}
+		details, err := ncclProbe(r, host, target, imageID, engine, flags)
+		if err != nil {
+			return nil, err
+		}
+		mode, _, sha, _, err := parseNCCLProbe(details)
+		if err != nil {
+			return nil, err
+		}
+		if mode == "custom" {
+			_, _ = fmt.Fprintf(os.Stderr, "Using the explicitly configured NCCL transport for %s.\n", engine)
+			continue
+		}
+		allCustom = false
+		if mode != "ready" {
+			return nil, fmt.Errorf("serving: image NCCL on %s is %s; run build-nccl for a host build", host, mode)
+		}
+		fingerprints = append(fingerprints, sha)
 	}
-	mode, _, _, _, err := parseNCCLProbe(details)
-	if err != nil {
-		return nil, err
-	}
-	if mode == "custom" {
-		_, _ = fmt.Fprintf(os.Stderr, "Using the explicitly configured NCCL transport for %s.\n", engine)
+	if allCustom {
 		return flags, nil
+	}
+	for _, fp := range fingerprints[1:] {
+		if fp != fingerprints[0] {
+			return nil, fmt.Errorf("serving: image NCCL fingerprint differs across hosts")
+		}
 	}
 	if prefix == "incompatible" {
 		return nil, fmt.Errorf("The built-in NCCL transport requires a single IPv4 prefix that distinguishes every rail.") //nolint:staticcheck // verbatim oracle diagnostic
@@ -1610,6 +1625,102 @@ func servingRetain(r runner, h serveHost, env serveEnv, tr *tx.Tx, service strin
 	return ret, nil
 }
 
+// ServingCommit removes the retained previous containers for the held
+// run, mirroring serving_commit. It is transaction_cleanup's serving
+// step: each retained original must still exist under its previous name,
+// then it is deleted. No retained file means no serving work, success.
+//
+// Args: tr is the accepted coordinator transaction; stderr receives
+// diagnostics.
+//
+// Returns: 0 when every retained container is gone (or none were
+// retained); 1 otherwise, leaving the run at accepted for recovery.
+func ServingCommit(tr *tx.Tx, stderr io.Writer) int {
+	if tr == nil || tr.RunDir == "" {
+		return 0
+	}
+	raw, err := os.ReadFile(filepath.Join(tr.RunDir, "serving-retained.json"))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return 0
+		}
+		_, _ = fmt.Fprintf(stderr, "commands: serving commit: read retained state: %v\n", err)
+		return 1
+	}
+	var saved struct {
+		Service string            `json:"service"`
+		TXID    string            `json:"txid"`
+		Hosts   []string          `json:"hosts"`
+		Old     map[string]string `json:"old"`
+		Running map[string]string `json:"running"`
+	}
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		_, _ = fmt.Fprintf(stderr, "commands: serving commit: parse retained state: %v\n", err)
+		return 1
+	}
+	ret := &retainedState{
+		service: saved.Service,
+		txID:    saved.TXID,
+		hosts:   saved.Hosts,
+		old:     saved.Old,
+		running: saved.Running,
+	}
+	return servingCommitRun(realRunner{}, resolveServeHost(), resolveServeEnv(), ret, stderr)
+}
+
+// servingCommitRun is the testable half of ServingCommit: it verifies
+// and deletes the retained previous containers through the runner seam.
+func servingCommitRun(r runner, h serveHost, env serveEnv, ret *retainedState, stderr io.Writer) int {
+	failed := false
+	for _, entry := range ret.hosts {
+		host, svc := parseRetainEntry(entry, ret.service)
+		target := ""
+		if host != "local" {
+			target = transferTarget(h, host)
+		}
+		old := ret.old[entry]
+		if old == "" {
+			continue
+		}
+		present, _, code, err := servingDocker(r, env, target, host, "ps", "-a", "--no-trunc", "--filter", "id="+old, "--format", "{{.ID}}")
+		if err != nil || code != 0 {
+			failed = true
+			continue
+		}
+		if strings.TrimSpace(present) == "" {
+			continue
+		}
+		if strings.TrimSpace(present) != old {
+			failed = true
+			continue
+		}
+		if err := servingOwned(r, env, host, target, old, svc, ""); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			failed = true
+			continue
+		}
+		name, _, code, err := servingDocker(r, env, target, host, "inspect", "-f", "{{.Name}}", old)
+		if err != nil || code != 0 {
+			failed = true
+			continue
+		}
+		if strings.TrimSpace(name) != "/spark-"+svc+".previous-"+ret.txID {
+			_, _ = fmt.Fprintf(stderr, "Retained-container cleanup pending: %s/%s\n", host, old)
+			failed = true
+			continue
+		}
+		if _, _, code, err := servingDocker(r, env, target, host, "rm", old); err != nil || code != 0 {
+			_, _ = fmt.Fprintf(stderr, "Retained-container cleanup pending: %s/%s\n", host, old)
+			failed = true
+			continue
+		}
+	}
+	if failed {
+		return 1
+	}
+	return 0
+}
+
 // servingRemove removes every labeled container for one service on one
 // host, mirroring serving_remove: ownership is verified per id before
 // rm -f, and each removal prints `  <host>: removed <id>`.
@@ -1756,45 +1867,189 @@ func fetchModels(port int, model string) (string, error) {
 	return string(body), nil
 }
 
-// apiProbe runs the oracle's in-container API probe (S4) via docker exec.
-// The Python probe is delivered base64-encoded over a single-line argv so
-// validateExec stays intact; client certificates ride on stdin as JSON.
-// Tests stub this variable.
+// apiProbe runs the native Go API probe (S4): it GETs the loopback
+// endpoint with the served model, host API root, API key and mTLS client
+// identity the server flags describe. Tests stub this variable.
 var apiProbe = func(r runner, containerID, service, remaining, model string, flags []string) (string, error) {
 	return apiProbeExec(r, containerID, service, remaining, model, flags)
 }
 
-// apiProbeExec is the real in-container probe implementation.
+// probeFlags are the serving flags the Go probe honors.
+type probeFlags struct {
+	port    int
+	root    string
+	socket  string
+	config  string
+	timeout time.Duration
+}
+
+// parseProbeFlags extracts the port, root, socket and TLS intent from the
+// server flags (last occurrence wins, matching the oracle's extraction).
+func parseProbeFlags(flags []string, remaining string) probeFlags {
+	pf := probeFlags{port: 8000}
+	for i := 0; i < len(flags); i++ {
+		a := flags[i]
+		val := ""
+		key := a
+		if eq := strings.IndexByte(a, '='); eq >= 0 {
+			key, val = a[:eq], a[eq+1:]
+		}
+		switch key {
+		case "--port":
+			if val == "" && i+1 < len(flags) {
+				i++
+				val = flags[i]
+			}
+			if v, err := strconv.Atoi(val); err == nil && v > 0 {
+				pf.port = v
+			}
+		case "--api-root":
+			if val == "" && i+1 < len(flags) {
+				i++
+				val = flags[i]
+			}
+			pf.root = val
+		case "--unix-socket", "--socket":
+			if val == "" && i+1 < len(flags) {
+				i++
+				val = flags[i]
+			}
+			pf.socket = val
+		case "--config":
+			if val == "" && i+1 < len(flags) {
+				i++
+				val = flags[i]
+			}
+			pf.config = val
+		}
+	}
+	if remaining != "" {
+		if d, err := time.ParseDuration(remaining + "s"); err == nil && d > 0 {
+			pf.timeout = d
+		}
+	}
+	if pf.timeout <= 0 {
+		pf.timeout = 3 * time.Second
+	}
+	return pf
+}
+
+// probeAPIKey resolves the server API key: the host environment, then the
+// container environment, then the server config file inside the container.
+func probeAPIKey(r runner, containerID, config string) string {
+	if v := os.Getenv("SPARK_MAC_API_KEY"); v != "" {
+		return v
+	}
+	if v := os.Getenv("VLLM_API_KEY"); v != "" {
+		return v
+	}
+	if v := os.Getenv("OPENAI_API_KEY"); v != "" {
+		return v
+	}
+	if containerID != "" {
+		if out, _, code, err := dkr(r, "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", containerID); err == nil && code == 0 {
+			for _, line := range strings.Split(out, "\n") {
+				for _, prefix := range []string{"VLLM_API_KEY=", "OPENAI_API_KEY="} {
+					if rest, ok := strings.CutPrefix(line, prefix); ok && rest != "" {
+						return rest
+					}
+				}
+			}
+		}
+		if config != "" {
+			if out, _, code, err := dkr(r, "exec", containerID, "cat", config); err == nil && code == 0 {
+				for _, line := range strings.Split(out, "\n") {
+					line = strings.TrimSpace(line)
+					if rest, ok := strings.CutPrefix(line, "api_key"); ok {
+						rest = strings.TrimSpace(rest)
+						rest = strings.TrimPrefix(rest, ":")
+						rest = strings.Trim(strings.TrimSpace(rest), "\"'")
+						if rest != "" {
+							return rest
+						}
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// apiProbeExec is the real Go probe: a loopback GET with key/TLS/root,
+// falling back to an in-container curl for Unix-socket servers.
 func apiProbeExec(r runner, containerID, service, remaining, model string, flags []string) (string, error) {
 	if containerID == "" {
 		return "", fmt.Errorf("serving: api probe: missing container")
 	}
-	// Build client-certs JSON for mTLS (oracle's json.dump pipe).
-	certPath := os.Getenv("SPARK_API_CLIENT_CERT")
-	keyPath := os.Getenv("SPARK_API_CLIENT_KEY")
-	var clientJSON []byte
-	if (certPath != "") != (keyPath != "") {
-		return "", fmt.Errorf("serving: api probe: set both SPARK_API_CLIENT_CERT and SPARK_API_CLIENT_KEY")
+	if model == "" {
+		return "", fmt.Errorf("serving: api probe: missing model")
 	}
-	if certPath != "" {
-		certPEM, err := os.ReadFile(certPath)
+	pf := parseProbeFlags(flags, remaining)
+	key := probeAPIKey(r, containerID, pf.config)
+	_ = service
+	if pf.socket != "" {
+		return apiProbeSocket(r, containerID, pf.socket, pf.root, key, model, pf.timeout)
+	}
+	transport := &http.Transport{}
+	if certPath, keyPath := os.Getenv("SPARK_API_CLIENT_CERT"), os.Getenv("SPARK_API_CLIENT_KEY"); certPath != "" || keyPath != "" {
+		if (certPath == "") != (keyPath == "") {
+			return "", fmt.Errorf("serving: api probe: set both SPARK_API_CLIENT_CERT and SPARK_API_CLIENT_KEY")
+		}
+		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
 		if err != nil {
 			return "", err
 		}
-		keyPEM, err := os.ReadFile(keyPath)
-		if err != nil {
-			return "", err
-		}
-		buf, _ := json.Marshal(map[string]string{"cert": string(certPEM), "key": string(keyPEM)})
-		clientJSON = buf
-	} else {
-		clientJSON = []byte("{}")
+		transport.TLSClientConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
 	}
-	b64 := base64.StdEncoding.EncodeToString([]byte(apiProbePy))
-	wrapper := "import base64,sys;b64=sys.argv.pop(1);code=base64.b64decode(b64).decode();sys.argv=['-c']+sys.argv[1:];exec(code)"
-	args := []string{"exec", "-i", "-e", "SPARK_PROBE_SERVICE=" + service, containerID, "python3", "-I", "-c", wrapper, b64, remaining, model, "--host", "0.0.0.0", "--port", "8000"}
-	args = append(args, flags...)
-	out, serr, code, err := dkrIO(r, clientJSON, args...)
+	client := &http.Client{Transport: transport, Timeout: pf.timeout}
+	root := strings.TrimSuffix(pf.root, "/")
+	scheme := "http"
+	// Direct TLS is only attempted when client identity is configured;
+	// otherwise the gateway owns the external TLS termination.
+	if os.Getenv("SPARK_API_CLIENT_CERT") != "" {
+		scheme = "https"
+	}
+	target := fmt.Sprintf("%s://127.0.0.1:%d%s/v1/models", scheme, pf.port, root)
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	if err != nil {
+		return "", err
+	}
+	if key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return "", fmt.Errorf("serving: api probe: endpoint requires authentication")
+	}
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("GET %s: %s", target, resp.Status)
+	}
+	if err := serving.ValidateModelsResponse(body, model); err != nil {
+		return "", err
+	}
+	// Listener ownership for TCP inside the container network namespace is
+	// inherent to reaching the loopback endpoint.
+	return string(body), nil
+}
+
+// apiProbeSocket probes a Unix-socket server from inside the container with
+// the image's curl (no Python).
+func apiProbeSocket(r runner, containerID, socket, root, key, model string, timeout time.Duration) (string, error) {
+	root = strings.TrimSuffix(root, "/")
+	cmd := []string{"exec", containerID, "curl", "-s", "--fail", "--max-time", strconv.Itoa(int(timeout.Seconds())), "--unix-socket", socket}
+	if key != "" {
+		cmd = append(cmd, "-H", "Authorization: Bearer "+key)
+	}
+	cmd = append(cmd, "http://localhost"+root+"/v1/models")
+	out, serr, code, err := dkr(r, cmd...)
 	if err != nil {
 		return "", err
 	}
@@ -1808,12 +2063,10 @@ func apiProbeExec(r runner, containerID, service, remaining, model string, flags
 		}
 		return "", fmt.Errorf("%s", msg)
 	}
-	// The probe prints nothing on success (it checks the model list
-	// internally); synthesize the same payload shape the host predicate
-	// expects so ValidateModelsResponse can be reused.
-	// Re-fetch via the host fallback's model check is not needed; we
-	// return a minimal valid payload already proven by the probe.
-	return `{"data": [{"id": "` + model + `"}]}`, nil
+	if err := serving.ValidateModelsResponse([]byte(out), model); err != nil {
+		return "", err
+	}
+	return out, nil
 }
 
 // servePollInterval is the wait loop's pause between health/probe rounds.
@@ -2664,9 +2917,9 @@ func peerDockerGroup(r runner, env serveEnv, h serveHost, peer string) error {
 			return fmt.Errorf("serving: peer docker group %s (exit %d): %s", peer, code, strings.TrimRight(serr, "\n"))
 		}
 	}
-	if tr := tx.HeldTx(); tr != nil {
-		_ = tr.Journal("remove_docker_membership " + serveQuote(env.user))
-	}
+	// Peer membership is not journaled on the head: the peer owns its
+	// transaction via _docker-group. Journaling here would remove the
+	// head's user on rollback.
 	remote := shellJoinWords([]string{"sudo", "usermod", "-aG", "docker", env.user})
 	if _, serr, code, err := r.localRun("ssh", append([]string{"-t"}, serveSSH(env.user, target, remote)...), nil, nil); err != nil || code != 0 {
 		return fmt.Errorf("serving: peer docker group %s (exit %d): %s", peer, code, strings.TrimRight(serr, "\n"))

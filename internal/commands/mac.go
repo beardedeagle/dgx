@@ -267,6 +267,7 @@ var macDaemon = func(tcp, ctl net.Listener, daemonArgs []string) error {
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	cmd.ExtraFiles = []*os.File{tcpFile(tcp), ctlFile(ctl)}
 	return cmd.Start()
 }
@@ -1395,7 +1396,9 @@ func macModel(r runner, ws macWorkspace, args serving.MacArgs, stdout, stderr io
 			var saved struct {
 				Settings map[string]any `json:"settings"`
 			}
-			if err := json.Unmarshal(raw, &saved); err != nil || saved.Settings == nil {
+			dec := json.NewDecoder(bytes.NewReader(raw))
+			dec.UseNumber()
+			if err := dec.Decode(&saved); err != nil || saved.Settings == nil {
 				return fmt.Errorf("serving: saved profile %s is invalid", profile)
 			}
 			if _, err := serving.SettingsFlags(args.Engine, saved.Settings); err != nil {

@@ -2,10 +2,10 @@ package ssh
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestRunHostname(t *testing.T) {
@@ -95,13 +95,13 @@ func TestRunValidation(t *testing.T) {
 	}
 }
 
-// TestExecDeadline pins the X2 hang budget.
-func TestExecDeadline(t *testing.T) {
-	if d := execDeadline(Config{}); d != 0 {
-		t.Fatalf("no-keepalive deadline = %v want 0", d)
+// TestKeepAliveFailed pins the X2 keepalive rule: only a transport
+// error counts as missed; a "no" reply (server answered) stays alive.
+func TestKeepAliveFailed(t *testing.T) {
+	if keepAliveFailed(nil) {
+		t.Error("nil error reported as failed want alive")
 	}
-	d := execDeadline(Config{ServerAliveInterval: 5 * time.Second, ServerAliveCountMax: 3})
-	if d != 50*time.Second {
-		t.Fatalf("deadline = %v want 50s", d)
+	if !keepAliveFailed(errors.New("connection reset")) {
+		t.Error("transport error reported as alive want failed")
 	}
 }

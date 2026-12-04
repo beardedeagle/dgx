@@ -104,24 +104,179 @@ var undoSteps = map[string]bool{
 	"state_set":                true,
 	"nccl_clean_move":          true,
 	"serving_restore":          true,
+	"nccl_discard_stage":       true,
+	"roce_ipv4_set":            true,
+	"policy_state":             true,
+	"mtu_rollback":             true,
+	"rollback_peer":            true,
 }
 
-// translateInverse rewrites a journaled shell-function inverse to a
-// "<self> _undo <fn> <args>" self-execution; anything else is replayed
-// verbatim (snapshot restores, raw commands, and oracle inline scripts).
+// translateInverse rewrites a journaled inverse for replay in a fresh bash
+// process. Shell-function inverses become "<self> _undo <fn> <args>"; the
+// oracle's file_snapshot restore becomes a bash shim that execs the current
+// binary's _restore-snapshot; stale snapshot self-executions get the current
+// binary path; anything else is replayed verbatim.
 func translateInverse(inverse string) string {
 	name, rest, _ := strings.Cut(inverse, " ")
-	if !undoSteps[name] {
-		return inverse
+	if name == "file_snapshot" {
+		if shim, ok := fileSnapshotShim(); ok {
+			return shim + inverse
+		}
 	}
+	if undoSteps[name] {
+		self, err := os.Executable()
+		if err != nil || self == "" {
+			return inverse
+		}
+		if rest == "" {
+			return bashQuote(self) + " _undo " + bashQuote(name)
+		}
+		return bashQuote(self) + " _undo " + bashQuote(name) + " " + rest
+	}
+	if self, err := os.Executable(); err == nil && self != "" {
+		if rewritten, ok := rewriteSnapshotSelf(inverse, self); ok {
+			return rewritten
+		}
+	}
+	return inverse
+}
+
+// fileSnapshotShim defines a file_snapshot shell function that restores one
+// oracle snapshot via the current binary. The original inverse runs verbatim
+// after it, so bash performs the word splitting (spaces and quoting stay
+// handled by the shell, never by parsing here).
+func fileSnapshotShim() (string, bool) {
 	self, err := os.Executable()
 	if err != nil || self == "" {
-		return inverse
+		return "", false
 	}
-	if rest == "" {
-		return bashQuote(self) + " _undo " + bashQuote(name)
+	q := bashQuote(self)
+	shim := "file_snapshot() { if [ \"${1:-}\" = \"restore\" ]; then " +
+		"__fs_dir=\"${2:-}\"; __fs_path=\"${3:-}\"; __fs_priv=\"${4:-}\"; " +
+		"__fs_run=\"$(dirname -- \"$__fs_dir\")\"; " +
+		"if [ \"$__fs_priv\" = \"root\" ]; then sudo " + q + " _restore-snapshot \"$__fs_run\" \"$__fs_path\"; " +
+		"else " + q + " _restore-snapshot \"$__fs_run\" \"$__fs_path\"; fi; " +
+		"else echo \"file_snapshot $1 not supported\" >&2; return 1; fi; }\n"
+	return shim, true
+}
+
+// splitFirstWord returns the first shell word of s (raw, with any quoting)
+// and the remainder after it (leading separators stripped).
+func splitFirstWord(s string) (word, rest string, ok bool) {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
 	}
-	return bashQuote(self) + " _undo " + bashQuote(name) + " " + rest
+	if i >= len(s) {
+		return "", "", false
+	}
+	start := i
+	for i < len(s) {
+		c := s[i]
+		if c == ' ' || c == '\t' {
+			break
+		}
+		if c == '\\' {
+			i += 2
+			if i > len(s) {
+				i = len(s)
+			}
+			continue
+		}
+		if c == '\'' {
+			i++
+			for i < len(s) && s[i] != '\'' {
+				i++
+			}
+			if i < len(s) {
+				i++
+			}
+			continue
+		}
+		if c == '"' {
+			i++
+			for i < len(s) {
+				if s[i] == '\\' {
+					i += 2
+					continue
+				}
+				if s[i] == '"' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		if c == '$' && i+1 < len(s) && s[i+1] == '\'' {
+			i += 2
+			for i < len(s) {
+				if s[i] == '\\' {
+					i += 2
+					continue
+				}
+				if s[i] == '\'' {
+					i++
+					break
+				}
+				i++
+			}
+			continue
+		}
+		i++
+	}
+	word = s[start:i]
+	j := i
+	for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+		j++
+	}
+	return word, s[j:], true
+}
+
+// rewriteSnapshotSelf replaces the recorded binary path of a
+// _restore-snapshot inverse (optionally behind sudo) with the current self,
+// so moving or upgrading the binary does not break replay.
+func rewriteSnapshotSelf(inverse, self string) (string, bool) {
+	w1, r1, ok := splitFirstWord(inverse)
+	if !ok {
+		return "", false
+	}
+	d1, err := unquoteBashLine(w1)
+	if err != nil {
+		return "", false
+	}
+	if d1 == "sudo" {
+		_, r2, ok2 := splitFirstWord(r1)
+		if !ok2 {
+			return "", false
+		}
+		w3, r3, ok3 := splitFirstWord(r2)
+		if !ok3 {
+			return "", false
+		}
+		d3, err := unquoteBashLine(w3)
+		if err != nil || d3 != "_restore-snapshot" {
+			return "", false
+		}
+		out := "sudo " + bashQuote(self) + " " + w3
+		if r3 != "" {
+			out += " " + r3
+		}
+		return out, true
+	}
+	w2, r2, ok2 := splitFirstWord(r1)
+	if !ok2 {
+		return "", false
+	}
+	d2, err := unquoteBashLine(w2)
+	if err != nil || d2 != "_restore-snapshot" {
+		return "", false
+	}
+	out := bashQuote(self) + " " + w2
+	if r2 != "" {
+		out += " " + r2
+	}
+	return out, true
 }
 
 // runInverse replays one inverse in a fresh bash process, mirroring the

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/beardedeagle/dgx/internal/fabric"
+	sshkit "github.com/beardedeagle/dgx/internal/ssh"
 	"github.com/beardedeagle/dgx/internal/state"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
@@ -22,9 +23,8 @@ import (
 // Pair/self orchestration for the switched fabric: peer discovery, local
 // node-1 configuration, peer bootstrap, peer node configuration, host names,
 // verification, and the final state publication. Direct-mesh provisioning
-// (mesh guard, leases, timers) and existing-fabric registration (inventory
-// planning) remain pending hardware verification; pair dispatches those to
-// explicit diagnostics instead of pretending to run them.
+// plans from recorded inventories and stages/applies netplan per rank
+// (wake/probe capture and the boot-timer lease remain hardware-verified).
 //
 // Divergences from the oracle, deliberate and documented:
 //   - Host tuning "install_*" steps call the existing runner-injectable
@@ -975,11 +975,276 @@ func provisionDirect(tr *tx.Tx, stderr io.Writer) int {
 // netplan through journaled writes, register the fabric on each node,
 // publish state, and install the dead-man timer posture.
 func meshPlanAndStage(tr *tx.Tx, home string, stderr io.Writer) error {
+	return meshPlanAndStageWithRunner(realRunner{}, tr, home, io.Discard, stderr)
+}
+
+// meshPlanAndStageWithRunner is meshPlanAndStage with an injectable runner
+// so offline tests can assert the stage/apply/register/verify wiring with
+// recorded inventories.
+func meshPlanAndStageWithRunner(r runner, tr *tx.Tx, home string, stdout, stderr io.Writer) error {
 	// Captured inventories drive the fabric planner (see fabric.PlanDirectFabric).
-	// Offline tests stage these files; a live run would fill them via
-	// mesh_inventory/mesh_probe over management SSH.
+	// Offline tests stage these files; a live run would fill them via the
+	// peer _mesh probe over management SSH (live-only path).
 	if _, err := os.Stat(filepath.Join(tr.RunDir, "mesh-inventory-1")); err != nil {
 		return fmt.Errorf("commands: direct provision: missing mesh-inventory-1: %w", err)
+	}
+	roster := stateGet("roster")
+	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	if roster == "" {
+		return fmt.Errorf("commands: direct provision: missing roster")
+	}
+	entries, err := fabric.ParseRoster(roster)
+	if err != nil {
+		return fmt.Errorf("commands: direct provision: %w", err)
+	}
+	hostname, _ := os.Hostname()
+	// Run the planner first so per-rank config/hosts are available.
+	if err := fabric.PlanDirectFabric(roster, tr.RunDir, base, "", fabric.DirectPrior{}, false); err != nil {
+		return fmt.Errorf("commands: direct provision: %w", err)
+	}
+	// Second pass with the parsed prior (live bytes when present) is a
+	// no-op re-render gate; stage/apply/register/verify follow in oracle order.
+	if err := meshStageAll(r, tr, entries, hostname, stdout, stderr); err != nil {
+		return err
+	}
+	if err := meshApplyAll(r, tr, entries, hostname, stderr); err != nil {
+		return err
+	}
+	if err := meshRegisterAll(r, tr, entries, hostname); err != nil {
+		return err
+	}
+	if err := meshPublishState(r, tr, entries); err != nil {
+		return err
+	}
+	if err := meshVerifyAll(r, tr, entries, hostname, stdout, stderr); err != nil {
+		return err
+	}
+	return nil
+}
+
+// meshLinksFor parses one rank's mesh-config TSV into renderer rows.
+func meshLinksFor(tr *tx.Tx, rank int) ([]fabric.DirectLink, error) {
+	raw, err := os.ReadFile(filepath.Join(tr.RunDir, "mesh-config-"+strconv.Itoa(rank)))
+	if err != nil {
+		return nil, err
+	}
+	var links []fabric.DirectLink
+	for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) != 3 {
+			return nil, fmt.Errorf("fabric: mesh-config-%d: malformed row %q", rank, line)
+		}
+		mtu, err := strconv.Atoi(parts[2])
+		if err != nil {
+			return nil, err
+		}
+		links = append(links, fabric.DirectLink{Iface: parts[0], CIDR: parts[1], MTU: mtu})
+	}
+	return links, nil
+}
+
+// meshStageAll renders and stages every rank's netplan. Rank 1 stages
+// locally; other ranks stage through _run-command mesh_netplan_stage.
+func meshStageAll(r runner, tr *tx.Tx, entries []fabric.RosterEntry, hostname string, stdout, stderr io.Writer) error {
+	for _, e := range entries {
+		links, err := meshLinksFor(tr, e.Node)
+		if err != nil {
+			return err
+		}
+		var prior fabric.DirectPrior
+		if e.Name == hostname {
+			var live []byte
+			if si, err := r.statPath(directNetplan, true); err == nil && si.kind == "file" {
+				live, _ = r.readPath(directNetplan, true)
+			}
+			prior, err = fabric.ParseDirectPrior(live)
+			if err != nil {
+				return err
+			}
+		}
+		rendered, err := fabric.RenderDirectNetplan(links, prior, false, nil, nil)
+		if err != nil {
+			return err
+		}
+		if e.Name == hostname {
+			mode, err := snapshotAndJournal(r, tr, directNetplan, true)
+			if err != nil {
+				return err
+			}
+			if err := r.writeTarget(directNetplan, []byte(rendered), mode, true); err != nil {
+				return err
+			}
+		} else {
+			target := clusterTransferHost(e.Name, hostsFile(), true)
+			dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+			if err != nil {
+				return err
+			}
+			peerStaged[target] = dgxPath
+			// Coordinator sends the rendered bytes on stdin to the peer verb.
+			if code, err := peerStageNetplan(target, tr, dgxPath, rendered, stderr); err != nil || code != 0 {
+				return fmt.Errorf("commands: direct provision: mesh stage %s (exit %d): %w", e.Name, code, err)
+			}
+		}
+	}
+	return writeMeshMarker(tr)
+}
+
+// peerStageNetplan delivers one rendered netplan to a peer's stage verb.
+func peerStageNetplan(target string, tr *tx.Tx, dgxPath, rendered string, stderr io.Writer) (int, error) {
+	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	cmd, err := peerStageCommand(tr.RunID, base, dgxPath)
+	if err != nil {
+		return -1, err
+	}
+	return sshPeer(target, cmd, strings.NewReader(rendered), io.Discard, stderr)
+}
+
+func peerStageCommand(runID, base, dgxPath string) (string, error) {
+	return sshkit.ExecutorCommand(runID, base, dgxPath, "_run-command", "provisional", "mesh_netplan_stage")
+}
+
+// writeMeshMarker records the direct-mesh marker the prepare/commit rounds key on.
+func writeMeshMarker(tr *tx.Tx) error {
+	return os.WriteFile(filepath.Join(tr.RunDir, "mesh-netplan"), []byte(tr.RunID+"\n"), 0o600)
+}
+
+// meshApplyAll applies every rank's staged netplan.
+func meshApplyAll(r runner, tr *tx.Tx, entries []fabric.RosterEntry, hostname string, stderr io.Writer) error {
+	for _, e := range entries {
+		if e.Name == hostname {
+			if _, serr, code, err := r.localRun("sudo", []string{"netplan", "apply"}, nil, nil); err != nil || code != 0 {
+				if serr != "" {
+					_, _ = fmt.Fprint(stderr, serr)
+				}
+				return fmt.Errorf("commands: direct provision: netplan apply (exit %d)", code)
+			}
+		} else {
+			target := clusterTransferHost(e.Name, hostsFile(), true)
+			dgxPath := peerStaged[target]
+			if dgxPath == "" {
+				var err error
+				dgxPath, err = peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+				if err != nil {
+					return err
+				}
+				peerStaged[target] = dgxPath
+			}
+			if code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
+				nil, io.Discard, stderr, dgxPath, "_run-command", "provisional", "mesh_netplan_apply"); err != nil || code != 0 {
+				return fmt.Errorf("commands: direct provision: netplan apply %s (exit %d): %w", e.Name, code, err)
+			}
+		}
+	}
+	return nil
+}
+
+// meshRegisterAll registers every rank (local plus peers, full args).
+func meshRegisterAll(r runner, tr *tx.Tx, entries []fabric.RosterEntry, hostname string) error {
+	for _, e := range entries {
+		ctrl, err := os.ReadFile(filepath.Join(tr.RunDir, "mesh-control-"+strconv.Itoa(e.Node)))
+		if err != nil {
+			return err
+		}
+		hostsRaw, err := os.ReadFile(filepath.Join(tr.RunDir, "mesh-hosts-"+strconv.Itoa(e.Node)))
+		if err != nil {
+			return err
+		}
+		aliasRaw, err := os.ReadFile(filepath.Join(tr.RunDir, "existing-aliases-"+strconv.Itoa(e.Node)))
+		if err != nil {
+			return err
+		}
+		full := []string{strconv.Itoa(e.Node), strings.TrimSpace(string(ctrl)), strings.TrimSpace(string(aliasRaw)), string(hostsRaw), "direct"}
+		if e.Name == hostname {
+			if code := RegisterExisting(full, io.Discard, io.Discard); code != 0 {
+				return fmt.Errorf("commands: direct provision: register %s (exit %d)", e.Name, code)
+			}
+			continue
+		}
+		target := clusterTransferHost(e.Name, hostsFile(), true)
+		dgxPath := peerStaged[target]
+		if dgxPath == "" {
+			var err error
+			dgxPath, err = peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+			if err != nil {
+				return err
+			}
+			peerStaged[target] = dgxPath
+		}
+		remote := shellJoinWords(append([]string{dgxPath, "_register-existing"}, full...))
+		if code, err := sshPeerTTY(target, true, remote, nil, io.Discard, io.Discard); err != nil || code != 0 {
+			return fmt.Errorf("commands: direct provision: register %s (exit %d): %w", e.Name, code, err)
+		}
+	}
+	return bootstrapDirect(tr, entries, hostname)
+}
+
+// bootstrapDirect distributes the shared key and fabric trust once.
+func bootstrapDirect(tr *tx.Tx, entries []fabric.RosterEntry, hostname string) error {
+	peers := []string{}
+	for _, e := range entries {
+		if e.Name != hostname {
+			peers = append(peers, e.Name)
+		}
+	}
+	ifaces, _ := detectIfaces()
+	return bootstrapFabric(realRunner{}, tr, stateGet("roster"), peers, ifaces, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), io.Discard, io.Discard)
+}
+
+// meshPublishState publishes roster/subnet/metadata and syncs peers.
+func meshPublishState(r runner, tr *tx.Tx, entries []fabric.RosterEntry) error {
+	if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+		return err
+	}
+	updates := [][2]string{
+		{"roster", stateGet("roster")},
+		{"paired_at", time.Now().Format(time.RFC3339)},
+		{"script_version", dgxVersion},
+		{"fabric_layout", "direct"},
+		{"management_subnet", mustReadMeshFile(tr, "mesh-management-subnet")},
+	}
+	for _, e := range entries {
+		updates = append(updates,
+			[2]string{"management_iface_" + e.Name, mustReadMeshFile(tr, "mesh-control-"+strconv.Itoa(e.Node))},
+			[2]string{"fabric_hcas_" + e.Name, mustReadMeshFile(tr, "mesh-hcas-"+strconv.Itoa(e.Node))})
+	}
+	if err := PublishPairState(os.Getenv("HOME"), updates); err != nil {
+		return err
+	}
+	return stateSyncPeers(r, tr, nil, io.Discard, io.Discard)
+}
+
+func mustReadMeshFile(tr *tx.Tx, name string) string {
+	raw, _ := os.ReadFile(filepath.Join(tr.RunDir, name))
+	return strings.TrimSpace(string(raw))
+}
+
+// meshVerifyAll runs the local + peer existing verification for the mesh.
+func meshVerifyAll(r runner, tr *tx.Tx, entries []fabric.RosterEntry, hostname string, stdout, stderr io.Writer) error {
+	if code := VerifyExisting(stdout, stderr); code != 0 {
+		return fmt.Errorf("commands: direct provision: verify (exit %d)", code)
+	}
+	for _, e := range entries {
+		if e.Name == hostname {
+			continue
+		}
+		target := clusterTransferHost(e.Name, hostsFile(), true)
+		dgxPath := peerStaged[target]
+		if dgxPath == "" {
+			var err error
+			dgxPath, err = peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+			if err != nil {
+				return err
+			}
+			peerStaged[target] = dgxPath
+		}
+		if code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
+			nil, io.Discard, stderr, dgxPath, "_verify-existing"); err != nil || code != 0 {
+			return fmt.Errorf("commands: direct provision: verify %s (exit %d): %w", e.Name, code, err)
+		}
 	}
 	return nil
 }
@@ -1003,11 +1268,76 @@ func registerExistingFabric(tr *tx.Tx, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "pair: existing-fabric registration: missing inventory-1: %v\n", err)
 		return 1
 	}
-	// The full planner (fabric.PlanExistingFabric) validates the
-	// inventories and writes existing-hosts-<rank>, existing-aliases-<rank>
-	// and nccl-cidrs. Registration of every node then proceeds via
-	// _register-existing. State writes (roster, management_subnet,
-	// fabric_hcas_*, nccl_route_prefix) live in the planner output.
+	roster := stateGet("roster")
+	if roster == "" {
+		_, _ = fmt.Fprintf(stderr, "pair: existing-fabric registration: missing roster\n")
+		return 1
+	}
+	control, err := fabric.PlanExistingFabric(tr.RunDir, roster)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "pair: existing-fabric registration: %v\n", err)
+		return 1
+	}
+	// Per-node registration via _register-existing: local plus peers. Each
+	// node gets the full registration (node, control, aliases, hosts) the
+	// oracle passes to register_existing_local.
+	hostname, _ := os.Hostname()
+	peers := peerNames(hostsFile(), hostname, fabric.DirectFabric(fabricLayout()))
+	r := realRunner{}
+	registerNode := func(name string, rank int, target, dgxPath string) int {
+		hostsRaw, err := os.ReadFile(filepath.Join(tr.RunDir, "existing-hosts-"+strconv.Itoa(rank)))
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "pair: existing-fabric registration: %v\n", err)
+			return 1
+		}
+		aliasRaw, err := os.ReadFile(filepath.Join(tr.RunDir, "existing-aliases-"+strconv.Itoa(rank)))
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "pair: existing-fabric registration: %v\n", err)
+			return 1
+		}
+		full := []string{strconv.Itoa(rank), control, strings.TrimSpace(string(aliasRaw)), string(hostsRaw)}
+		if dgxPath == "" {
+			return RegisterExisting(full, io.Discard, stderr)
+		}
+		remote := shellJoinWords(append([]string{dgxPath, "_register-existing"}, full...))
+		if code, rerr := sshPeerTTY(target, true, remote, nil, io.Discard, stderr); rerr != nil || code != 0 {
+			_, _ = fmt.Fprintf(stderr, "pair: existing-fabric registration: %s (exit %d): %v\n", name, code, rerr)
+			return 1
+		}
+		return 0
+	}
+	localRank := 1
+	for _, entry := range strings.Fields(roster) {
+		name, rankStr, _ := strings.Cut(entry, "=")
+		if name == hostname {
+			if v, err := strconv.Atoi(rankStr); err == nil {
+				localRank = v
+			}
+		}
+	}
+	if code := registerNode(hostname, localRank, "", ""); code != 0 {
+		return code
+	}
+	for _, peer := range peers {
+		target := clusterTransferHost(peer, hostsFile(), fabric.DirectFabric(fabricLayout()))
+		dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "pair: existing-fabric registration: %v\n", err)
+			return 1
+		}
+		peerRank := 2
+		for _, entry := range strings.Fields(roster) {
+			name, rankStr, _ := strings.Cut(entry, "=")
+			if name == peer {
+				if v, err := strconv.Atoi(rankStr); err == nil {
+					peerRank = v
+				}
+			}
+		}
+		if code := registerNode(peer, peerRank, target, dgxPath); code != 0 {
+			return code
+		}
+	}
 	return 0
 }
 

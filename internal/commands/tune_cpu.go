@@ -42,11 +42,30 @@ import (
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
-// cpuGovernorPaths enumerates the CPU governor files unprivileged, exactly
-// like the oracle's bash glob. It is a variable so unit tests substitute
-// fake paths without touching the filesystem.
+// cpuGovernorPaths enumerates the CPU governor files unprivileged, like the
+// oracle's bash glob, covering both the per-cpu layout and the fleet
+// cpufreq/policy layout. It is a variable so unit tests substitute fake
+// paths without touching the filesystem.
 var cpuGovernorPaths = func() []string {
-	paths, _ := filepath.Glob(tune.GovernorGlob)
+	seen := map[string]bool{}
+	var paths []string
+	for _, pat := range []string{tune.GovernorGlob, "/sys/devices/system/cpu/cpufreq/policy*/scaling_governor", "/sys/devices/system/cpu/cpu*/cpufreq/policy*/scaling_governor"} {
+		for _, p := range mustGlob(pat) {
+			if !seen[p] {
+				seen[p] = true
+				paths = append(paths, p)
+			}
+		}
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func mustGlob(pat string) []string {
+	paths, err := filepath.Glob(pat)
+	if err != nil {
+		return nil
+	}
 	return paths
 }
 

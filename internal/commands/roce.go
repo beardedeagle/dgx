@@ -632,6 +632,69 @@ func roceIPv4Restore(r runner, stdout, stderr io.Writer) int {
 	return 0
 }
 
+// roceRestoreDirect restores roce-ipv4-only without a transaction, for the
+// manual rollback/purge path (oracle roce_ipv4_local restore under
+// manual_mutation, where snapshot_file is a no-op for lack of RUN_DIR).
+func roceRestoreDirect(r runner, stdout, stderr io.Writer) error {
+	si, err := r.statPath(sysctl.RoCEIPv4ConfPath, true)
+	if err != nil {
+		return err
+	}
+	if si.kind == "absent" {
+		return nil
+	}
+	raw, err := r.readPath(sysctl.RoCEIPv4ConfPath, true)
+	if err != nil {
+		return fmt.Errorf("tune: roce-ipv4-only: read policy %s: %w", sysctl.RoCEIPv4ConfPath, err)
+	}
+	prior, err := parseRoCEPolicy(sysctl.RoCEIPv4ConfPath, raw)
+	if err != nil {
+		return err
+	}
+	if len(prior) == 0 {
+		return fmt.Errorf("tune: roce-ipv4-only: A recorded RoCE device is missing")
+	}
+	names := make([]string, 0, len(prior))
+	for name := range prior {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	host, _ := os.Hostname()
+	w := &printer{w: stdout}
+	for _, name := range names {
+		meta := prior[name]
+		current, err := readDisableIPv6(r, name)
+		if err != nil {
+			return err
+		}
+		addr, err := r.readPath("/sys/class/net/"+name+"/address", false)
+		if err != nil || strings.TrimSpace(string(addr)) != meta.mac {
+			return fmt.Errorf("tune: roce-ipv4-only: RoCE interface identity or IPv6 state changed: %s", name)
+		}
+		if current != meta.original {
+			key := "net/ipv6/conf/" + name + "/disable_ipv6"
+			if _, serr, code, err := r.localRun("sudo", []string{"sysctl", "-q", "-w", key + "=" + meta.original}, nil, nil); err != nil || code != 0 {
+				if serr != "" {
+					return fmt.Errorf("tune: roce-ipv4-only: restore %s: %s", name, strings.TrimRight(serr, "\n"))
+				}
+				return fmt.Errorf("tune: roce-ipv4-only: restore %s: exit %d", name, code)
+			}
+			got, _, code, err := r.localRun("sysctl", []string{"-n", key}, nil, nil)
+			if err != nil || code != 0 || strings.TrimSpace(got) != meta.original {
+				return fmt.Errorf("tune: roce-ipv4-only: verify %s failed", key)
+			}
+		}
+		w.Printf("%s %s disable_ipv6=%s\n", host, name, meta.original)
+	}
+	if _, serr, code, err := r.localRun("sudo", []string{"rm", "--", sysctl.RoCEIPv4ConfPath}, nil, nil); err != nil || code != 0 {
+		if serr != "" {
+			return fmt.Errorf("tune: roce-ipv4-only: remove policy: %s", strings.TrimRight(serr, "\n"))
+		}
+		return fmt.Errorf("tune: roce-ipv4-only: remove policy: exit %d", code)
+	}
+	return nil
+}
+
 // roceIPv4RestoreWithTx runs the restore under an armed transaction: it
 // sets every recorded device back to its original value (each step
 // journaled first) and removes the policy file, like the oracle's

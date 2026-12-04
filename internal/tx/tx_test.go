@@ -142,6 +142,39 @@ func TestTranslateInverse(t *testing.T) {
 	}
 }
 
+func TestTranslateInverseFileSnapshotShim(t *testing.T) {
+	oracle := "file_snapshot restore '/tmp/run/file-abc' '/etc/foo' root"
+	got := translateInverse(oracle)
+	if !strings.Contains(got, "file_snapshot()") || !strings.Contains(got, "_restore-snapshot") || !strings.Contains(got, "dirname") {
+		t.Errorf("translated = %q, want shim + restore", got)
+	}
+	if !strings.Contains(got, oracle) {
+		t.Errorf("translated = %q, want original inverse preserved", got)
+	}
+}
+
+func TestTranslateInverseSnapshotSelfRewrite(t *testing.T) {
+	self, err := os.Executable()
+	if err != nil {
+		t.Skip("no executable")
+	}
+	plain := "/home/u/old/dgx _restore-snapshot '/tmp/run' '/etc/foo'"
+	got := translateInverse(plain)
+	if strings.Contains(got, "/home/u/old/dgx") || !strings.Contains(got, self) || !strings.Contains(got, "_restore-snapshot") {
+		t.Errorf("rewritten = %q, want current self", got)
+	}
+	sudoInv := "sudo /home/u/old/dgx _restore-snapshot '/tmp/run' '/etc/foo'"
+	gotSudo := translateInverse(sudoInv)
+	if !strings.HasPrefix(gotSudo, "sudo ") || strings.Contains(gotSudo, "/home/u/old/dgx") || !strings.Contains(gotSudo, self) {
+		t.Errorf("rewritten sudo = %q, want current self behind sudo", gotSudo)
+	}
+	// Non-snapshot commands stay verbatim even behind sudo.
+	other := "sudo systemctl daemon-reload"
+	if got := translateInverse(other); got != other {
+		t.Errorf("other = %q, want verbatim", got)
+	}
+}
+
 func TestJournalAppendsAndReplays(t *testing.T) {
 	logDir := testLogDir(t)
 	tx, err := Arm(logDir, "")

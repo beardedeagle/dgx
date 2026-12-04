@@ -27,12 +27,13 @@ type ipNIC2 struct {
 // returns the control interface name.
 func PlanExistingFabric(directory, roster string) (string, error) {
 	type node struct {
-		name      string
-		rank      int
-		control   string
-		controlIP netip.Addr
-		hcas      map[string]string
-		fabric    map[netip.Prefix]netip.Addr
+		name       string
+		rank       int
+		control    string
+		controlIP  netip.Addr
+		controlNet netip.Prefix
+		hcas       map[string]string
+		fabric     map[netip.Prefix]netip.Addr
 	}
 	var nodes []node
 	seenAddr := make(map[netip.Addr]bool)
@@ -86,12 +87,24 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 			return "", fmt.Errorf("fabric: existing plan: %s: missing hcas", name)
 		}
 		hcas := make(map[string]string)
-		for _, tok := range strings.Fields(sc.Text()) {
+		hcaTokens := strings.Fields(sc.Text())
+		for _, tok := range hcaTokens {
 			hca, iface, ok := strings.Cut(tok, "=")
 			if !ok {
 				return "", fmt.Errorf("fabric: existing plan: %s: invalid hcas", name)
 			}
+			if _, dup := hcas[hca]; dup {
+				return "", fmt.Errorf("fabric: existing plan: %s: duplicate hca", name)
+			}
 			hcas[hca] = iface
+		}
+		ifaceSeen := make(map[string]bool)
+		for _, tok := range hcaTokens {
+			_, iface, _ := strings.Cut(tok, "=")
+			if ifaceSeen[iface] {
+				return "", fmt.Errorf("fabric: existing plan: %s: duplicate interface", name)
+			}
+			ifaceSeen[iface] = true
 		}
 		if len(hcas) == 0 {
 			return "", fmt.Errorf("fabric: existing plan: %s: invalid RoCE inventory", name)
@@ -110,7 +123,11 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 		if err := json.Unmarshal(jsonBuf.Bytes(), &nics); err != nil {
 			return "", fmt.Errorf("fabric: existing plan: %s: invalid ip json", name)
 		}
-		interfaces := make(map[string][]netip.Prefix)
+		type ifaceAddr struct {
+			addr netip.Addr
+			pref netip.Prefix
+		}
+		interfaces := make(map[string][]ifaceAddr)
 		for _, nic := range nics {
 			for _, a := range nic.AddrInfo {
 				if a.Scope != "global" {
@@ -120,20 +137,22 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 				if err != nil {
 					continue
 				}
-				interfaces[nic.Ifname] = append(interfaces[nic.Ifname], netip.PrefixFrom(addr, a.Prefixlen).Masked())
+				interfaces[nic.Ifname] = append(interfaces[nic.Ifname], ifaceAddr{addr: addr, pref: netip.PrefixFrom(addr, a.Prefixlen).Masked()})
 			}
 		}
 		var controlIface string
 		var controlPref netip.Prefix
-		for iface, prefs := range interfaces {
-			for _, p := range prefs {
-				if p.Addr() == mgmt {
+		controlCount := 0
+		for iface, addrs := range interfaces {
+			for _, ia := range addrs {
+				if ia.addr == mgmt {
 					controlIface = iface
-					controlPref = p
+					controlPref = ia.pref
+					controlCount++
 				}
 			}
 		}
-		if controlIface == "" {
+		if controlCount != 1 {
 			return "", fmt.Errorf("fabric: existing plan: %s: management not separate", name)
 		}
 		for _, iface := range hcas {
@@ -143,18 +162,18 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 		}
 		fabricMap := make(map[netip.Prefix]netip.Addr)
 		for _, iface := range hcas {
-			prefs := interfaces[iface]
-			if len(prefs) != 1 {
+			addrs := interfaces[iface]
+			if len(addrs) != 1 {
 				return "", fmt.Errorf("fabric: existing plan: %s: ambiguous fabric", name)
 			}
-			p := prefs[0]
+			p := addrs[0].pref
 			if _, ok := fabricMap[p]; ok {
 				return "", fmt.Errorf("fabric: existing plan: %s: overlapping fabric", name)
 			}
 			if p.Overlaps(controlPref) || controlPref.Overlaps(p) {
 				return "", fmt.Errorf("fabric: existing plan: %s: overlapping fabric", name)
 			}
-			fabricMap[p] = p.Addr()
+			fabricMap[p] = addrs[0].addr
 		}
 		for _, addr := range append([]netip.Addr{mgmt}, func() []netip.Addr {
 			var v []netip.Addr
@@ -168,7 +187,7 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 			}
 			seenAddr[addr] = true
 		}
-		nd := node{name: name, rank: rank, control: controlIface, controlIP: mgmt, hcas: hcas, fabric: fabricMap}
+		nd := node{name: name, rank: rank, control: controlIface, controlIP: mgmt, controlNet: controlPref, hcas: hcas, fabric: fabricMap}
 		nodes = append(nodes, nd)
 		if i == 0 {
 			first = nd
@@ -177,6 +196,9 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 	for _, nd := range nodes[1:] {
 		if nd.control != first.control {
 			return "", fmt.Errorf("fabric: existing plan: %s: management interface mismatch", nd.name)
+		}
+		if nd.controlNet != first.controlNet {
+			return "", fmt.Errorf("fabric: existing plan: %s: management subnet mismatch", nd.name)
 		}
 		if len(nd.hcas) != len(first.hcas) {
 			return "", fmt.Errorf("fabric: existing plan: %s: hcas mismatch", nd.name)

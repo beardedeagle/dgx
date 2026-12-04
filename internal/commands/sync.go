@@ -50,11 +50,24 @@ func (s *streamWriter) writeLine(format string, args ...any) error {
 	return s.w.Flush()
 }
 
+func checkSyncRel(rel string) error {
+	if strings.ContainsAny(rel, "\n\r\x00") {
+		return fmt.Errorf("commands: sync: invalid path %q", rel)
+	}
+	return nil
+}
+
 func (s *streamWriter) sendDir(rel string, mode os.FileMode) error {
+	if err := checkSyncRel(rel); err != nil {
+		return err
+	}
 	return s.writeLine("D %s %o\n", rel, mode.Perm())
 }
 
 func (s *streamWriter) sendSymlink(rel, target string) error {
+	if err := checkSyncRel(rel); err != nil {
+		return err
+	}
 	if err := s.writeLine("L %s %d\n", rel, len(target)); err != nil {
 		return err
 	}
@@ -65,10 +78,19 @@ func (s *streamWriter) sendSymlink(rel, target string) error {
 }
 
 func (s *streamWriter) sendHardlink(rel, first string) error {
+	if err := checkSyncRel(rel); err != nil {
+		return err
+	}
+	if err := checkSyncRel(first); err != nil {
+		return err
+	}
 	return s.writeLine("H %s %s\n", rel, first)
 }
 
 func (s *streamWriter) sendFile(rel, abs string, info os.FileInfo) error {
+	if err := checkSyncRel(rel); err != nil {
+		return err
+	}
 	size := info.Size()
 	if err := s.writeLine("F %s %d %o %d\n", rel, size, info.Mode().Perm(), info.ModTime().UnixNano()); err != nil {
 		return err
@@ -195,6 +217,44 @@ func syncReceive(dest string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return 1
 	}
 	reader := bufio.NewReader(stdin)
+	// parseTrailing splits "<opcode> <relpath> <trailing...>" where relpath
+	// may contain spaces; trailing fields are anchored from the right.
+	parseTrailing := func(line, opcode string, trailing int) (string, []string, bool) {
+		rest, ok := strings.CutPrefix(line, opcode+" ")
+		if !ok {
+			return "", nil, false
+		}
+		fields := strings.Fields(rest)
+		if len(fields) < trailing+1 {
+			return "", nil, false
+		}
+		path := strings.Join(fields[:len(fields)-trailing], " ")
+		return path, fields[len(fields)-trailing:], true
+	}
+	resolve := func(rel string) (string, error) {
+		if rel == "" || strings.HasPrefix(rel, "/") {
+			return "", fmt.Errorf("invalid relative path %q", rel)
+		}
+		for _, part := range strings.Split(rel, "/") {
+			if part == ".." {
+				return "", fmt.Errorf("escape in path %q", rel)
+			}
+		}
+		full := filepath.Join(dest, filepath.FromSlash(rel))
+		destAbs, err := filepath.EvalSymlinks(dest)
+		if err != nil {
+			destAbs, _ = filepath.Abs(dest)
+		}
+		// Check existing parents for symlink escapes.
+		parent := filepath.Dir(full)
+		if resolved, err := filepath.EvalSymlinks(parent); err == nil {
+			rel2, err := filepath.Rel(destAbs, resolved)
+			if err != nil || rel2 == ".." || strings.HasPrefix(rel2, ".."+string(filepath.Separator)) {
+				return "", fmt.Errorf("path escapes destination %q", rel)
+			}
+		}
+		return full, nil
+	}
 	for {
 		line, err := reader.ReadString('\n')
 		line = strings.TrimSuffix(line, "\n")
@@ -202,42 +262,55 @@ func syncReceive(dest string, stdin io.Reader, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintf(stderr, "commands: sync-receive: truncated stream\n")
 			return 1
 		}
-		fields := strings.Fields(line)
-		if len(fields) == 0 {
+		if line == "" {
 			continue
 		}
-		switch fields[0] {
+		op := strings.SplitN(line, " ", 2)[0]
+		switch op {
 		case "E":
 			_ = stdout
 			return 0
 		case "D":
-			if len(fields) != 3 {
+			rel, trail, ok := parseTrailing(line, "D", 1)
+			if !ok {
 				return badFrame(stderr, line)
 			}
-			path := filepath.Join(dest, filepath.FromSlash(fields[1]))
-			mode, _ := strconv.ParseUint(fields[2], 8, 32)
+			path, rerr := resolve(rel)
+			if rerr != nil {
+				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: %v\n", rerr)
+				return 1
+			}
+			mode, _ := strconv.ParseUint(trail[0], 8, 32)
 			if err := os.MkdirAll(path, 0o755); err != nil {
 				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: mkdir %s: %v\n", path, err)
 				return 1
+			}
+			if p2, rerr := resolve(rel); rerr == nil {
+				path = p2
 			}
 			if err := os.Chmod(path, os.FileMode(mode)); err != nil {
 				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: chmod %s: %v\n", path, err)
 				return 1
 			}
 		case "L":
-			if len(fields) != 3 {
+			rel, trail, ok := parseTrailing(line, "L", 1)
+			if !ok {
 				return badFrame(stderr, line)
 			}
-			size, err := strconv.Atoi(fields[2])
+			size, err := strconv.Atoi(trail[0])
 			if err != nil {
 				return badFrame(stderr, line)
 			}
 			target := make([]byte, size)
 			if _, err := io.ReadFull(reader, target); err != nil {
-				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: truncated link %s\n", fields[1])
+				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: truncated link %s\n", rel)
 				return 1
 			}
-			path := filepath.Join(dest, filepath.FromSlash(fields[1]))
+			path, rerr := resolve(rel)
+			if rerr != nil {
+				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: %v\n", rerr)
+				return 1
+			}
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: parents %s: %v\n", path, err)
 				return 1
@@ -248,11 +321,21 @@ func syncReceive(dest string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return 1
 			}
 		case "H":
+			// Hardlink paths with spaces are ambiguous; require no spaces.
+			fields := strings.Fields(line)
 			if len(fields) != 3 {
 				return badFrame(stderr, line)
 			}
-			path := filepath.Join(dest, filepath.FromSlash(fields[1]))
-			first := filepath.Join(dest, filepath.FromSlash(fields[2]))
+			path, rerr := resolve(fields[1])
+			if rerr != nil {
+				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: %v\n", rerr)
+				return 1
+			}
+			first, rerr := resolve(fields[2])
+			if rerr != nil {
+				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: %v\n", rerr)
+				return 1
+			}
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: parents %s: %v\n", path, err)
 				return 1
@@ -263,16 +346,21 @@ func syncReceive(dest string, stdin io.Reader, stdout, stderr io.Writer) int {
 				return 1
 			}
 		case "F":
-			if len(fields) != 5 {
+			rel, trail, ok := parseTrailing(line, "F", 3)
+			if !ok {
 				return badFrame(stderr, line)
 			}
-			size, err := strconv.ParseInt(fields[2], 10, 64)
+			size, err := strconv.ParseInt(trail[0], 10, 64)
 			if err != nil || size < 0 {
 				return badFrame(stderr, line)
 			}
-			mode, _ := strconv.ParseUint(fields[3], 8, 32)
-			mtime, _ := strconv.ParseInt(fields[4], 10, 64)
-			path := filepath.Join(dest, filepath.FromSlash(fields[1]))
+			mode, _ := strconv.ParseUint(trail[1], 8, 32)
+			mtime, _ := strconv.ParseInt(trail[2], 10, 64)
+			path, rerr := resolve(rel)
+			if rerr != nil {
+				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: %v\n", rerr)
+				return 1
+			}
 			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 				_, _ = fmt.Fprintf(stderr, "commands: sync-receive: parents %s: %v\n", path, err)
 				return 1
@@ -302,27 +390,34 @@ func writeFileBytes(path string, src io.Reader, n int64, mode os.FileMode, mtime
 	if err != nil {
 		return 0, err
 	}
+	cleanup := func() { _ = os.Remove(tmp) }
 	written, copyErr := io.CopyN(f, src, n)
 	if copyErr != nil {
 		_ = f.Close()
+		cleanup()
 		return written, copyErr
 	}
 	if written != n {
 		_ = f.Close()
+		cleanup()
 		return written, errors.New("short write")
 	}
 	if err := f.Close(); err != nil {
+		cleanup()
 		return written, err
 	}
 	if err := os.Chmod(tmp, mode); err != nil {
+		cleanup()
 		return written, err
 	}
 	if err := os.Chtimes(tmp, timeFromNano(mtime), timeFromNano(mtime)); err != nil {
+		cleanup()
 		return written, err
 	}
 	// Promote the partial file (rsync --inplace keeps a stable path;
 	// rename is the atomic equivalent).
 	if err := os.Rename(tmp, path); err != nil {
+		cleanup()
 		return written, err
 	}
 	return written, nil

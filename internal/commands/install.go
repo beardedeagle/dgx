@@ -80,13 +80,19 @@ func installDeps(r runner, args []string, stdout, stderr io.Writer) int {
 		w.Printf("Installing on %s: %s\n", hostname, strings.Join(plan.Missing, " "))
 		out, serr, code, err := r.localRun("sudo", plan.Update, nil, nil)
 		forwardStep(stdout, stderr, out, serr)
-		if err != nil || code != 0 {
+		if err != nil {
 			return 1
 		}
-		out, serr, code, err = r.localRun("sudo", plan.Install, plan.InstallEnv, nil)
+		if code != 0 {
+			return code
+		}
+		out, serr, code, err = r.localRun("sudo", plan.Install, nil, nil)
 		forwardStep(stdout, stderr, out, serr)
-		if err != nil || code != 0 {
+		if err != nil {
 			return 1
+		}
+		if code != 0 {
+			return code
 		}
 	}
 	if r.fileExists("/etc/dgx-release") {

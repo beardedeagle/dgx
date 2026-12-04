@@ -151,10 +151,7 @@ func TestInstallDepsMissingBranch(t *testing.T) {
 	if env := sudo[0].Env; env != nil {
 		t.Errorf("update env = %v, want nil (no env on update)", env)
 	}
-	assertArgv(t, f, "sudo", 1, "apt-get", "install", "-y", "--no-install-recommends", "--no-remove", "fio")
-	if got := sudo[1].Env["DEBIAN_FRONTEND"]; got != "noninteractive" {
-		t.Errorf("install env DEBIAN_FRONTEND = %q, want noninteractive", got)
-	}
+	assertArgv(t, f, "sudo", 1, "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "--no-remove", "fio")
 	// The mutex lock file exists and was released (flock succeeds after).
 	lockPath := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs", "mutation.lock")
 	probe, err := os.OpenFile(lockPath, os.O_WRONLY, 0o600)
@@ -204,8 +201,12 @@ func TestInstallDepsInstallFailure(t *testing.T) {
 			if name == "dpkg-query" {
 				return "installed\n", "", 0, nil
 			}
-			if name == "sudo" && len(args) > 1 && args[1] == "install" {
-				return "", "install failed\n", 1, nil
+			if name == "sudo" {
+				for _, a := range args {
+					if a == "install" {
+						return "", "install failed\n", 1, nil
+					}
+				}
 			}
 			return "", "", 0, nil
 		},
@@ -253,7 +254,7 @@ func TestInstallDepsDGXPostVerifyDie(t *testing.T) {
 	if len(sudo) != 2 {
 		t.Fatalf("sudo calls = %d, want update+install", len(sudo))
 	}
-	wantInstall := []string{"apt-get", "install", "-y", "--no-install-recommends", "--no-remove",
+	wantInstall := []string{"DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "--no-remove",
 		"libibverbs-dev", "librdmacm-dev", "nvidia-mlnx-tools"}
 	got := sudo[1].Args
 	if len(got) != len(wantInstall) {

@@ -918,6 +918,48 @@ func TestPurgeLocalConfigHappy(t *testing.T) {
 	}
 }
 
+func TestPurgeKeepsSyncNetplanAndBaselines(t *testing.T) {
+	f := sudoFake()
+	f.look = map[string]bool{"docker": true}
+	code, _, serr, _ := runMisc(t, f, func(r runner, out, serr *bytes.Buffer) int {
+		return purgeLocal(r, []string{"config"}, out, serr)
+	})
+	if code != 0 {
+		t.Fatalf("code = %d stderr %q", code, serr)
+	}
+	// Real serving names are stopped/removed, never the bare names.
+	for _, c := range f.callsTo("docker") {
+		for _, a := range c.Args {
+			if a == "vllm" || a == "sglang" || a == "ray-gateway" {
+				t.Errorf("docker call used bare name %q: %q", a, c.Args)
+			}
+		}
+	}
+	// NVIDIA Sync's netplan is never deleted; baselines are kept.
+	for _, c := range f.calls {
+		for _, a := range c.Args {
+			if a == "/etc/netplan/99-nvidia-sync-cluster.yaml" {
+				t.Errorf("sync netplan removed: %q", c.Args)
+			}
+			if strings.Contains(a, "baseline-fstab") || strings.Contains(a, "baseline-docker") {
+				t.Errorf("baseline removed: %q", c.Args)
+			}
+		}
+	}
+	// Real names must appear.
+	found := false
+	for _, c := range f.callsTo("docker") {
+		for _, a := range c.Args {
+			if a == "spark-vllm" {
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Error("spark-vllm never stopped/removed")
+	}
+}
+
 func TestPurgePromptConfirm(t *testing.T) {
 	prev := confirmPurge
 	defer func() { confirmPurge = prev }()
@@ -943,15 +985,23 @@ func TestPurgePromptConfirm(t *testing.T) {
 }
 
 func TestRunCommandStub(t *testing.T) {
-	for _, mode := range []string{"manual", "provisional", "cleanup", "recovery", ""} {
+	t.Setenv("HOME", t.TempDir())
+	for _, mode := range []string{"bogus", ""} {
 		var oBuf, eBuf bytes.Buffer
-		code := RunCommand([]string{mode, "roce_ipv4_plan", "apply"}, &oBuf, &eBuf)
+		code := RunCommand([]string{mode, "bogus"}, strings.NewReader(""), &oBuf, &eBuf)
 		if code != 1 {
 			t.Errorf("mode %q code = %d, want 1", mode, code)
 		}
-		if !strings.Contains(eBuf.String(), "_run-command "+mode+": not yet implemented") {
-			t.Errorf("mode %q stderr = %q, want stub rationale", mode, eBuf.String())
-		}
+	}
+	var oBuf, eBuf bytes.Buffer
+	if code := RunCommand([]string{"manual", "bogus"}, strings.NewReader(""), &oBuf, &eBuf); code != 1 || !strings.Contains(eBuf.String(), "not yet implemented") {
+		t.Errorf("unknown inner code = %d stderr = %q", code, eBuf.String())
+	}
+	// Manual bash runs.
+	oBuf.Reset()
+	eBuf.Reset()
+	if code := RunCommand([]string{"manual", "bash", "-c", "echo hi"}, strings.NewReader(""), &oBuf, &eBuf); code != 0 || !strings.Contains(oBuf.String(), "hi") {
+		t.Errorf("bash manual code = %d out = %q err = %q", code, oBuf.String(), eBuf.String())
 	}
 	if held := tx.HeldTx(); held != nil {
 		t.Errorf("stub held Tx %s, want none (tail opt-out)", held.RunID)

@@ -22,11 +22,11 @@ import (
 var commandNames = map[string]bool{
 	// Transaction-context internals (run with SPARK_RUN_ID set, not by users):
 	"_client-serve": true, "_purge-local": true, "_run-command": true,
-	"recover": true, "_prepare-peer": true, "_prepare-commit": true,
+	"recover": true, "_rollback-local": true, "_prepare-peer": true, "_prepare-commit": true,
 	"_commit-local": true, "_state-publish": true, "_grant-local": true,
 	"_trust-local": true, "_check-pair-network": true, "_register-existing": true,
 	"_verify-existing": true, "_docker-group": true, "_refresh-env": true,
-	"_sync-receive": true,
+	"_sync-receive": true, "_forward": true,
 	// User-facing commands:
 	"install-deps": true, "pair": true, "self": true, "grant": true,
 	"bench": true, "harden-sudo": true, "harden-sshd": true,
@@ -51,9 +51,9 @@ func writef(w io.Writer, format string, args ...any) {
 // never run the transaction tail. Everything else runs the tail when a
 // transaction was armed (in the original implementation, transaction_commit).
 var tailOptOuts = map[string]bool{
-	"_run-command": true, "recover": true, "_prepare-commit": true,
+	"_run-command": true, "recover": true, "_rollback-local": true, "_prepare-commit": true,
 	"_commit-local": true, "_check-pair-network": true,
-	"_restore-snapshot": true,
+	"_restore-snapshot": true, "_forward": true,
 }
 
 // Run executes the command line argv (without the program name) against the
@@ -71,15 +71,16 @@ var tailOptOuts = map[string]bool{
 // transaction-context internals (_run-command, recover, ...) skip
 // the tail, like the original implementation does.
 func Run(argv []string, stdout, stderr io.Writer) int {
-	// Interrupt handling (the oracle's INT/TERM traps): a signal rolls
-	// back the held run, then the process exits with the signal's 128+
-	// code. Transactions are journal-first, so the run stays recoverable
-	// even if the rollback itself is interrupted.
+	// Interrupt handling (the oracle's INT/TERM traps): a signal prints
+	// the interruption line, rolls back the held run, then the process
+	// exits 130. HUP is owned by _client-serve alone, as in the oracle.
 	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigCh)
 	go func() {
 		sig := <-sigCh
+		_, _ = fmt.Fprintln(stderr, "")
+		_, _ = fmt.Fprintln(stderr, "Interrupted; rolling back.")
 		if held := tx.HeldTx(); held != nil {
 			_ = held.Rollback(held.LogFile, stderr)
 			held.Release()
@@ -93,12 +94,6 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 	}
 
 	cmd := argv[0]
-	// Per-command log (the oracle tees all output to
-	// <LOG_DIR>/<time>-<pid>-<cmd>.log): lazily created on first write
-	// under the resolved log directory.
-	logTee := &logTee{dir: tx.LogDirFor(os.Getenv("HOME")), cmd: cmd}
-	stdout = io.MultiWriter(stdout, logTee)
-	stderr = io.MultiWriter(stderr, logTee)
 	switch cmd {
 	case "version", "--version", "-v":
 		writef(stdout, "%s\n", VersionLine)
@@ -107,8 +102,18 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		writef(stdout, "%s", Usage())
 		return 0
 	}
+	if os.Getenv("SPARK_DEBUG") != "" {
+		writef(stderr, "+ dgx %s\n", cmd)
+	}
+	// Per-command log (the oracle tees all output to
+	// <LOG_DIR>/<time>-<pid>-<cmd>.log): lazily created on first write
+	// under the resolved log directory. Version and help return before
+	// this so they never create a log.
+	logTee := &logTee{dir: tx.LogDirFor(os.Getenv("HOME")), cmd: cmd}
+	stdout = io.MultiWriter(stdout, logTee)
+	stderr = io.MultiWriter(stderr, logTee)
 
-	if cmd == "recover" {
+	if cmd == "recover" || cmd == "_rollback-local" {
 		return cliRollbackLocal(argv[1:], stderr)
 	}
 
@@ -135,7 +140,7 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		case "_state-publish":
 			return commands.StatePublish(argv[1:], os.Stdin, stdout, stderr)
 		case "_run-command":
-			return commands.RunCommand(argv[1:], stdout, stderr)
+			return commands.RunCommand(argv[1:], os.Stdin, stdout, stderr)
 		case "bench":
 			return commands.Bench(argv[1:], stdout, stderr)
 		case "autotune":
@@ -163,7 +168,9 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		case "_purge-local":
 			return commands.PurgeLocal(argv[1:], stdout, stderr)
 		case "mac":
-			return commands.Mac(argv, stdout, stderr)
+			return commands.Mac(argv[1:], stdout, stderr)
+		case "_forward":
+			return commands.Forward(argv[1:], stdout, stderr)
 		case "_client-serve":
 			return commands.ClientServe(argv[1:], os.Stdin, stdout, stderr)
 		case "sync-models":
@@ -211,7 +218,7 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		case "tune-fstab":
 			return commands.TuneFstab(stdout, stderr)
 		case "roce-ipv4-only":
-			return commands.RoCEIPv4Only(stdout, stderr)
+			return commands.RoCEIPv4OnlyArgs(argv[1:], stdout, stderr)
 		case "harden-sudo":
 			return commands.HardenSudo(stdout, stderr)
 		case "harden-sshd":
@@ -245,14 +252,18 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 }
 
 // finishTail runs the transaction tail for the given handler exit code:
-// peers vote first, then the coordinator accepts, then peers commit;
-// failures roll back.
+// peers vote first, then the coordinator accepts, then peers commit,
+// then accepted-run cleanup (transaction_cleanup); failures roll back.
 func finishTail(code int, stderr io.Writer) int {
 	held := tx.HeldTx()
 	if held == nil {
 		return code
 	}
 	defer held.Release()
+	// An interrupt already rolled back; do not accept on top of abort.
+	if held.IsAborted() {
+		return 1
+	}
 	if code == 0 {
 		if commands.PrepareRound(held, stderr) != 0 {
 			_ = held.Rollback(held.LogFile, stderr)
@@ -265,6 +276,16 @@ func finishTail(code int, stderr io.Writer) int {
 		if commands.CommitRound(held, stderr) != 0 {
 			return 1
 		}
+		if commands.ServingCommit(held, stderr) != 0 {
+			return 1
+		}
+		if commands.MtuSweepCommit(held, stderr) != 0 {
+			return 1
+		}
+		if err := held.CleanupAccepted(); err != nil {
+			writef(stderr, "dgx: cleanup: %s\n", err.Error())
+			return 1
+		}
 		return 0
 	}
 	// Command failed: rollback (original implementation's on_err -> rollback_run).
@@ -273,10 +294,12 @@ func finishTail(code int, stderr io.Writer) int {
 }
 
 // logTee lazily tees output into the per-command log under dir. The file
-// is created with the oracle's <time>-<pid>-<cmd>.log name on first write.
+// is created with the oracle's YYYYmmddTHHMMSS-<pid>-<cmd>.log name on
+// first write, and starts with the oracle's "Logging to" header.
 type logTee struct {
 	dir, cmd string
 	f        *os.File
+	path     string
 }
 
 func (l *logTee) Write(p []byte) (int, error) {
@@ -284,12 +307,16 @@ func (l *logTee) Write(p []byte) (int, error) {
 		if err := os.MkdirAll(l.dir, 0o700); err != nil {
 			return len(p), nil
 		}
-		name := fmt.Sprintf("%d-%d-%s.log", time.Now().Unix(), os.Getpid(), strings.ReplaceAll(l.cmd, "/", "_"))
-		f, err := os.OpenFile(filepath.Join(l.dir, name), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		name := fmt.Sprintf("%s-%d-%s.log", time.Now().Format("20060102T150405"), os.Getpid(), strings.ReplaceAll(l.cmd, "/", "_"))
+		l.path = filepath.Join(l.dir, name)
+		f, err := os.OpenFile(l.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 		if err != nil {
 			return len(p), nil
 		}
 		l.f = f
+		if _, err := fmt.Fprintf(f, "Logging to %s\n", l.path); err != nil {
+			return len(p), nil
+		}
 	}
 	if _, err := l.f.Write(p); err != nil {
 		return len(p), nil
@@ -297,15 +324,12 @@ func (l *logTee) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// signalExitCode maps an interrupt signal to its 128+signo exit code.
+// signalExitCode maps an interrupt signal to its exit code. The oracle
+// exits 130 for both INT and TERM.
 func signalExitCode(sig os.Signal) int {
 	switch sig {
-	case os.Interrupt:
+	case os.Interrupt, syscall.SIGTERM:
 		return 130
-	case syscall.SIGTERM:
-		return 143
-	case syscall.SIGHUP:
-		return 129
 	default:
 		return 1
 	}
@@ -383,9 +407,20 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 
 	logDir := tx.LogDirFor(os.Getenv("HOME"))
 	if coordinator {
-		if _, err := os.Stat(filepath.Join(logDir, "run-"+runID)); err != nil {
+		_, runErr := os.Stat(filepath.Join(logDir, "run-"+runID))
+		_, accErr := os.Stat(filepath.Join(logDir, "accepted-"+runID))
+		if runErr != nil && accErr != nil {
 			// Coordinator recovery without local snapshots succeeds early.
 			return 0
+		}
+	}
+	// A finished accepted run (accepted done, artifacts already dropped)
+	// needs no work on a second recovery.
+	if raw, err := os.ReadFile(filepath.Join(logDir, "decision-"+runID)); err == nil && strings.TrimSuffix(string(raw), "\n") == runID+" accepted done" {
+		if _, err := os.Stat(filepath.Join(logDir, "accepted-"+runID)); err != nil {
+			if _, err := os.Stat(filepath.Join(logDir, "run-"+runID)); err != nil {
+				return 0
+			}
 		}
 	}
 	tr, err := tx.Load(logDir, runID)
@@ -405,6 +440,7 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 
 	// Already rolled back and the active pointer still names this run:
 	// finish the final cleanup and return success, like the original implementation.
+	// A peer run without coordinator authorization keeps its active pointer.
 	if tr.Decision == tx.DecisionAbort {
 		if _, err := os.Stat(filepath.Join(tr.RunDir, "rolled-back")); err == nil {
 			active, err := activeRunFor(logDir)
@@ -412,11 +448,16 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 				writef(stderr, "dgx: recover: %s\n", err.Error())
 				return 1
 			}
-			if active == runID {
-				if err := os.Remove(filepath.Join(logDir, "active")); err != nil && !os.IsNotExist(err) {
-					writef(stderr, "dgx: recover: %s\n", err.Error())
-					return 1
-				}
+			if active != runID {
+				return 0
+			}
+			if !coordinator {
+				commands.ReleaseRollbackOwner(tr, logDir, runID, stderr)
+				return 0
+			}
+			if err := os.Remove(filepath.Join(logDir, "active")); err != nil && !os.IsNotExist(err) {
+				writef(stderr, "dgx: recover: %s\n", err.Error())
+				return 1
 			}
 			return 0
 		}
@@ -435,13 +476,22 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 	if logPath == "" {
 		logPath = filepath.Join(logDir, "recovery-"+runID+".log")
 	}
+	// An accepted run resumes peer/serving cleanup before finishing;
+	// a failure leaves it accepted for retry instead of deleting.
+	if tr.Decision == tx.DecisionAccepted {
+		if commands.ResumeAcceptedCleanup(tr, stderr) != 0 {
+			return 1
+		}
+	}
 	if err := tr.Rollback(logPath, stderr); err != nil {
 		writef(stderr, "dgx: recover: %s\n", err.Error())
 		return 1
 	}
 	// A peer keeps its active pointer until the coordinator finishes
-	// recovery (release_rollback_owner); restore it if rollback cleared it.
-	commands.ReleaseRollbackOwner(tr, logDir, runID, stderr)
+	// recovery (release_rollback_owner); an authorized recovery releases it.
+	if !coordinator {
+		commands.ReleaseRollbackOwner(tr, logDir, runID, stderr)
+	}
 	return 0
 }
 

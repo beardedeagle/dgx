@@ -69,8 +69,9 @@ func TestNoArgumentsMirrorsCatchAll(t *testing.T) {
 	}
 }
 
-// TestFinishTailAcceptsAndClears: a successful handler's run is accepted
-// and the active pointer cleared, so the next mutating command proceeds.
+// TestFinishTailAcceptsAndClears: a successful handler's run is finished
+// (accepted done, artifacts dropped) and the active pointer cleared, so
+// the next mutating command proceeds.
 func TestFinishTailAcceptsAndClears(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -87,6 +88,16 @@ func TestFinishTailAcceptsAndClears(t *testing.T) {
 	decision, _, err := tx.DecisionRecord(logDir, runID)
 	if err != nil || decision != tx.DecisionAccepted {
 		t.Errorf("decision = %q, %v, want accepted", decision, err)
+	}
+	record, err := os.ReadFile(filepath.Join(logDir, "decision-"+runID))
+	if err != nil {
+		t.Fatalf("read decision: %v", err)
+	}
+	if string(record) != runID+" accepted done\n" {
+		t.Errorf("decision record = %q, want accepted done", record)
+	}
+	if _, err := os.Stat(filepath.Join(logDir, "accepted-"+runID)); !os.IsNotExist(err) {
+		t.Errorf("accepted dir retained: %v", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(logDir, "active"))
 	if err == nil && strings.TrimSpace(string(raw)) != "" {
@@ -144,6 +155,22 @@ func TestNoStubbedCommands(t *testing.T) {
 		if strings.Contains(stderr, "not yet implemented") {
 			t.Errorf("%s: stderr = %q, want a real implementation (no stub diagnostic)", cmd, stderr)
 		}
+	}
+}
+
+func TestMacDispatchStripsCommand(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	code, _, stderr := run("mac")
+	if code != 2 || !strings.Contains(stderr, "missing command") {
+		t.Errorf("code = %d stderr = %q, want missing-command usage", code, stderr)
+	}
+}
+
+func TestForwardDispatch(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	code, _, stderr := run("_forward")
+	if code != 1 || !strings.Contains(stderr, "want head") {
+		t.Errorf("code = %d stderr = %q, want forward usage", code, stderr)
 	}
 }
 

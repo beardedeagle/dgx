@@ -107,18 +107,19 @@ func RunWithConfig(cfg Config, stdin io.Reader, stdout, stderr io.Writer) (int, 
 	// Establish-only invocations (control master with no command,
 	// -N, or -f) dial and return without a session.
 	if len(cfg.RemoteCommand) == 0 && (cfg.NoCommand || cfg.Background || cfg.ControlMaster || cfg.ControlPersist) {
-		client, cached, err := getOrDialClient(cfg, effUser, dialHost, port, auth, hostCB)
+		client, cached, stop, err := getOrDialClient(cfg, effUser, dialHost, port, auth, hostCB)
 		if err != nil {
 			return -1, err
 		}
 		if !cached {
+			stop()
 			if err := client.Close(); err != nil {
 				return -1, fmt.Errorf("ssh: run: close: %w", err)
 			}
 		}
 		return 0, nil
 	}
-	client, cached, err := getOrDialClient(cfg, effUser, dialHost, port, auth, hostCB)
+	client, cached, stop, err := getOrDialClient(cfg, effUser, dialHost, port, auth, hostCB)
 	if err != nil {
 		return -1, err
 	}
@@ -128,6 +129,7 @@ func RunWithConfig(cfg Config, stdin io.Reader, stdout, stderr io.Writer) (int, 
 			// after a successful command is not the command's
 			// result; still log-nothing (the result is already
 			// determined by the session).
+			stop()
 			_ = client.Close()
 		}()
 	}
@@ -139,12 +141,15 @@ func RunWithConfig(cfg Config, stdin io.Reader, stdout, stderr io.Writer) (int, 
 		// control master would reconnect.
 		evictCachedClient(effUser, dialHost, port)
 		_ = client.Close()
-		fresh, freshCached, dialErr := getOrDialClient(cfg, effUser, dialHost, port, auth, hostCB)
+		fresh, freshCached, freshStop, dialErr := getOrDialClient(cfg, effUser, dialHost, port, auth, hostCB)
 		if dialErr != nil {
 			return -1, dialErr
 		}
 		if !freshCached {
-			defer func() { _ = fresh.Close() }()
+			defer func() {
+				freshStop()
+				_ = fresh.Close()
+			}()
 		}
 		session, err = fresh.NewSession()
 		if err != nil {
@@ -171,21 +176,21 @@ func runSession(session *ssh.Session, cfg Config, stdin io.Reader, stdout, stder
 		_ = session.Close()
 	}()
 	// Nil Stdin is the empty buffer: the remote reads immediate EOF,
-	// the SDK's /dev/null-close equivalent. Stdout/Stderr are already
-	// resolved to os.Stdout/os.Stderr by the caller when nil.
-	session.Stdin = stdin
+	// the SDK's /dev/null-close equivalent. A PTY session with no
+	// explicit stdin inherits the local terminal so interactive sudo
+	// prompts reach the user instead of seeing EOF.
+	if stdin == nil && cfg.RequestPTY && term.IsTerminal(int(os.Stdin.Fd())) {
+		session.Stdin = os.Stdin
+	} else {
+		session.Stdin = stdin
+	}
 	session.Stdout = stdout
 	session.Stderr = stderr
 	if cfg.RequestPTY {
 		modes := ssh.TerminalModes{}
-		if err := session.RequestPty("xterm", 0, 0, modes); err != nil {
+		if err := session.RequestPty("xterm-256color", 80, 24, modes); err != nil {
 			return -1, fmt.Errorf("ssh: run: pty: %w", err)
 		}
-	}
-	deadline := execDeadline(cfg)
-	if deadline > 0 {
-		timer := time.AfterFunc(deadline, func() { _ = session.Close() })
-		defer timer.Stop()
 	}
 	var runErr error
 	if len(cfg.RemoteCommand) == 0 {
@@ -204,19 +209,6 @@ func runSession(session *ssh.Session, cfg Config, stdin io.Reader, stdout, stder
 		return exitErr.ExitStatus(), nil
 	}
 	return -1, fmt.Errorf("ssh: run: %w", runErr)
-}
-
-// execDeadline is the in-session hang budget: interval*(countMax+1) plus
-// slack. Zero means the caller set no keepalives (no deadline).
-func execDeadline(cfg Config) time.Duration {
-	if cfg.ServerAliveInterval <= 0 {
-		return 0
-	}
-	count := cfg.ServerAliveCountMax
-	if count <= 0 {
-		count = 3
-	}
-	return cfg.ServerAliveInterval*time.Duration(count+1) + 30*time.Second
 }
 
 // validateConfig rejects cfg values that could never be passed to
@@ -650,23 +642,25 @@ func cacheKey(user, dialHost string, port int) string {
 // getOrDialClient returns the cached client for the target when
 // multiplexing is on (ControlMaster or ControlPersist), dialing and
 // caching on a miss. cached=true means the caller must not close the
-// client; cached=false means the caller owns it and must close it.
-func getOrDialClient(cfg Config, user, dialHost string, port int, auth []ssh.AuthMethod, hostCB ssh.HostKeyCallback) (*ssh.Client, bool, error) {
+// client; cached=false means the caller owns it and must close it and
+// call stop to end the keepalive goroutine.
+func getOrDialClient(cfg Config, user, dialHost string, port int, auth []ssh.AuthMethod, hostCB ssh.HostKeyCallback) (*ssh.Client, bool, func(), error) {
+	noop := func() {}
 	if !cfg.ControlMaster && !cfg.ControlPersist {
 		client, err := dialClient(cfg, user, dialHost, port, auth, hostCB)
 		if err != nil {
-			return nil, false, err
+			return nil, false, noop, err
 		}
 		if cfg.ServerAliveInterval > 0 {
-			_ = startKeepAlive(client, cfg.ServerAliveInterval, cfg.ServerAliveCountMax)
+			return client, false, startKeepAlive(client, cfg.ServerAliveInterval, cfg.ServerAliveCountMax), nil
 		}
-		return client, false, nil
+		return client, false, noop, nil
 	}
 	key := cacheKey(user, dialHost, port)
 	if value, ok := clientCache.Load(key); ok {
 		entry := value.(*cachedClient)
 		if entry.expires.IsZero() || time.Now().Before(entry.expires) {
-			return entry.client, true, nil
+			return entry.client, true, noop, nil
 		}
 		clientCache.Delete(key)
 		entry.stop()
@@ -674,7 +668,7 @@ func getOrDialClient(cfg Config, user, dialHost string, port int, auth []ssh.Aut
 	}
 	client, err := dialClient(cfg, user, dialHost, port, auth, hostCB)
 	if err != nil {
-		return nil, false, err
+		return nil, false, noop, err
 	}
 	entry := &cachedClient{
 		client: client,
@@ -694,7 +688,7 @@ func getOrDialClient(cfg Config, user, dialHost string, port int, auth []ssh.Aut
 			_ = existing.client.Close()
 			fresh, freshErr := dialClient(cfg, user, dialHost, port, auth, hostCB)
 			if freshErr != nil {
-				return nil, false, freshErr
+				return nil, false, noop, freshErr
 			}
 			replacement := &cachedClient{
 				client: fresh,
@@ -704,11 +698,11 @@ func getOrDialClient(cfg Config, user, dialHost string, port int, auth []ssh.Aut
 				replacement.expires = time.Now().Add(cfg.ControlPersistDuration)
 			}
 			clientCache.Store(key, replacement)
-			return fresh, true, nil
+			return fresh, true, noop, nil
 		}
-		return existing.client, true, nil
+		return existing.client, true, noop, nil
 	}
-	return client, true, nil
+	return client, true, noop, nil
 }
 
 // evictCachedClient removes one entry and stops its keepalive and
@@ -722,11 +716,17 @@ func evictCachedClient(user, dialHost string, port int) {
 	}
 }
 
+// keepAliveFailed reports whether one keepalive probe counts as missed.
+// Only a transport error counts: a "no" reply means the server answered
+// without claiming keepalive support, which sshd does for this request,
+// and treating it as dead closes healthy peers after countMax intervals.
+func keepAliveFailed(err error) bool { return err != nil }
+
 // startKeepAlive probes a multiplexed client every interval and
 // closes it after countMax consecutive unanswered probes (0 means
 // never close on probes, only on eviction or process exit). The
 // returned stopper ends the goroutine; it must be called when the
-// cache entry is evicted.
+// cache entry is evicted or when a fresh client is closed.
 func startKeepAlive(client *ssh.Client, interval time.Duration, countMax int) func() {
 	if interval <= 0 {
 		return func() {}
@@ -742,8 +742,20 @@ func startKeepAlive(client *ssh.Client, interval time.Duration, countMax int) fu
 			case <-stopCh:
 				return
 			case <-ticker.C:
-				ok, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
-				if err != nil || !ok {
+				// Bound each probe so a blackholed peer still counts as
+				// missed instead of blocking the goroutine forever.
+				done := make(chan error, 1)
+				go func() {
+					_, _, err := client.SendRequest("keepalive@openssh.com", true, nil)
+					done <- err
+				}()
+				var err error
+				select {
+				case err = <-done:
+				case <-time.After(interval):
+					err = fmt.Errorf("keepalive timeout")
+				}
+				if keepAliveFailed(err) {
 					failures++
 					if countMax > 0 && failures >= countMax {
 						_ = client.Close()
@@ -783,24 +795,23 @@ type configBlock struct {
 	strictHostKeyChecking string
 }
 
-// resolveSSHConfig merges the ~/.ssh/config blocks matching host
-// (the pre-resolution alias, case-insensitively) in file order. A
-// missing or unreadable file yields the zero value: the transport
-// then dials host directly with the default user and identities,
-// which is also what the binary does for hosts with no config entry.
-// The system /etc/ssh/ssh_config is read first (X9); Match blocks
-// never match.
+// resolveSSHConfig merges the config blocks matching host (the
+// pre-resolution alias, case-insensitively) in OpenSSH order: the user file
+// first, then the system file (first wins for scalars). A missing or
+// unreadable file yields the zero value: the transport then dials host
+// directly with the default user and identities, which is also what the
+// binary does for hosts with no config entry. Match blocks never match.
 func resolveSSHConfig(host string) fileConfig {
 	home, err := os.UserHomeDir()
 	if err != nil || home == "" {
 		return fileConfig{}
 	}
 	var blocks []configBlock
+	path := filepath.Join(home, ".ssh", "config")
+	blocks = append(blocks, parseConfigFile(path, home, 0)...)
 	if sysBlocks := parseConfigFile("/etc/ssh/ssh_config", home, 0); len(sysBlocks) > 0 {
 		blocks = append(blocks, sysBlocks...)
 	}
-	path := filepath.Join(home, ".ssh", "config")
-	blocks = append(blocks, parseConfigFile(path, home, 0)...)
 	var merged fileConfig
 	for _, block := range blocks {
 		if block.isMatch {

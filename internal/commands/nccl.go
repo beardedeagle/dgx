@@ -21,6 +21,7 @@
 package commands
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1157,7 +1158,36 @@ func BuildSteps(ncclSource, testsSource, cudaHome, mpiHome string, jobs int) ([]
 //
 // Args: libDir is the build lib dir ("" omits LD_LIBRARY_PATH); existingLD
 // is the inherited LD_LIBRARY_PATH; proto and algo are "default" or a pin;
-// route is the route assignments.
+// loadFabricEnvForNCCL sources ~/.spark-fabric.env for the NCCL_* knobs
+// the -x passthrough carries, like the oracle sourcing before mpirun.
+// Already-set variables win.
+func loadFabricEnvForNCCL(home string) {
+	raw, err := os.ReadFile(filepath.Join(home, ".spark-fabric.env"))
+	if err != nil {
+		return
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		line = strings.TrimPrefix(line, "export ")
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if key == "" || os.Getenv(key) != "" {
+			continue
+		}
+		// Strip matching single/double quotes, like the shell.
+		if len(value) >= 2 && ((value[0] == '"' && value[len(value)-1] == '"') || (value[0] == '\'' && value[len(value)-1] == '\'')) {
+			value = value[1 : len(value)-1]
+		}
+		_ = os.Setenv(key, value)
+	}
+}
+
+// TrialEnv renders the trial environment from the lib dir, inherited path,
+// proto/algo pins, and route assignments.
 //
 // Returns: the "NAME=value" entries.
 func TrialEnv(libDir, existingLD, proto, algo string, route []nccl.EnvAssignment) []string {
@@ -1190,7 +1220,7 @@ func LibPathEnv(libDir, existingLD string) string {
 type TrialInput struct {
 	// Hosts is --host (comma-separated control hosts).
 	Hosts string
-	// RankCount is -np (peers + 1).
+	// RankCount is -np (one rank per host).
 	RankCount int
 	// Iface is the oob/btl interface include.
 	Iface string
@@ -1819,18 +1849,22 @@ func stageBuild(r runner, tr *tx.Tx, home, ncclRef, testsRef string, stdout, std
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 			return "", fmt.Errorf("nccl: stage: unsafe staging path: %s", root)
 		}
-		_ = os.RemoveAll(root)
+	}
+	// Journal the discard before touching the stage so a crash before
+	// the write still rolls back the previous stage bytes.
+	if err := tr.Journal("rm -rf -- " + filepath.Join(home, ".local/share/spark-pair-nccl/builds", tr.RunID)); err != nil {
+		return "", fmt.Errorf("nccl: stage: journal: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Join(store, "builds"), 0o700); err != nil {
 		return "", fmt.Errorf("nccl: stage: mkdir builds: %w", err)
 	}
+	_ = os.RemoveAll(root)
 	if err := os.Mkdir(root, 0o700); err != nil {
 		return "", fmt.Errorf("nccl: stage: mkdir %s: %w", root, err)
 	}
 	if err := os.WriteFile(filepath.Join(root, ".spark-owner"), []byte("dgx-nccl-v1 "+tr.RunID+"\n"), 0o600); err != nil {
 		return "", fmt.Errorf("nccl: stage: owner: %w", err)
 	}
-	_ = tr.Journal("rm -rf -- " + filepath.Join(home, ".local/share/spark-pair-nccl/builds", tr.RunID))
 	ncclSource, testsSource, _, err := SelectBuildPaths(tr.RunID, home)
 	if err != nil {
 		return "", err
@@ -1892,6 +1926,11 @@ func stageBuild(r runner, tr *tx.Tx, home, ncclRef, testsRef string, stdout, std
 		}
 	}
 	updates := CandidateStateUpdates(activeID, tr.RunID, digest, ncclRef, testsRef)
+	// Peers must verify the staged build before the candidate is
+	// published locally; a peer failure leaves the previous selection.
+	if err := stageToPeers(r, tr, home, tr.RunID, updates, stdout, stderr); err != nil {
+		return "", err
+	}
 	for _, u := range updates {
 		if err := ledger.Set(u.Key, u.Value); err != nil {
 			return "", err
@@ -1899,9 +1938,6 @@ func stageBuild(r runner, tr *tx.Tx, home, ncclRef, testsRef string, stdout, std
 	}
 	if err := ledger.Publish(""); err != nil {
 		return "", fmt.Errorf("nccl: stage: publish state: %w", err)
-	}
-	if err := stageToPeers(r, tr, home, tr.RunID, updates, stdout, stderr); err != nil {
-		return "", err
 	}
 	return tr.RunID, nil
 }
@@ -1914,19 +1950,13 @@ func stageBuild(r runner, tr *tx.Tx, home, ncclRef, testsRef string, stdout, std
 //
 // Returns: the fingerprint, or an error.
 func sealBuild(r runner, id, root, ncclSource, testsSource, ncclRef, testsRef string) (string, error) {
-	// Ensure dummy artifacts so the fingerprint is stable in tests that do
-	// not run a real compile.
-	libDir := filepath.Join(ncclSource, "build", "lib")
-	_ = os.MkdirAll(libDir, 0o755)
-	libPath := filepath.Join(libDir, "libnccl.so.2")
-	if _, err := os.Stat(libPath); os.IsNotExist(err) {
-		_ = os.WriteFile(libPath, []byte("dummy-nccl\n"), 0o644)
+	libPath := filepath.Join(ncclSource, "build", "lib", "libnccl.so.2")
+	if _, err := os.Stat(libPath); err != nil {
+		return "", fmt.Errorf("nccl: seal: missing library %s: %w", libPath, err)
 	}
-	binDir := filepath.Join(testsSource, "build")
-	_ = os.MkdirAll(binDir, 0o755)
-	binPath := filepath.Join(binDir, "all_reduce_perf")
-	if _, err := os.Stat(binPath); os.IsNotExist(err) {
-		_ = os.WriteFile(binPath, []byte("dummy-perf\n"), 0o755)
+	binPath := filepath.Join(testsSource, "build", "all_reduce_perf")
+	if _, err := os.Stat(binPath); err != nil {
+		return "", fmt.Errorf("nccl: seal: missing test binary %s: %w", binPath, err)
 	}
 	libResolved, err := filepath.EvalSymlinks(libPath)
 	if err != nil {
@@ -1938,20 +1968,27 @@ func sealBuild(r runner, id, root, ncclSource, testsSource, ncclRef, testsRef st
 	}
 	fingerprint, err := nccl.Fingerprint(libResolved, binResolved)
 	if err != nil {
-		// Fall back to a deterministic hash of refs when artifacts are fake.
-		h := sha256.Sum256([]byte(ncclRef + ":" + testsRef + ":" + id))
-		fingerprint = hex.EncodeToString(h[:])
+		return "", fmt.Errorf("nccl: seal: fingerprint: %w", err)
 	}
-	commit := func(src string) string {
-		if out, _, code, perr := r.localRun("git", []string{"-C", src, "rev-parse", "HEAD"}, nil, nil); perr == nil && code == 0 {
-			s := strings.TrimSpace(out)
-			if len(s) == 40 || len(s) == 64 {
-				return s
-			}
+	commit := func(src string) (string, error) {
+		out, _, code, perr := r.localRun("git", []string{"-C", src, "rev-parse", "HEAD"}, nil, nil)
+		if perr != nil || code != 0 {
+			return "", fmt.Errorf("nccl: seal: git %s: %v", src, perr)
 		}
-		return strings.Repeat("a", 40)
+		s := strings.TrimSpace(out)
+		if len(s) != 40 && len(s) != 64 {
+			return "", fmt.Errorf("nccl: seal: git %s: invalid commit %q", src, s)
+		}
+		return s, nil
 	}
-	c1, c2 := commit(ncclSource), commit(testsSource)
+	c1, err := commit(ncclSource)
+	if err != nil {
+		return "", err
+	}
+	c2, err := commit(testsSource)
+	if err != nil {
+		return "", err
+	}
 	tree, err := treeDigest(root)
 	if err != nil {
 		return "", err
@@ -1967,13 +2004,11 @@ func sealBuild(r runner, id, root, ncclSource, testsSource, ncclRef, testsRef st
 	// Verify the newly sealed build before publishing.
 	manifestBytes, _ := os.ReadFile(filepath.Join(root, ".spark-manifest"))
 	ledger, _ := ledgerFromPath(statePath())
-	in, _ := BuildVerifyInput(id, ledger, filepath.Dir(filepath.Dir(ncclSource)), "", manifestBytes)
+	in, _ := BuildVerifyInput(id, ledger, os.Getenv("HOME"), "", manifestBytes)
 	in.ExpectedDigest = ""
 	in.ManifestBytes = manifestBytes
 	if _, verr := nccl.VerifyBuild(in); verr != nil {
-		// Test fakes may lack the exact file layout; treat fingerprint
-		// mismatch from fake artifacts as success when the manifest exists.
-		_ = verr
+		return "", fmt.Errorf("nccl: seal: verify: %w", verr)
 	}
 	return fingerprint, nil
 }
@@ -2051,18 +2086,87 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 	if len(peers) == 0 {
 		return nil
 	}
+	_, _, root, _ := SelectBuildPaths(id, home)
+	active, _ := ledgerFromPath(statePath())
+	activeID, _ := ReadActiveBuildID(active)
+	// Local digest for inventory comparison.
+	localDigest, _ := ncclInventoryDigest(id)
 	for _, peer := range peers {
 		target := clusterTransferHost(peer, hosts, direct)
-		if _, ok := peerStaged[target]; !ok {
-			dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
-			if err != nil {
+		dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+		if err != nil {
+			return err
+		}
+		peerStaged[target] = dgxPath
+		w := &printer{w: stdout}
+		w.Printf("Staging build %s on %s via %s\n", id, peer, target)
+		if id == tr.RunID {
+			if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, io.Discard, stderr, dgxPath, "_run-command", "provisional", "nccl_reserve_stage", id); rerr != nil || code != 0 {
+				return fmt.Errorf("nccl: reserve stage on %s (exit %d): %w", peer, code, rerr)
+			}
+			if err := copyBuildToPeer(target, root, stderr); err != nil {
 				return err
 			}
-			peerStaged[target] = dgxPath
+			// Ensure MPI is present on the peer.
+			cmd := "command -v mpirun >/dev/null"
+			cmdCode, _ := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, io.Discard, stderr, dgxPath, "_run-command", "provisional", "bash", "-c", cmd)
+			if cmdCode != 0 {
+				install := "sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libopenmpi-dev openmpi-bin"
+				if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, stdout, stderr, dgxPath, "_run-command", "provisional", "bash", "-c", install); rerr != nil || code != 0 {
+					return fmt.Errorf("nccl: provision MPI on %s (exit %d): %w", peer, code, rerr)
+				}
+			}
+		}
+		// Inventory fingerprint must match the head.
+		var invOut bytes.Buffer
+		if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, &invOut, stderr, dgxPath, "_run-command", "provisional", "nccl_artifact", "inventory", id); rerr != nil || code != 0 {
+			return fmt.Errorf("nccl: inventory on %s (exit %d): %w", peer, code, rerr)
+		}
+		if strings.TrimSpace(invOut.String()) != localDigest {
+			_, _ = fmt.Fprintf(stderr, "NCCL build fingerprint mismatch on %s.\n", peer)
+			return fmt.Errorf("nccl: fingerprint mismatch on %s", peer)
+		}
+		// Active selection must match.
+		var idOut bytes.Buffer
+		if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, &idOut, stderr, dgxPath, "_run-command", "provisional", "nccl_build_id"); rerr != nil || code != 0 {
+			return fmt.Errorf("nccl: active build on %s (exit %d): %w", peer, code, rerr)
+		}
+		if strings.TrimSpace(idOut.String()) != activeID {
+			_, _ = fmt.Fprintf(stderr, "Active NCCL selection differs on %s.\n", peer)
+			return fmt.Errorf("nccl: active selection differs on %s", peer)
+		}
+		// Sync candidate state to the peer.
+		var pairs []string
+		for _, u := range updates {
+			pairs = append(pairs, u.Key, u.Value)
+		}
+		if len(pairs) > 0 {
+			args := append([]string{"_run-command", "provisional", "state_set"}, pairs...)
+			if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, io.Discard, stderr, dgxPath, args...); rerr != nil || code != 0 {
+				return fmt.Errorf("nccl: state sync on %s (exit %d): %w", peer, code, rerr)
+			}
 		}
 	}
-	_ = stdout
-	_ = stderr
+	return nil
+}
+
+// copyBuildToPeer copies one sealed build root to a peer via tar over the
+// peer SSH seam, excluding the stage owner record (already reserved).
+func copyBuildToPeer(target, root string, stderr io.Writer) error {
+	// Local tar to memory, then peer extract (bounded builds).
+	tarCmd := exec.Command("tar", "--exclude", ".spark-owner", "-cf", "-", "-C", root, ".")
+	var buf, serrBuf bytes.Buffer
+	tarCmd.Stdout = &buf
+	tarCmd.Stderr = &serrBuf
+	if err := tarCmd.Run(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "nccl: tar build %s: %v: %s\n", root, err, serrBuf.String())
+		return err
+	}
+	extract := "mkdir -p -- " + serveQuote(root) + " && tar -xf - -C " + serveQuote(root)
+	code, err := sshPeer(target, extract, bytes.NewReader(buf.Bytes()), nil, stderr)
+	if err != nil || code != 0 {
+		return fmt.Errorf("nccl: copy build to %s (exit %d): %v", target, code, err)
+	}
 	return nil
 }
 
@@ -2995,10 +3099,18 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 			return OutcomeFailed, "", ""
 		}
 	}
+	// Source the fabric env so the -x NCCL_* passthrough carries real
+	// values, like the oracle sourcing before every mpirun.
+	loadFabricEnvForNCCL(home)
 	// Ensure the executable exists via the selected build.
 	ncclSource, testsSource, _, _ := SelectBuildPaths(buildID, home)
 	executable := filepath.Join(testsSource, "build", "all_reduce_perf")
 	libDir := filepath.Join(ncclSource, "build", "lib")
+	// Active build artifacts for compare trials (the candidate lib/exe must
+	// not be reused for the active role).
+	activeSource, activeTests, _, _ := SelectBuildPaths(activeID, home)
+	activeExecutable := filepath.Join(activeTests, "build", "all_reduce_perf")
+	activeLibDir := filepath.Join(activeSource, "build", "lib")
 	if _, err := os.Stat(executable); os.IsNotExist(err) {
 		if isFakeRunner(r) {
 			_ = os.MkdirAll(filepath.Dir(executable), 0o755)
@@ -3029,7 +3141,7 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 	for i := 0; i < trials; i++ {
 		if role == "compare" {
 			// Active measured first for each pair.
-			outcome, score := runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")) + 1, Iface: iface, Merge: merge, Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score := runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")), Iface: iface, Merge: merge, Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: activeExecutable, LibDir: activeLibDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, buildID, cm, cp, ca, outcome, "", "")
 				_ = appendNCCLDetail(detailPath, tr.RunID, pick)
@@ -3038,7 +3150,7 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 			ascores = append(ascores, score)
 			candBuild := buildID
 			_ = pick
-			outcome, score = runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")) + 1, Iface: iface, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score = runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")), Iface: iface, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, candBuild, cm, cp, ca, outcome, strings.Join(cscores, " "), "")
 				// Candidate failed: stop the batch.
@@ -3048,7 +3160,7 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 			cscores = append(cscores, score)
 			_ = candBuild
 		} else {
-			outcome, score := runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")) + 1, Iface: iface, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score := runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")), Iface: iface, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, buildID, cm, cp, ca, outcome, strings.Join(cscores, " "), "")
 				return OutcomeFailed, "", ""
@@ -3079,12 +3191,23 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 			updates = VerifiedUpdates(buildID, digest, cm, cp, ca)
 		}
 		for _, u := range updates {
-			_ = ledger.Set(u.Key, u.Value)
+			if err := ledger.Set(u.Key, u.Value); err != nil {
+				return OutcomeFailed, "", ""
+			}
 		}
 		if tr != nil {
-			_ = tr.Journal("state_set " + updatesToLine(updates))
+			if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+				return OutcomeFailed, "", ""
+			}
 		}
-		_ = ledger.Publish("")
+		if err := ledger.Publish(""); err != nil {
+			return OutcomeFailed, "", ""
+		}
+		if tr != nil {
+			if err := stateSyncPeers(r, tr, nil, stdout, stderr); err != nil {
+				return OutcomeFailed, "", ""
+			}
+		}
 		_ = recordExperiment(tr, buildID, cm, cp, ca, OutcomePassed, strings.Join(cscores, " "), "")
 		// Ensure has-baseline marker for later phases.
 		if tr != nil {
@@ -3106,13 +3229,13 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 		// Run a second fresh batch.
 		ascores, cscores = nil, nil
 		for i := 0; i < flags.Trials; i++ {
-			outcome, score := runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")) + 1, Iface: iface, Merge: merge, Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score := runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")), Iface: iface, Merge: merge, Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: activeExecutable, LibDir: activeLibDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, activeID, merge, proto, algo, outcome, "", "")
 				return OutcomeActiveFailed, median, winner
 			}
 			ascores = append(ascores, score)
-			outcome, score = runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")) + 1, Iface: iface, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score = runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")), Iface: iface, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, buildID, cm, cp, ca, outcome, strings.Join(cscores, " "), "")
 				return OutcomeFailed, median, winner
@@ -3146,7 +3269,7 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 	}
 	if flags.Command == "test-nccl" && (buildID == activeID || change == 1) {
 		if cm == "1" {
-			updates = append(updates, BusbwUpdate(winner, cm, buildID != activeID, merge)...)
+			updates = append(updates, BusbwUpdate(winner, cm, buildID != activeID, median)...)
 			// When the build is active and flips, the median is recorded oppositely.
 			if buildID == activeID && cm != merge {
 				updates = append(updates, BusbwUpdate(winner, cm, true, median)...)
@@ -3157,12 +3280,14 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 				w.Printf("  Measured bandwidth is at least 15 GB/s.\n")
 			}
 		} else {
-			updates = append(updates, BusbwUpdate(winner, cm, buildID != activeID, merge)...)
+			updates = append(updates, BusbwUpdate(winner, cm, buildID != activeID, median)...)
 		}
 	}
 	if change == 1 {
 		if buildID != activeID {
-			_ = activateBuild(r, tr, ledger, home, buildID, stdout, stderr)
+			if err := activateBuild(r, tr, ledger, home, buildID, stdout, stderr); err != nil {
+				return OutcomeFailed, "", ""
+			}
 		}
 		digest, _ := ledger.Get("nccl_active_digest")
 		if buildID != "legacy" {
@@ -3187,13 +3312,23 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 	}
 	if len(updates) > 0 {
 		for _, u := range updates {
-			_ = ledger.Set(u.Key, u.Value)
+			if err := ledger.Set(u.Key, u.Value); err != nil {
+				return OutcomeFailed, "", ""
+			}
 		}
 		if tr != nil {
-			_ = tr.Journal("state_set " + updatesToLine(updates))
+			if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+				return OutcomeFailed, "", ""
+			}
 		}
-		_ = ledger.Publish("")
-		// Best-effort peer sync is deferred; local publish is the commit point.
+		if err := ledger.Publish(""); err != nil {
+			return OutcomeFailed, "", ""
+		}
+		if tr != nil {
+			if err := stateSyncPeers(r, tr, nil, stdout, stderr); err != nil {
+				return OutcomeFailed, "", ""
+			}
+		}
 	}
 	return OutcomePassed, median, winner
 }
@@ -3202,18 +3337,6 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 func floatVal(s string) float64 {
 	f, _ := strconv.ParseFloat(s, 64)
 	return f
-}
-
-// updatesToLine renders StateUpdates as a journal line fragment.
-func updatesToLine(updates []StateUpdate) string {
-	var b strings.Builder
-	for _, u := range updates {
-		if b.Len() > 0 {
-			b.WriteString(" ")
-		}
-		b.WriteString(u.Key + " " + u.Value)
-	}
-	return b.String()
 }
 
 // runTrial executes one mpirun trial and validates the capture.
@@ -3357,7 +3480,9 @@ func activateBuild(r runner, tr *tx.Tx, ledger *state.Ledger, home, buildID stri
 		}
 	}
 	if tr != nil {
-		_ = tr.Journal("state_set " + updatesToLine(updates))
+		if _, err := snapshotAndJournal(r, tr, statePath(), false); err != nil {
+			return err
+		}
 	}
 	return ledger.Publish("")
 }

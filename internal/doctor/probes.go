@@ -165,15 +165,30 @@ func Ping(host string, timeout time.Duration, size int, jumbo bool) (bool, error
 	return false, nil
 }
 
-// udpFallback probes host reachability with an unprivileged UDP dial: a
-// connect that succeeds or fails with connection-refused means the host
-// is up (port closed), while a timeout means unreachable.
+// udpFallback probes host reachability with an unprivileged UDP
+// datagram: send one byte and wait for the ICMP port-unreachable reply.
+// A prompt error (refused/unreachable) means the host is up; a timeout
+// means down or filtered. Dial alone would succeed with any route and
+// send nothing, so it cannot distinguish the two.
 func udpFallback(dst *net.IPAddr, timeout time.Duration) bool {
 	conn, err := net.DialTimeout("udp", net.JoinHostPort(dst.String(), "22"), timeout)
 	if err != nil {
 		return false
 	}
-	_ = conn.Close()
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.Write([]byte{0}); err != nil {
+		return false
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(timeout))
+	buf := make([]byte, 1)
+	_, err = conn.Read(buf)
+	if err == nil {
+		return true
+	}
+	var nerr net.Error
+	if errors.As(err, &nerr) && nerr.Timeout() {
+		return false
+	}
 	return true
 }
 

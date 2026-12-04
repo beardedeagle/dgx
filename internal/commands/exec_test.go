@@ -214,12 +214,12 @@ func TestRealRunnerWriteTarget(t *testing.T) {
 	}
 }
 
-// emuRootFS emulates the elevated coreutils steps (sudo mktemp/tee/chmod/mv/cat/rm)
+// emuRootFS emulates the elevated coreutils steps (sudo mktemp/tee/chmod/sync/mv/cat/rm)
 // over in-memory files, so elevated writeTarget tests never touch real paths.
 type emuRootFS struct {
 	files map[string][]byte
 	modes map[string]string
-	order []string // "mktemp", "tee", "chmod", "mv", "cat", "rm"
+	order []string // "mktemp", "tee", "chmod", "sync", "mv", "cat", "rm"
 	fail  string   // step that fails with exit 1
 	tmp   string
 }
@@ -248,6 +248,8 @@ func (e *emuRootFS) run(_ string, args []string, _ map[string]string, stdin []by
 			e.modes = map[string]string{}
 		}
 		e.modes[args[2]] = args[1]
+		return "", "", 0, nil
+	case "sync":
 		return "", "", 0, nil
 	case "mv":
 		e.files[args[2]] = e.files[args[1]]
@@ -279,8 +281,8 @@ func TestWriteTargetElevated(t *testing.T) {
 	if emu.modes["/etc/sysctl.d/.dgx-tmp-emu"] != "0644" {
 		t.Errorf("chmod mode = %q, want 0644", emu.modes["/etc/sysctl.d/.dgx-tmp-emu"])
 	}
-	if got := strings.Join(emu.order, ","); got != "mktemp,tee,chmod,mv,cat" {
-		t.Errorf("step order = %s, want mktemp,tee,chmod,mv,cat", got)
+	if got := strings.Join(emu.order, ","); got != "mktemp,tee,chmod,sync,mv,sync,cat" {
+		t.Errorf("step order = %s, want mktemp,tee,chmod,sync,mv,sync,cat", got)
 	}
 }
 
@@ -427,6 +429,23 @@ func TestSnapshotRejectsOther(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(tr.RunDir, "journal")); !os.IsNotExist(err) {
 		t.Error("journal written for rejected snapshot, want none")
+	}
+}
+
+func TestSnapshotDirectory(t *testing.T) {
+	tr := armTempTx(t)
+	const path = "/home/user/.ssh"
+	f := &fakeRunner{stats: map[string]statInfo{path: {kind: "directory", mode: 0o700, uid: 1000, gid: 1000, atimeNs: 1, mtimeNs: 2}}}
+	mode, err := snapshotAndJournal(f, tr, path, false)
+	if err != nil {
+		t.Fatalf("snapshotAndJournal directory: %v", err)
+	}
+	if mode != 0o700 {
+		t.Errorf("mode = %o, want 700", mode)
+	}
+	journal := journalText(t, tr)
+	if !strings.Contains(journal, "_restore-snapshot") || !strings.Contains(journal, "/home/user/.ssh") {
+		t.Errorf("journal = %q, want _restore-snapshot inverse", journal)
 	}
 }
 

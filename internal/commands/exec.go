@@ -20,10 +20,10 @@
 // the destination directory, fsync, atomic rename, parent-directory sync,
 // read-back verify) for unprivileged paths. Elevated paths express the same
 // discipline through coreutils: a sudo mktemp in the destination directory,
-// tee the bytes, chmod the exact mode, sudo mv (rename), then read back via
-// sudo cat and compare byte-for-byte. No fsync is attempted through
-// coreutils (there is no portable CLI fsync); rename atomicity plus the
-// read-back check is the portable subset. A symlink destination is written
+// tee the bytes, chmod the exact mode, sync, sudo mv (rename), sync, then
+// read back via sudo cat and compare byte-for-byte. Per-file fsync is not
+// available through coreutils, so the explicit sync calls are the portable
+// subset; rename atomicity plus the read-back check completes it. A symlink destination is written
 // through to its referent (tee follows links), never replaced, so the link
 // itself survives exactly as the oracle's `sudo tee` behaves.
 //
@@ -57,6 +57,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/beardedeagle/dgx/internal/atomic"
 	"github.com/beardedeagle/dgx/internal/tx"
@@ -122,6 +123,9 @@ func validateExec(name string, args []string, env map[string]string) error {
 }
 
 func (r realRunner) localRun(name string, args []string, env map[string]string, stdin []byte) (string, string, int, error) {
+	if tx.HeldTx().IsAborted() {
+		return "", "", -1, fmt.Errorf("commands: %s: run is already aborted", name)
+	}
 	if err := validateExec(name, args, env); err != nil {
 		return "", "", -1, err
 	}
@@ -154,11 +158,10 @@ func (r realRunner) sudoValidate() (string, int, error) {
 }
 
 // statFormat is the GNU stat format statPath parses: type, octal mode,
-// uid, gid, access and modification times in epoch seconds (%X/%Y, unlike
-// %x/%y which print human-readable dates), pipe-separated so multi-word
-// types ("regular empty file") stay intact. Seconds are scaled to
-// nanoseconds on parse.
-const statFormat = "%F|%a|%u|%g|%X|%Y"
+// uid, gid, access and modification times (human-readable %x/%y with
+// nanoseconds), pipe-separated so multi-word types ("regular empty file")
+// stay intact.
+const statFormat = "%F|%a|%u|%g|%x|%y"
 
 func (r realRunner) statPath(path string, elevated bool) (statInfo, error) {
 	name := "stat"
@@ -214,16 +217,12 @@ func parseStat(r runner, stdout, stderr string, code int, path string, elevated 
 		return statInfo{}, fmt.Errorf("commands: stat %s: malformed gid %q", path, fields[3])
 	}
 	info.gid = gid
-	atimeSec, err := parseISize(fields[4])
-	if err != nil {
+	if info.atimeNs, err = parseStatTimeNs(fields[4]); err != nil {
 		return statInfo{}, fmt.Errorf("commands: stat %s: malformed atime %q", path, fields[4])
 	}
-	info.atimeNs = atimeSec * 1000000000
-	mtimeSec, err := parseISize(fields[5])
-	if err != nil {
+	if info.mtimeNs, err = parseStatTimeNs(fields[5]); err != nil {
 		return statInfo{}, fmt.Errorf("commands: stat %s: malformed mtime %q", path, fields[5])
 	}
-	info.mtimeNs = mtimeSec * 1000000000
 	if info.kind == "link" {
 		target, err := r.readLink(path, elevated)
 		if err != nil {
@@ -306,8 +305,12 @@ func trimmedErr(stderr string) string {
 }
 
 // writeTarget publishes content at path with mode, elevated through sudo
-// when requested. It errors as `commands: write <path>: <detail>`.
+// when requested. It errors as `commands: write <path>: <detail>`. The
+// held run's abort wins: no publish may start after rollback began.
 func (r realRunner) writeTarget(path string, content []byte, mode os.FileMode, elevated bool) error {
+	if tx.HeldTx().IsAborted() {
+		return fmt.Errorf("commands: write %s: run is already aborted", path)
+	}
 	if !filepath.IsAbs(path) || strings.ContainsAny(path, "\n\r\x00") {
 		return fmt.Errorf("commands: write %q: invalid path", path)
 	}
@@ -342,9 +345,10 @@ func (r realRunner) writeTarget(path string, content []byte, mode os.FileMode, e
 }
 
 // writeElevated stages content through a sudo mktemp in the destination
-// directory, tees, chmods, renames onto the effective path, and verifies by
-// reading back. The best-effort remove cleans the temp on failure. It runs
-// off the runner seam (localRun) so tests drive it with a fake.
+// directory, tees, chmods, syncs, renames onto the effective path, and
+// verifies by reading back. The best-effort remove cleans the temp on
+// failure. It runs off the runner seam (localRun) so tests drive it with
+// a fake.
 func writeElevated(r runner, path, effective string, content []byte, mode os.FileMode) error {
 	dir := filepath.Dir(effective)
 	stdout, stderr, code, err := r.localRun("sudo", []string{"mktemp", filepath.Join(dir, ".dgx-tmp-XXXXXX")}, nil, nil)
@@ -375,12 +379,28 @@ func writeElevated(r runner, path, effective string, content []byte, mode os.Fil
 		remove()
 		return fmt.Errorf("commands: write %s: chmod %s: exit %d: %s", path, tmp, code, trimmedErr(stderr))
 	}
+	// Sync the staged bytes before the rename so a crash cannot publish
+	// a zero-length policy; rename atomicity plus this sync is the
+	// privilege-portable subset of the unprivileged discipline.
+	if _, stderr, code, err := r.localRun("sudo", []string{"sync"}, nil, nil); err != nil {
+		remove()
+		return fmt.Errorf("commands: write %s: sync: %w", path, err)
+	} else if code != 0 {
+		remove()
+		return fmt.Errorf("commands: write %s: sync: exit %d: %s", path, code, trimmedErr(stderr))
+	}
 	if _, stderr, code, err := r.localRun("sudo", []string{"mv", tmp, effective}, nil, nil); err != nil {
 		remove()
 		return fmt.Errorf("commands: write %s: mv: %w", path, err)
 	} else if code != 0 {
 		remove()
 		return fmt.Errorf("commands: write %s: mv %s %s: exit %d: %s", path, tmp, effective, code, trimmedErr(stderr))
+	}
+	// Sync again after the rename for parent-directory durability.
+	if _, stderr, code, err := r.localRun("sudo", []string{"sync"}, nil, nil); err != nil {
+		return fmt.Errorf("commands: write %s: sync: %w", path, err)
+	} else if code != 0 {
+		return fmt.Errorf("commands: write %s: sync: exit %d: %s", path, code, trimmedErr(stderr))
 	}
 	got, stderr, code, err := r.localRun("sudo", []string{"cat", effective}, nil, nil)
 	if err != nil {
@@ -433,7 +453,22 @@ func parseInt(s string) (int, error) {
 	return int(v), nil
 }
 
-func parseISize(s string) (int64, error) { return parseIntBase(s, 10) }
+// parseStatTimeNs parses one GNU stat human time (2024-01-01 12:00:00.123456789 +0000)
+// to nanoseconds since the epoch. A bare integer is accepted as seconds for
+// robustness (older coreutils spelling).
+func parseStatTimeNs(s string) (int64, error) {
+	s = strings.TrimSpace(s)
+	for _, layout := range []string{"2006-01-02 15:04:05.999999999 -0700", "2006-01-02 15:04:05 -0700"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t.UnixNano(), nil
+		}
+	}
+	v, err := parseIntBase(s, 10)
+	if err != nil {
+		return 0, err
+	}
+	return v * 1000000000, nil
+}
 
 func parseIntBase(s string, base int) (int64, error) {
 	if s == "" {
@@ -457,18 +492,24 @@ func parseIntBase(s string, base int) (int64, error) {
 // original's snapshot_file capture, byte-compatible) and journals its
 // restore inverse BEFORE the caller writes; it returns the pre-write mode
 // for the following writeTarget (existing file keeps its mode — the `sudo
-// tee` aftermath — an absent file becomes 0644).
-//
+// tee` aftermath — an absent file becomes 0644). Directories are captured
+// metadata-only, as snapshot_file does, for the ssh trust paths under
+// ~/.ssh; every real peer has that directory.
 // Symlinked tune destinations fail closed: writing through a link would
 // roll back the link but not its referent, so operands that are links are
 // rejected rather than partially protected.
 func snapshotAndJournal(r runner, tr *tx.Tx, path string, elevated bool) (os.FileMode, error) {
+	if tr.IsAborted() {
+		return 0, fmt.Errorf("commands: snapshot %s: run is already aborted", path)
+	}
+	// Journal the restore before the caller writes; Journal refuses
+	// post-abort entries, so re-check after the snapshot capture.
 	si, err := r.statPath(path, elevated)
 	if err != nil {
 		return 0, fmt.Errorf("commands: snapshot %s: %w", path, err)
 	}
 	switch si.kind {
-	case "file":
+	case "file", "directory":
 	case "absent":
 	case "link":
 		return 0, fmt.Errorf("commands: snapshot %s: symlink destination is not supported by tune", path)
@@ -483,7 +524,7 @@ func snapshotAndJournal(r runner, tr *tx.Tx, path string, elevated bool) (os.Fil
 		}
 	}
 	mode := os.FileMode(0o644)
-	if si.kind == "file" {
+	if si.kind != "absent" {
 		mode = os.FileMode(si.mode)
 	}
 	created, err := tr.WriteSnapshot(path, si.kind, int64(si.mode), int64(si.uid), int64(si.gid),

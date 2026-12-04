@@ -24,6 +24,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 
 	"github.com/beardedeagle/dgx/internal/atomic"
@@ -80,8 +81,22 @@ type Tx struct {
 	Decision  Decision
 	Finalized bool
 
+	// mu serializes Decision/inverses between the handler goroutine and the
+	// signal goroutine (interrupt rollback races the command body).
+	mu       sync.RWMutex
 	lock     *os.File
 	inverses []string
+}
+
+// IsAborted reports whether the run has been aborted (interrupt rollback
+// wins over any later publication).
+func (t *Tx) IsAborted() bool {
+	if t == nil {
+		return false
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.Decision == DecisionAbort
 }
 
 // releaseLock releases the process-level lock and forgets the holder.
@@ -496,10 +511,16 @@ func syncDirForPublish(dir string) error {
 
 // Journal appends an inverse shell snippet to the journal. It mirrors the
 // original implementation's journal_cmd: persist the context, append to the journal file, then
-// record the inverse in memory.
+// record the inverse in memory. An aborted run refuses new inverses so a
+// post-abort mutation cannot add work the rollback already passed.
 func (t *Tx) Journal(inverse string) error {
 	if t == nil {
 		return fmt.Errorf("tx: no transaction")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.Decision == DecisionAbort {
+		return fmt.Errorf("tx: run %s is already aborted", t.RunID)
 	}
 	if err := t.saveContext(); err != nil {
 		return err
@@ -525,6 +546,8 @@ func (t *Tx) Accept() error {
 	if t == nil {
 		return fmt.Errorf("tx: no transaction")
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.Decision == DecisionAbort {
 		return fmt.Errorf("tx: run %s is already aborted", t.RunID)
 	}
@@ -551,6 +574,34 @@ func (t *Tx) Accept() error {
 	return nil
 }
 
+// CleanupAccepted finishes an accepted run the way transaction_cleanup
+// does: record "accepted done", clear the active pointer, and drop the
+// run artifacts. It never replays inverses, so it is safe to call on any
+// accepted run, including one already finalized.
+func (t *Tx) CleanupAccepted() error {
+	if t == nil {
+		return fmt.Errorf("tx: no transaction")
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.cleanupAcceptedLocked()
+}
+
+// cleanupAcceptedLocked is CleanupAccepted with the write lock held.
+func (t *Tx) cleanupAcceptedLocked() error {
+	if err := recordDecision(t.LogDir, t.RunID, t.RunID+" accepted done"); err != nil {
+		return err
+	}
+	t.Finalized = true
+	if err := clearActive(t.LogDir, t.RunID); err != nil {
+		return err
+	}
+	if err := os.RemoveAll(t.RunDir); err != nil {
+		return fmt.Errorf("tx: remove accepted run directory %s: %w", t.RunDir, err)
+	}
+	return nil
+}
+
 // Rollback replays the journal in reverse order (fresh bash per inverse),
 // writing undone-N and rolled-back markers exactly like the original implementation. It is
 // idempotent: a run whose journal is already rolled back returns nil.
@@ -567,21 +618,19 @@ func (t *Tx) Rollback(logPath string, stderr io.Writer) error {
 	if t == nil {
 		return fmt.Errorf("tx: no transaction")
 	}
-	if t.Decision == DecisionAccepted {
+	t.mu.RLock()
+	accepted := t.Decision == DecisionAccepted
+	t.mu.RUnlock()
+	if accepted {
 		// Accepted work never replays inverses; finishing an accepted
-		// run's cleanup is the other half of recovery (transaction_cleanup):
-		// record "accepted done", clear the active pointer, and drop the
-		// run artifacts. Peer commit rounds run separately.
-		if err := recordDecision(t.LogDir, t.RunID, t.RunID+" accepted done"); err != nil {
-			return err
-		}
-		if err := clearActive(t.LogDir, t.RunID); err != nil {
-			return err
-		}
-		if err := os.RemoveAll(t.RunDir); err != nil {
-			return fmt.Errorf("tx: remove accepted run directory %s: %w", t.RunDir, err)
-		}
-		return nil
+		// run's cleanup is the other half of recovery (transaction_cleanup).
+		// Peer commit rounds run separately.
+		return t.CleanupAccepted()
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.Decision == DecisionAccepted {
+		return t.cleanupAcceptedLocked()
 	}
 	if err := recordDecision(t.LogDir, t.RunID, t.RunID+" abort"); err != nil {
 		return err
