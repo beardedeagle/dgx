@@ -23,29 +23,35 @@ import (
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
-const mtuRoot = "/var/lib/spark-pair-mtu"
+const (
+	installedDGXPath = "/usr/local/bin/dgx"
+	netResetCommand  = "_net-reset"
+	mtuCommand       = "_apply-mtu"
+	mtuRoot          = "/var/lib/spark-pair-mtu"
+)
 
-// RunInstalledHelper dispatches only the operation authorized by each
-// installed helper name. It reports whether the invocation was handled.
-func RunInstalledHelper(argv []string, stdout, stderr io.Writer) (int, bool) {
-	if len(argv) == 0 {
+// RunPrivilegedCommand handles the internal network reset and MTU subcommands
+// before regular CLI dispatch. It returns their exit status and whether the
+// arguments selected a privileged command.
+func RunPrivilegedCommand(args []string, stdout, stderr io.Writer) (int, bool) {
+	if len(args) == 0 {
 		return 0, false
 	}
-	name := filepath.Base(argv[0])
-	if name != filepath.Base(sparkHelperPath) && name != filepath.Base(sparkMTUHelperPath) {
+	command := args[0]
+	if command != netResetCommand && command != mtuCommand {
 		return 0, false
 	}
 	uid, err := strconv.ParseUint(os.Getenv("SUDO_UID"), 10, 32)
 	if os.Geteuid() != 0 || err != nil {
 		return requireFail(stderr, "DGX helper requires sudo"), true
 	}
-	switch name {
-	case filepath.Base(sparkHelperPath):
-		return runNetReset(argv[1:], stdout, stderr), true
+	switch command {
+	case netResetCommand:
+		return runNetReset(args[1:], stdout, stderr), true
 	default:
 		ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer cancel()
-		if err := runMTUHelper(ctx, strconv.FormatUint(uid, 10), argv[1:], stdout); err != nil {
+		if err := runMTUHelper(ctx, strconv.FormatUint(uid, 10), args[1:], stdout); err != nil {
 			code := requireFail(stderr, err.Error())
 			if ctx.Err() != nil {
 				return 130, true
@@ -54,6 +60,42 @@ func RunInstalledHelper(argv []string, stdout, stderr io.Writer) (int, bool) {
 		}
 		return 0, true
 	}
+}
+
+func mtuSudoArgs(args ...string) []string {
+	return append([]string{"-n", installedDGXPath, mtuCommand}, args...)
+}
+
+// The sudo policy trusts the installed name, so ordinary users must be unable
+// to replace any ancestor of the executable.
+func checkDGXInstallDirectory(r runner) error {
+	for path := filepath.Dir(installedDGXPath); path != "/"; path = filepath.Dir(path) {
+		info, err := r.statPath(path, false)
+		if err != nil {
+			return fmt.Errorf("check install directory %s: %w", path, err)
+		}
+		if info.kind != "directory" || info.uid != 0 || info.mode&0o022 != 0 {
+			return fmt.Errorf("install directory %s must be root-owned and protected from user writes", path)
+		}
+	}
+	return nil
+}
+
+func installedDGX(r runner) (bool, error) {
+	info, err := r.statPath(installedDGXPath, false)
+	if err != nil {
+		return false, fmt.Errorf("check installed DGX: %w", err)
+	}
+	if info.kind == "absent" {
+		return false, nil
+	}
+	if info.kind != "file" || info.uid != 0 || info.mode&0o111 == 0 || info.mode&0o7022 != 0 {
+		return false, fmt.Errorf("%s must be a root-owned executable protected from user writes", installedDGXPath)
+	}
+	if err := checkDGXInstallDirectory(r); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func runNetReset(args []string, stdout, stderr io.Writer) int {

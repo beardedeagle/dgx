@@ -286,12 +286,31 @@ run_pair() {
 }
 
 check_privileged_mtu() {
-	local node=$root/go/head helper=$root/dgx-apply-mtu config=$root/go/head/etc/netplan/40-spark-direct.yaml
+	local node=$root/go/head installed=/usr/local/bin/dgx config=$root/go/head/etc/netplan/40-spark-direct.yaml
 	local token=12345678-9abc-4def-a123-456789abcdef stale=12345678-9abc-4def-b123-456789abcdef before
-	install -m 755 "$root/dgx" "$helper"
+	mkdir -m 755 "$node/bin"
+	in_node "$node" mount --bind "$node/bin" /usr/local/bin
+	in_node "$node" runuser -u dgx-test -- "$root/dgx" harden-sudo
+	cmp "$root/dgx" "$node/bin/dgx"
+	[[ $(stat -c '%u:%g:%a' "$node/bin/dgx") == 0:0:755 ]]
+	local inode
+	inode=$(stat -c '%i' "$node/bin/dgx")
+	in_node "$node" runuser -u dgx-test -- "$root/dgx" harden-sudo
+	[[ $(stat -c '%i' "$node/bin/dgx") == "$inode" ]]
+	in_node "$node" runuser -u dgx-test -- "$installed" harden-sudo
+	[[ $(stat -c '%i' "$node/bin/dgx") == "$inode" ]]
+	in_node "$node" runuser -u dgx-test -- "$installed" --version
+	if in_node "$node" runuser -u dgx-test -- "$installed" _net-reset --ownership; then return 1; fi
+	in_node "$node" mv /etc/sudoers.d/dgx-fixture /run/dgx-fixture/bootstrap-sudoers
+	local -a user_sudo=(runuser -u dgx-test -- sudo -n)
+	[[ $(in_node "$node" "${user_sudo[@]}" -- "$installed" _net-reset --ownership) == direct ]]
+	in_node "$node" "${user_sudo[@]}" -l -- "$installed" _net-reset >/dev/null
+	if in_node "$node" "${user_sudo[@]}" -l -- "$installed" --help; then return 1; fi
+	if in_node "$node" "${user_sudo[@]}" -l -- "$installed" _run-command; then return 1; fi
+	if in_node "$node" "${user_sudo[@]}" -l -- "$installed" _apply-mtu apply "$token" 1600 persist extra; then return 1; fi
 	cp -p "$config" "$root/mtu-before"
 	before=$(in_node "$node" cat /sys/class/net/fixture-rail/mtu)
-	local -a elevated=(runuser -u dgx-test -- sudo -- "$helper")
+	local -a elevated=("${user_sudo[@]}" -- "$installed" _apply-mtu)
 	[[ $(in_node "$node" "${elevated[@]}" version direct) == 3 ]]
 	in_node "$node" "${elevated[@]}" begin "$token"
 	in_node "$node" "${elevated[@]}" apply "$token" 1600 persist
@@ -304,6 +323,10 @@ check_privileged_mtu() {
 	[[ $(in_node "$node" cat /sys/class/net/fixture-rail/mtu) == "$before" ]]
 	cmp "$root/mtu-before" "$config"
 	[[ $(stat -c '%a:%u:%g:%y' "$config") == "$(stat -c '%a:%u:%g:%y' "$root/mtu-before")" ]]
+	in_node "$node" mv /run/dgx-fixture/bootstrap-sudoers /etc/sudoers.d/dgx-fixture
+	in_node "$node" runuser -u dgx-test -- "$installed" _purge-local access
+	[[ ! -e "$node/etc/sudoers.d/spark-pair" ]]
+	cmp "$root/dgx" "$node/bin/dgx"
 }
 
 run_pair oracle bash "$oracle"

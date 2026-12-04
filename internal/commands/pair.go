@@ -1095,14 +1095,15 @@ func rollbackLocalLocked(r runner, stdout, stderr io.Writer) int {
 	if fabric.ExistingFabric(fabricLayout()) || (pathExists(r, syncNetplanFile) && !pathExists(r, netplanFile)) {
 		printer.Printf("Existing fabric addresses and MTU are managed outside spark-pair-setup.\n")
 	} else {
-		// Switched layout: reset helper when executable, else direct removal.
-		helper := "/usr/local/sbin/dgx-net-reset"
-		if isExecutablePath(r, helper) {
-			if _, _, code, err := r.localRun("sudo", []string{"-n", helper}, nil, nil); err == nil && code == 0 {
-				printer.Printf("Reset network config via %s (no password needed).\n", helper)
-			} else if _, serr, code, err := r.localRun("sudo", []string{helper}, nil, nil); err == nil && code == 0 {
-				printer.Printf("Reset network config via %s.\n", helper)
-				_ = serr
+		installed, err := installedDGX(r)
+		if err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		if installed {
+			if _, _, code, err := r.localRun("sudo", []string{"-n", installedDGXPath, netResetCommand}, nil, nil); err == nil && code == 0 {
+				printer.Printf("Reset network config via %s %s (no password needed).\n", installedDGXPath, netResetCommand)
+			} else if _, _, code, err := r.localRun("sudo", []string{installedDGXPath, netResetCommand}, nil, nil); err == nil && code == 0 {
+				printer.Printf("Reset network config via %s %s.\n", installedDGXPath, netResetCommand)
 			} else {
 				failed = true
 			}
@@ -1234,13 +1235,4 @@ func removeHostsBlockDirect(r runner) error {
 		return err
 	}
 	return r.writeTarget(hostsPathFile, []byte(RenderHostsRemove(string(raw))), mode, true)
-}
-
-// isExecutablePath reports whether path is an executable regular file.
-func isExecutablePath(r runner, path string) bool {
-	si, err := r.statPath(path, false)
-	if err != nil {
-		return false
-	}
-	return si.kind == "file" && si.mode&0o111 != 0
 }

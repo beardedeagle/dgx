@@ -1284,8 +1284,8 @@ func autotuneCmd(r runner, stdout, stderr io.Writer) int {
 	if len(peers) == 0 {
 		return requireFail(stderr, "no pair peers found in /etc/hosts; run 'pair' first.")
 	}
-	if !r.fileExists("/usr/local/sbin/dgx-apply-mtu") {
-		return requireFail(stderr, "autotune needs the sudo helpers; run: dgx harden-sudo")
+	if !r.fileExists(installedDGXPath) {
+		return requireFail(stderr, "autotune needs scoped sudo access; run: dgx harden-sudo")
 	}
 	lanFor := map[string]string{}
 	for _, p := range peers {
@@ -1367,7 +1367,7 @@ func checkMtuHelperVersionWithLAN(r runner, peer, lan string, direct bool) error
 	}
 	var out string
 	if peer == "local" {
-		args := append([]string{"-n", "/usr/local/sbin/dgx-apply-mtu"}, versionArgs...)
+		args := mtuSudoArgs(versionArgs...)
 		o, _, c, err := r.localRun("sudo", args, nil, nil)
 		if err != nil || c != 0 {
 			return fmt.Errorf("refresh the local MTU helper: dgx harden-sudo")
@@ -1375,7 +1375,7 @@ func checkMtuHelperVersionWithLAN(r runner, peer, lan string, direct bool) error
 		out = strings.TrimSpace(o)
 	} else {
 		sshArgs := mtuSSHArgs(peer, lan)
-		remote := "sudo -n /usr/local/sbin/dgx-apply-mtu " + strings.Join(versionArgs, " ")
+		remote := shellJoinWords(append([]string{"sudo"}, mtuSudoArgs(versionArgs...)...))
 		sshArgs = append(sshArgs, remote)
 		o, _, c, err := r.localRun("ssh", sshArgs, nil, nil)
 		if err != nil || c != 0 {
@@ -1929,7 +1929,7 @@ func mtuManagementHost(node string) string {
 // mtuControlBegin invokes the helper's snapshot begin step.
 func mtuControlBegin(r runner, tr *tx.Tx, node, token string) error {
 	if node == "local" {
-		_, stderr, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/dgx-apply-mtu", "begin", token}, nil, nil)
+		_, stderr, code, err := r.localRun("sudo", mtuSudoArgs("begin", token), nil, nil)
 		if err != nil || code != 0 {
 			if stderr != "" {
 				return fmt.Errorf("MTU snapshot failed on %s: %s", node, strings.TrimSpace(stderr))
@@ -1950,7 +1950,7 @@ func mtuControlRestore(r runner, tr *tx.Tx, node, token string) error {
 		return fmt.Errorf("invalid MTU restoration token")
 	}
 	if node == "local" {
-		_, _, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/dgx-apply-mtu", "restore", token}, nil, nil)
+		_, _, code, err := r.localRun("sudo", mtuSudoArgs("restore", token), nil, nil)
 		if err != nil || code != 0 {
 			return fmt.Errorf("MTU recovery failed on %s", node)
 		}
@@ -1963,7 +1963,7 @@ func mtuControlRestore(r runner, tr *tx.Tx, node, token string) error {
 			lan = benchPeerTarget(node)
 		}
 		args := mtuSSHArgs(node, lan)
-		args = append(args, shellJoinWords([]string{"sudo", "-n", sparkMTUHelperPath, "restore", token}))
+		args = append(args, shellJoinWords(append([]string{"sudo"}, mtuSudoArgs("restore", token)...)))
 		_, _, code, err := r.localRun("ssh", args, nil, nil)
 		if err != nil || code != 0 {
 			return fmt.Errorf("MTU recovery failed on %s", node)
@@ -1979,7 +1979,7 @@ func mtuControlRestore(r runner, tr *tx.Tx, node, token string) error {
 // mtuControlCommit marks the helper snapshot committed on one node.
 func mtuControlCommit(r runner, tr *tx.Tx, node, token string) error {
 	if node == "local" {
-		_, _, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/dgx-apply-mtu", "commit", token}, nil, nil)
+		_, _, code, err := r.localRun("sudo", mtuSudoArgs("commit", token), nil, nil)
 		if err != nil || code != 0 {
 			return fmt.Errorf("MTU commit failed on %s", node)
 		}
@@ -1994,7 +1994,7 @@ func mtuControlCommit(r runner, tr *tx.Tx, node, token string) error {
 // mtuControlApply invokes the helper's apply (live + optional persist).
 func mtuControlApply(r runner, tr *tx.Tx, node, token string, mtu int, persist bool) error {
 	if node == "local" {
-		_, stderr, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/dgx-apply-mtu", "apply", token, strconv.Itoa(mtu)}, nil, nil)
+		_, stderr, code, err := r.localRun("sudo", mtuSudoArgs("apply", token, strconv.Itoa(mtu)), nil, nil)
 		if err != nil || code != 0 {
 			if stderr != "" {
 				return fmt.Errorf("failed to set MTU %d on %s: %s", mtu, node, strings.TrimSpace(stderr))

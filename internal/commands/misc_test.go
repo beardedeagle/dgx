@@ -2,6 +2,7 @@ package commands
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -242,7 +243,10 @@ func TestValidateSudoProbesInOrder(t *testing.T) {
 }
 
 func TestHardeningFiles(t *testing.T) {
-	if got := string(sparkPairSudoers("spark-test")); got != "spark-test ALL=(root) NOPASSWD: /usr/local/sbin/dgx-net-reset, /usr/local/sbin/dgx-apply-mtu\n" {
+	const wantPolicy = "#1000 ALL=(root) NOPASSWD: /usr/local/bin/dgx _net-reset, " +
+		"/usr/local/bin/dgx _net-reset --ownership, " +
+		"/usr/local/bin/dgx ^_apply-mtu (version( direct)?|(begin|restore|commit) [a-f0-9-]+|apply [a-f0-9-]+ [0-9]+( persist)?)$\n"
+	if got := string(sparkPairSudoers(1000)); got != wantPolicy {
 		t.Errorf("sudoers = %q", got)
 	}
 	if got := string(sshdDropinContent()); got != "PasswordAuthentication no\nKbdInteractiveAuthentication no\n" {
@@ -305,7 +309,10 @@ func TestCheckSSHDPolicy(t *testing.T) {
 }
 
 func sudoFake() *fakeRunner {
-	f := &fakeRunner{}
+	dir := statInfo{kind: "directory", mode: 0o755, uid: 0, gid: 0}
+	f := &fakeRunner{stats: map[string]statInfo{
+		"/usr": dir, "/usr/local": dir, "/usr/local/bin": dir,
+	}}
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
 		return "", "", 0, nil
 	}
@@ -326,14 +333,14 @@ func TestHardenSudoHappy(t *testing.T) {
 	if !strings.Contains(out, "  sudoers drop-in validated (/etc/sudoers.d/spark-pair)\n") {
 		t.Errorf("stdout missing validated line: %q", out)
 	}
-	if !strings.Contains(out, "  passwordless helpers for spark-test: dgx-net-reset, dgx-apply-mtu.\n") {
-		t.Errorf("stdout missing helpers line: %q", out)
+	if !strings.Contains(out, fmt.Sprintf("  Passwordless network reset and MTU commands for UID %d via /usr/local/bin/dgx.\n", os.Getuid())) {
+		t.Errorf("stdout missing scoped access line: %q", out)
 	}
-	if len(f.writes) != 3 {
-		t.Fatalf("writes = %d, want 3", len(f.writes))
+	if len(f.writes) != 2 {
+		t.Fatalf("writes = %d, want one executable and one policy", len(f.writes))
 	}
-	wantPaths := []string{"/usr/local/sbin/dgx-net-reset", "/usr/local/sbin/dgx-apply-mtu", "/etc/sudoers.d/spark-pair"}
-	wantModes := []os.FileMode{0o755, 0o755, 0o440}
+	wantPaths := []string{"/usr/local/bin/dgx", "/etc/sudoers.d/spark-pair"}
+	wantModes := []os.FileMode{0o755, 0o440}
 	for i, w := range f.writes {
 		if w.Path != wantPaths[i] {
 			t.Errorf("write %d path = %q, want %q", i, w.Path, wantPaths[i])
@@ -353,14 +360,12 @@ func TestHardenSudoHappy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, write := range f.writes[:2] {
-		if !bytes.Equal(write.Content, binary) {
-			t.Errorf("installed helper %s is not the running executable", write.Path)
-		}
+	if !bytes.Equal(f.writes[0].Content, binary) {
+		t.Error("installed DGX differs from the running executable")
 	}
 }
 
-func TestHardenSudoVisudoFailureRemoves(t *testing.T) {
+func TestHardenSudoRejectsInvalidPolicyBeforeInstalling(t *testing.T) {
 	f := sudoFake()
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
 		if name == "sudo" && len(args) >= 1 && args[0] == "visudo" {
@@ -377,20 +382,22 @@ func TestHardenSudoVisudoFailureRemoves(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("code = %d, want 1", code)
 	}
-	if !strings.Contains(serr, "sudoers validation failed; removing the invalid drop-in and attempting recovery.") {
+	if !strings.Contains(serr, "sudoers validation failed") {
 		t.Errorf("stderr = %q, want visudo die text", serr)
 	}
-	rmSeen := false
-	for _, c := range f.callsTo("sudo") {
-		if len(c.Args) == 3 && c.Args[0] == "rm" && c.Args[1] == "-f" && c.Args[2] == "/etc/sudoers.d/spark-pair" {
-			rmSeen = true
-		}
+	if len(f.writes) != 0 {
+		t.Errorf("wrote %d installed files after policy validation failed", len(f.writes))
 	}
-	if !rmSeen {
-		t.Errorf("invalid sudoers not removed; calls=%v", f.calls)
-	}
-	if len(f.writes) != 3 {
-		t.Errorf("writes = %d, want 3 (writes precede validation)", len(f.writes))
+}
+
+func TestHardenSudoRefusesUserWritableInstallDirectory(t *testing.T) {
+	f := sudoFake()
+	f.stats["/usr/local"] = statInfo{kind: "directory", mode: 0o775, uid: 0, gid: 0}
+	code, _, serr, _ := runMisc(t, f, func(r runner, out, serr *bytes.Buffer) int {
+		return hardenSudo(r, out, serr)
+	})
+	if code != 1 || !strings.Contains(serr, "install directory /usr/local must be root-owned") || len(f.writes) != 0 {
+		t.Fatalf("unsafe directory: exit %d, stderr %q, writes %d", code, serr, len(f.writes))
 	}
 }
 

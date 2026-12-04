@@ -588,17 +588,14 @@ func TestRollbackLocalHelperFailureDoesNotFallback(t *testing.T) {
 	releaseHeld(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	f := &fakeRunner{
-		stats: map[string]statInfo{
-			"/usr/local/sbin/dgx-net-reset": {kind: "file", mode: 0o755, uid: 0, gid: 0},
-			hostsPathFile:                   {kind: "file", mode: 0o644, uid: 0, gid: 0},
-		},
-		reads: map[string][]byte{hostsPathFile: []byte("127.0.0.1 localhost\n")},
-	}
+	f := sudoFake()
+	f.stats[installedDGXPath] = statInfo{kind: "file", mode: 0o755, uid: 0, gid: 0}
+	f.stats[hostsPathFile] = statInfo{kind: "file", mode: 0o644, uid: 0, gid: 0}
+	f.reads = map[string][]byte{hostsPathFile: []byte("127.0.0.1 localhost\n")}
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
 		if name == "sudo" {
 			for _, a := range args {
-				if a == "/usr/local/sbin/dgx-net-reset" {
+				if a == netResetCommand {
 					return "", "helper failed", 1, nil
 				}
 			}

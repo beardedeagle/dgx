@@ -8,16 +8,17 @@ snapshotted and journaled first, so a failed run rolls back cleanly.
 
 ```
 go build -o dgx ./cmd/dgx
-./dgx install-deps        # on each Spark
-./dgx pair spark-2.local --recommended
+sudo install -m 0755 -o root -g root dgx /usr/local/bin/dgx
+dgx install-deps        # on each Spark
+dgx pair spark-2.local --recommended
 ```
 
-Build on Linux ARM64 with `CGO_ENABLED=1` to include NVML telemetry.
+Building requires Go 1.27 or later. Build on Linux ARM64 with
+`CGO_ENABLED=1` to include NVML telemetry.
 `dgx doctor` uses the NVIDIA driver library provided by Spark OS.
 
-Run as a regular user with sudo access — privilege escalation happens
-through scoped sudo helpers, never by running the binary as root. Nodes
-need distinct hostnames, the same username on every node, and LAN
+Run normal DGX commands as a regular user with sudo access. Nodes need
+distinct hostnames, the same username on every node, and LAN
 connectivity. Use a QSFP switch, direct-connected links, or an already
 configured fabric.
 
@@ -72,11 +73,15 @@ dgx recover <run-id>
 Recovery uses DGX's own transaction records. A resumed run retries any
 unfinished undo operations or accepted peer cleanup.
 
-`dgx harden-sudo` installs two root-owned copies of the DGX executable
-for passwordless network reset and MTU changes. This keeps the
-privileged operations scoped when autotuning across peers. The first
-fstab rewrite saves its preimage under `~/.spark-pair-logs/baseline-fstab/`
-for recovery by `dgx purge`.
+`dgx harden-sudo` uses the root-owned `/usr/local/bin/dgx` for both the
+regular CLI and privileged operations. Running hardening from a build
+or staged peer binary installs it when needed. The sudoers rule permits
+passwordless access only to the internal network reset and MTU
+subcommands. `dgx purge` revokes that rule and leaves the executable
+installed.
+
+The first fstab rewrite saves its preimage under
+`~/.spark-pair-logs/baseline-fstab/` for recovery by `dgx purge`.
 
 ## Environment
 

@@ -39,7 +39,7 @@ Commands:
                              (Integrated here.)
   tune-inference [--lan]     Configure Ollama and print llama.cpp guidance.
                              --lan exposes Ollama without authentication.
-  harden-sudo                Install scoped passwordless sudo helpers.
+  harden-sudo                Install DGX with scoped passwordless sudo access.
   harden-sshd                Require SSH keys; install client keys with grant.
   roce-ipv4-only             Disable IPv6 on paired RoCE ports across the cluster.
   tune-sysctl                Configure network buffers and queues.
@@ -61,13 +61,13 @@ Flags for pair and self:
                              Alias: --strict-rfc1918.
   --mtu N                    Apply an explicit MTU to the QSFP interfaces.
   --roster "name=N ..."      Supply node names and indices for self.
-  --harden-sudo              Install net-reset and apply-mtu sudo helpers.
+  --harden-sudo              Enable scoped sudo for DGX network reset and MTU.
   --harden-sshd              Disable password login after key-auth checks.
   --tune-sysctl              Configure network sysctls.
   --tune-limits              Set memlock=unlimited and nofile=1048576.
   --tune-gpu                 Enable GPU persistence at boot.
   --tune-oom                 Configure earlyoom for unified memory.
-  --autotune                 Compare MTUs with iperf3; requires sudo helpers.
+  --autotune                 Compare MTUs with iperf3; requires scoped sudo.
   --vllm                     Run setup-vllm as part of pairing.
   --recommended              Enable rfc1918, harden-sudo, tune-sysctl,
                              tune-limits, tune-gpu, and autotune.

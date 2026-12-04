@@ -333,7 +333,8 @@ func TestForwardDispatch(t *testing.T) {
 // and fails if the embedded help text drifts from it. The reference script
 // lives outside this repository; when it is absent (standalone build) the
 // test skips instead of failing. The expected text accounts for DGX's
-// invocation, integrated Mac client, recovery command, and redacted trace.
+// invocation, integrated Mac client, recovery command, scoped sudo, and
+// redacted trace.
 func TestHelpMatchesReferenceUsage(t *testing.T) {
 	referencePath := filepath.Join("..", "..", "..", "spark-pair-setup.sh")
 	if _, err := os.Stat(referencePath); err != nil {
@@ -351,6 +352,9 @@ func TestHelpMatchesReferenceUsage(t *testing.T) {
 		"bash spark-pair-setup.sh ", "dgx ",
 		"Run with the spark-mac companion next to this file.", "(Integrated here.)",
 		"_rollback-local <run-id>", "recover <run-id>",
+		"harden-sudo                Install scoped passwordless sudo helpers.", "harden-sudo                Install DGX with scoped passwordless sudo access.",
+		"--harden-sudo              Install net-reset and apply-mtu sudo helpers.", "--harden-sudo              Enable scoped sudo for DGX network reset and MTU.",
+		"--autotune                 Compare MTUs with iperf3; requires sudo helpers.", "--autotune                 Compare MTUs with iperf3; requires scoped sudo.",
 		"SPARK_DEBUG=1              Enable shell tracing.", "SPARK_DEBUG=1              Enable redacted execution tracing.",
 	).Replace(string(out))
 	if want != Usage() {

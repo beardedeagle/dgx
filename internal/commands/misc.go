@@ -25,10 +25,8 @@ import (
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
-// Reserved system paths, mirrored verbatim from the oracle.
+// System paths managed by the hardening commands.
 const (
-	sparkHelperPath     = "/usr/local/sbin/dgx-net-reset"
-	sparkMTUHelperPath  = "/usr/local/sbin/dgx-apply-mtu"
 	sparkSudoersPath    = "/etc/sudoers.d/spark-pair"
 	sparkSSHDDropinPath = "/etc/ssh/sshd_config.d/60-spark-pair.conf"
 	sparkSSHDCfgPath    = "/etc/ssh/sshd_config"
@@ -36,10 +34,12 @@ const (
 	sparkSSHDDropinDir  = "/etc/ssh/sshd_config.d"
 )
 
-// sparkPairSudoers returns the sudoers drop-in bytes (mode 0440): one
-// NOPASSWD line naming both helpers for user (the oracle expands $USER).
-func sparkPairSudoers(user string) []byte {
-	return []byte(user + " ALL=(root) NOPASSWD: " + sparkHelperPath + ", " + sparkMTUHelperPath + "\n")
+// Scope passwordless access to the actual caller and the privileged argument
+// forms. The subcommands also validate the values before changing any state.
+func sparkPairSudoers(uid int) []byte {
+	const mtuArgs = `^` + mtuCommand + ` (version( direct)?|(begin|restore|commit) [a-f0-9-]+|apply [a-f0-9-]+ [0-9]+( persist)?)$`
+	return fmt.Appendf(nil, "#%d ALL=(root) NOPASSWD: %s %s, %s %s --ownership, %s %s\n",
+		uid, installedDGXPath, netResetCommand, installedDGXPath, netResetCommand, installedDGXPath, mtuArgs)
 }
 
 // sshdDropinContent returns the managed sshd drop-in bytes: key-only auth.
@@ -438,7 +438,8 @@ func printDockerRotation(w *printer, merged []byte) {
 	w.Printf("  %s: rotation remains managed by this driver; logging options preserved.\n", driver)
 }
 
-// HardenSudo implements harden-sudo: install the scoped NOPASSWD helpers.
+// HardenSudo installs DGX at its canonical path and enables passwordless sudo
+// for its network reset and MTU subcommands. It returns the CLI exit status.
 func HardenSudo(stdout, stderr io.Writer) int {
 	return hardenSudo(realRunner{}, stdout, stderr)
 }
@@ -460,51 +461,73 @@ func hardenSudo(r runner, stdout, stderr io.Writer) int {
 	}
 	w := &printer{w: stdout}
 	w.Printf("Installing scoped NOPASSWD rules...\n")
-	// Snapshot all three reserved paths BEFORE any write (oracle order).
-	for _, p := range []string{sparkHelperPath, sparkMTUHelperPath, sparkSudoersPath} {
-		if _, err := snapshotAndJournal(r, tr, p, true); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-	}
-	user := os.Getenv("USER")
+	uid := os.Getuid()
 	self, err := os.Executable()
 	if err != nil {
 		return requireFail(stderr, err.Error())
 	}
-	binary, err := os.ReadFile(self)
+	present, err := installedDGX(r)
 	if err != nil {
 		return requireFail(stderr, err.Error())
 	}
-	for _, path := range []string{sparkHelperPath, sparkMTUHelperPath} {
-		info, err := r.statPath(path, true)
-		if err != nil || (info.kind != "absent" && info.kind != "file") {
-			return requireFail(stderr, fmt.Sprintf("commands: harden-sudo: unsafe helper path %s: %v", path, err))
-		}
-		if err := r.writeTarget(path, binary, 0o755, true); err != nil {
+	if !present {
+		if err := checkDGXInstallDirectory(r); err != nil {
 			return requireFail(stderr, err.Error())
 		}
-		if _, _, code, err := r.localRun("sudo", []string{"chown", "root:root", path}, nil, nil); err != nil || code != 0 {
-			return requireFail(stderr, "commands: harden-sudo: chown "+path)
-		}
 	}
-	if err := r.writeTarget(sparkSudoersPath, sparkPairSudoers(user), 0o440, true); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
-		return 1
+	info, err := r.statPath(sparkSudoersPath, true)
+	if err != nil {
+		return requireFail(stderr, err.Error())
 	}
-	if _, _, code, err := r.localRun("sudo", []string{"chown", "root:root", sparkSudoersPath}, nil, nil); err != nil || code != 0 {
-		_, _ = fmt.Fprintln(stderr, "commands: harden-sudo: chown sudoers")
-		return 1
+	if info.kind != "absent" && info.kind != "file" {
+		return requireFail(stderr, "unsafe sudoers path "+sparkSudoersPath)
 	}
-	if _, serr, code, err := r.localRun("sudo", []string{"visudo", "-cf", sparkSudoersPath}, nil, nil); err != nil || code != 0 {
-		_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", sparkSudoersPath}, nil, nil)
+	policy := sparkPairSudoers(uid)
+	stagedPolicy := filepath.Join(tr.RunDir, "sudoers-dgx")
+	if err := atomic.Publish(stagedPolicy, policy, ""); err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	// Verify the policy before publishing it, since invalid sudoers could
+	// prevent the same process from invoking sudo to recover.
+	if _, serr, code, err := r.localRun("sudo", []string{"visudo", "-cf", stagedPolicy}, nil, nil); err != nil || code != 0 {
 		if serr != "" {
 			_, _ = fmt.Fprint(stderr, serr)
 		}
-		return requireFail(stderr, "sudoers validation failed; removing the invalid drop-in and attempting recovery.")
+		return requireFail(stderr, "sudoers validation failed")
+	}
+	install := !present || self != installedDGXPath
+	var binary []byte
+	if install {
+		binary, err = os.ReadFile(self)
+		if err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		if present {
+			current, err := r.readPath(installedDGXPath, true)
+			if err != nil {
+				return requireFail(stderr, err.Error())
+			}
+			install = !bytes.Equal(current, binary)
+		}
+	}
+	if install {
+		if _, err := snapshotAndJournal(r, tr, installedDGXPath, true); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+	}
+	if _, err := snapshotAndJournal(r, tr, sparkSudoersPath, true); err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	if install {
+		if err := r.writeTarget(installedDGXPath, binary, 0o755, true); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+	}
+	if err := r.writeTarget(sparkSudoersPath, policy, 0o440, true); err != nil {
+		return requireFail(stderr, err.Error())
 	}
 	w.Printf("  sudoers drop-in validated (%s)\n", sparkSudoersPath)
-	w.Printf("  passwordless helpers for %s: dgx-net-reset, dgx-apply-mtu.\n", user)
+	w.Printf("  Passwordless network reset and MTU commands for UID %d via %s.\n", uid, installedDGXPath)
 	return 0
 }
 
@@ -1718,14 +1741,12 @@ func removeManagedBlock(text string) string {
 	return strings.Join(out, "")
 }
 
-// purgeAccess removes the privileged helpers and revokes the shared key.
+// purgeAccess revokes the passwordless DGX policy and the shared key.
 // It runs after the config phase (management access is the last thing
 // revoked).
 func purgeAccess(r runner, stdout, stderr io.Writer) int {
-	// rollback_local is invoked first by the oracle; its netplan/hosts
-	// rollback is out of scope for this slice (see the header gap list).
-	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", sparkHelperPath, sparkMTUHelperPath, sparkSudoersPath}, nil, nil); err != nil || code != 0 {
-		_, _ = fmt.Fprintln(stderr, "commands: purge: remove helpers")
+	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", sparkSudoersPath}, nil, nil); err != nil || code != 0 {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: remove passwordless sudo policy")
 		return 1
 	}
 	// Strip only the managed hosts block.
@@ -2064,7 +2085,7 @@ func runInnerCommand(inner []string, tr *tx.Tx, stdin io.Reader, stdout, stderr 
 				return requireFail(stderr, err.Error())
 			}
 		}
-		return runScopedPeerTool(stdout, stderr, "sudo", append([]string{"-n", sparkMTUHelperPath}, inner[1:]...))
+		return runScopedPeerTool(stdout, stderr, "sudo", mtuSudoArgs(inner[1:]...))
 	case "state_set":
 		rest := inner[1:]
 		if len(rest) == 0 || len(rest)%2 != 0 {

@@ -121,7 +121,7 @@ func TestBenchEndpointStopsListenerWhenCoordinatorDisconnects(t *testing.T) {
 func fakeBenchRunner() *fakeRunner {
 	f := &fakeRunner{
 		look:  map[string]bool{"iperf3": true, "timeout": true},
-		files: map[string]bool{"/usr/local/sbin/dgx-apply-mtu": true},
+		files: map[string]bool{installedDGXPath: true},
 	}
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
 		// Version probe for the MTU helper expects "2" or "3" on stdout.
