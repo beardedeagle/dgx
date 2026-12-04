@@ -102,7 +102,7 @@ func TestFioRate(t *testing.T) {
 	}
 }
 
-func TestCoordinatorRouteFromContext(t *testing.T) {
+func TestCoordinatorRouteIgnoresShellContext(t *testing.T) {
 	runDir := t.TempDir()
 	ctx := `declare -g RUN_ID="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 declare -g RUN_COORDINATOR="192.168.44.10"
@@ -112,8 +112,8 @@ declare -g RUN_COORD_LOG_DIR="/home/u/.spark-pair-logs"
 		t.Fatal(err)
 	}
 	coord, logDir := coordinatorRoute(runDir)
-	if coord != "192.168.44.10" || logDir != "/home/u/.spark-pair-logs" {
-		t.Errorf("route = (%q, %q), want context values", coord, logDir)
+	if coord != "" || logDir != "" {
+		t.Errorf("route = (%q, %q), want no Go coordinator record", coord, logDir)
 	}
 }
 

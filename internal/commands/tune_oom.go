@@ -150,23 +150,13 @@ func tuneOOM(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	// daemon-reload/enable/restart under sudo; stdout discarded.
 	for _, step := range plan.Execs[:3] {
-		_, serr, code, err := r.localRun("sudo", append([]string{step.Command}, step.Args...), step.Env, nil)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		if code != 0 {
-			if serr != "" {
-				_, _ = fmt.Fprint(stderr, serr)
-			}
+		if err := systemdChange(r, step.Args...); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
 			return 1
 		}
 	}
-	// is-active verify (unprivileged, as in the oracle's systemctl check).
-	verify := plan.Execs[3]
-	if _, _, code, err := r.localRun(verify.Command, verify.Args, verify.Env, nil); err != nil || code != 0 {
+	if !serviceRunning(r, "earlyoom") {
 		return requireFail(stderr, "earlyoom failed to start.")
 	}
 	// Post-check: systemd-oomd must be disabled and inactive (oracle order:
@@ -178,71 +168,38 @@ func tuneOOM(r runner, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// syscallEnabled queries one unit's is-enabled verdict the oracle way
-// (unprivileged systemctl, output kept on non-zero exit).
-func syscallEnabled(r runner, unit string) (string, error) {
-	out, _, _, err := r.localRun("systemctl", []string{"is-enabled", unit}, nil, nil)
-	if err != nil {
-		return "", fmt.Errorf("commands: tune-oom: is-enabled %s: %w", unit, err)
-	}
-	enabled := strings.TrimSpace(out)
-	if enabled == "" {
-		return "", fmt.Errorf("commands: tune-oom: is-enabled %s: no output", unit)
-	}
-	return enabled, nil
-}
-
-// stopSystemdOOMD runs the oracle's forward stop/disable loop: socket then
-// service, skipping not-found units and always stopping; a non-masked unit
-// is also disabled and disabled --runtime.
+// stopSystemdOOMD stops the socket before the service and disables both
+// runtime and persistent activation. Existing masks are preserved.
 func stopSystemdOOMD(r runner) error {
 	for _, unit := range []string{"systemd-oomd.socket", "systemd-oomd.service"} {
-		enabled, err := syscallEnabled(r, unit)
+		enabled, _, err := queryUnitVerdicts(r, unit)
 		if err != nil {
 			return err
 		}
 		if enabled == "not-found" {
 			continue
 		}
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "stop", unit}, nil, nil); err != nil || code != 0 {
-			if serr != "" {
-				return fmt.Errorf("commands: tune-oom: stop %s: %s", unit, strings.TrimRight(serr, "\n"))
-			}
-			return fmt.Errorf("commands: tune-oom: stop %s: exit %d", unit, code)
+		if err := systemdChange(r, "stop", unit); err != nil {
+			return err
 		}
 		if strings.HasPrefix(enabled, "masked") {
 			continue
 		}
 		for _, args := range [][]string{{"disable", unit}, {"disable", "--runtime", unit}} {
-			if _, serr, code, err := r.localRun("sudo", append([]string{"systemctl"}, args...), nil, nil); err != nil || code != 0 {
-				if serr != "" {
-					return fmt.Errorf("commands: tune-oom: %s %s: %s", args[0], unit, strings.TrimRight(serr, "\n"))
-				}
-				return fmt.Errorf("commands: tune-oom: %s %s: exit %d", args[0], unit, code)
+			if err := systemdChange(r, args...); err != nil {
+				return err
 			}
 		}
 	}
 	return nil
 }
 
-// verifySystemdOOMD enforces the oracle's post-check: neither unit may be
-// enablement-active or activity-active when the command succeeds. It returns
-// 0 on success and 1 after reporting the failure on stderr.
+// verifySystemdOOMD requires each unit to be disabled and inactive.
 func verifySystemdOOMD(r runner, stderr io.Writer) int {
 	for _, unit := range []string{"systemd-oomd.service", "systemd-oomd.socket"} {
-		enabled, err := syscallEnabled(r, unit)
+		enabled, active, err := queryUnitVerdicts(r, unit)
 		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		out, _, _, err := r.localRun("systemctl", []string{"is-active", unit}, nil, nil)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, fmt.Errorf("commands: tune-oom: is-active %s: %w", unit, err).Error())
-			return 1
-		}
-		active := strings.TrimSpace(out)
-		if active == "" {
-			_, _ = fmt.Fprintln(stderr, fmt.Errorf("commands: tune-oom: is-active %s: no output", unit).Error())
+			_, _ = fmt.Fprintln(stderr, err)
 			return 1
 		}
 		if strings.HasPrefix(enabled, "enabled") || (active != "inactive" && active != "unknown") {

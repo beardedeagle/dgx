@@ -53,8 +53,8 @@ func TestAuthMethodsInteractivePrompts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("authMethodsFor: %v", err)
 	}
-	if len(methods) != 1 {
-		t.Fatalf("methods = %d, want 1 (keyboard-interactive)", len(methods))
+	if len(methods) != 2 {
+		t.Fatalf("methods = %d, want keyboard-interactive and password", len(methods))
 	}
 }
 

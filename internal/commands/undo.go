@@ -1,7 +1,7 @@
 package commands
 
 import (
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -9,41 +9,49 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/beardedeagle/dgx/internal/nccl"
 	"github.com/beardedeagle/dgx/internal/tune"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
-// Recorded undo steps: bare shell-function inverses written by the journal
-// (restore_service, restore_governor, remove_docker_membership, state_set,
-// nccl_clean_move, serving_restore, nccl_discard_stage, roce_ipv4_set,
-// policy_state, mtu_rollback, rollback_peer) are replayed by Rollback as
-// self-executions of this _undo dispatcher, so every journal entry is
-// runnable by the Go binary on its own. tx.runInverse performs that
-// translation at replay time, which also makes oracle-written journals
-// playable. Undo steps run under the parent's mutation lock; like
-// _restore-snapshot they never arm or take the lock themselves.
-
-// Undo implements _undo: the recorded-undo dispatcher Rollback replays.
-// The first argument names the undo step; the rest are its saved inputs.
-//
-// Args: args start with the function name (restore_service,
-// restore_governor, remove_docker_membership, state_set, nccl_clean_move,
-// serving_restore, nccl_discard_stage, roce_ipv4_set, policy_state,
-// mtu_rollback, rollback_peer); stdout/stderr receive output.
-//
-// Returns: 0 when the undo step completed; 1 otherwise.
+// Undo dispatches a recorded operation and its literal arguments. The
+// caller holds the transaction lock while the operation runs.
 func Undo(args []string, stdout, stderr io.Writer) int {
 	if len(args) == 0 {
-		return requireFail(stderr, "usage: undo <function> [args...]")
+		return requireFail(stderr, "usage: undo <operation> [args...]")
 	}
-	fn := args[0]
+	operation := args[0]
 	rest := args[1:]
-	switch fn {
+	switch operation {
+	case "mesh_guard_root":
+		if len(rest) != 2 || rest[0] != "abort" || !tx.ValidRunID(rest[1]) {
+			return requireFail(stderr, "invalid mesh Netplan recovery record")
+		}
+		if err := meshGuardCall(realRunner{}, nil, "abort", rest[1]); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
+	case "mesh_stop_unit":
+		if len(rest) != 1 {
+			return requireFail(stderr, "invalid mesh probe service record")
+		}
+		if err := stopMeshUnit(realRunner{}, rest[0]); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
+	case "mesh_restore_probe_port":
+		if len(rest) != 2 || !tx.ValidRunID(rest[1]) {
+			return requireFail(stderr, "invalid mesh probe port record")
+		}
+		if err := restoreMeshProbePort(realRunner{}, rest[0], rest[1]); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
 	case "restore_service":
 		if len(rest) != 3 {
 			return requireFail(stderr, "undo restore_service: want unit, enabled and active")
 		}
-		if err := restoreService(rest[0], rest[1], rest[2], stdout, stderr); err != nil {
+		if err := systemdRestore(realRunner{}, rest[0], rest[1], rest[2]); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
@@ -120,33 +128,123 @@ func Undo(args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		return 0
-	case "mtu_rollback":
-		if len(rest) != 0 {
-			return requireFail(stderr, "undo mtu_rollback: want no arguments")
+	case "restore_mtu":
+		if len(rest) != 2 || (rest[0] != "local" && !isBenchPeer(rest[0])) || !sweepTokenPattern.MatchString(rest[1]) {
+			return requireFail(stderr, "invalid MTU restoration record")
 		}
-		if err := mtuRollback(realRunner{}, stderr); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
+		if err := mtuControlRestore(realRunner{}, nil, rest[0], rest[1]); err != nil {
+			return requireFail(stderr, err.Error())
 		}
 		return 0
 	case "rollback_peer":
-		if len(rest) != 4 {
-			return requireFail(stderr, "undo rollback_peer: want target, script, control and run id")
+		if len(rest) != 3 {
+			return requireFail(stderr, "undo rollback_peer: want target, executable and run id")
 		}
-		if err := rollbackPeer(rest[0], rest[3], stderr); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
+		if err := rollbackPeer(rest[0], rest[1], rest[2], stderr); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
+	case "cleanup_peer_stage":
+		if len(rest) != 2 {
+			return requireFail(stderr, "undo cleanup_peer_stage: want target and executable")
+		}
+		if err := cleanupRecordedPeerStage(os.Getenv("RUN_DIR"), rest[0], rest[1], stderr); err != nil {
+			return requireFail(stderr, fmt.Sprintf("peer cleanup on %s: %v", rest[0], err))
+		}
+		return 0
+	case "apply_netplan":
+		if len(rest) != 0 {
+			return requireFail(stderr, "invalid Netplan recovery record")
+		}
+		if err := applyNetplan(realRunner{}); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
+	case "reload_ssh":
+		if len(rest) != 0 {
+			return requireFail(stderr, "invalid SSH reload record")
+		}
+		if err := reloadSSHD(realRunner{}); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
+	case "remount_root":
+		if len(rest) != 1 {
+			return requireFail(stderr, "invalid root remount record")
+		}
+		if _, err := tune.RemountInverseOptions(rest[0]); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return undoSudo(stderr, "mount", "-o", "remount,"+rest[0], "/")
+	case "restore_sysctls":
+		values := make([]tune.LiveValue, 0, len(rest))
+		for _, assignment := range rest {
+			key, value, ok := strings.Cut(assignment, "=")
+			if !ok {
+				return requireFail(stderr, "invalid sysctl restoration record")
+			}
+			values = append(values, tune.LiveValue{Key: key, Value: value})
+		}
+		validated, err := tune.LiveSysctlArgs(values)
+		if err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		for _, assignment := range validated {
+			if code := undoSudo(stderr, "sysctl", "-w", assignment); code != 0 {
+				return code
+			}
+		}
+		return 0
+	case "restore_gpu":
+		if len(rest) != 2 {
+			return requireFail(stderr, "invalid GPU restoration record")
+		}
+		argv, err := tune.GPUDeviceRestoreArgs(rest[0], rest[1])
+		if err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return undoSudo(stderr, append([]string{"nvidia-smi"}, argv...)...)
+	case "disable_tune_unit":
+		if len(rest) != 1 || (rest[0] != "spark-gpu-persistence.service" && rest[0] != "spark-cpu-performance.service") {
+			return requireFail(stderr, "invalid managed unit disable record")
+		}
+		if err := systemdChange(realRunner{}, "disable", "--now", rest[0]); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
+	case "remove_baseline":
+		if len(rest) != 2 || !validBaselineCleanup(rest[0], rest[1]) {
+			return requireFail(stderr, "invalid baseline removal record")
+		}
+		logDir := tx.LogDirFor(os.Getenv("HOME"))
+		for _, name := range rest {
+			if err := os.RemoveAll(filepath.Join(logDir, name)); err != nil {
+				return requireFail(stderr, err.Error())
+			}
 		}
 		return 0
 	default:
-		return requireFail(stderr, fmt.Sprintf("undo %s: unknown undo step", fn))
+		return requireFail(stderr, fmt.Sprintf("undo %s: unknown undo step", operation))
 	}
 }
 
-// restoreService replays the oracle's restore_service via runner argv.
-func restoreService(unit, enabled, active string, stdout, stderr io.Writer) error {
-	r := realRunner{}
-	return systemdRestore(r, unit, enabled, active, stdout, stderr)
+func undoSudo(stderr io.Writer, argv ...string) int {
+	_, output, code, err := (realRunner{}).localRun("sudo", argv, nil, nil)
+	if err != nil || code != 0 {
+		return requireFail(stderr, fmt.Sprintf("undo %s: exit %d: %v %s", argv[0], code, err, trimmedErr(output)))
+	}
+	return 0
+}
+
+func validBaselineCleanup(staged, published string) bool {
+	if filepath.Base(staged) != staged || !strings.HasPrefix(staged, baselineStagedPrefix) || len(staged) == len(baselineStagedPrefix) {
+		return false
+	}
+	switch published {
+	case "baseline-docker", "baseline-fstab", "baseline-oom", "baseline-swap":
+		return true
+	}
+	return false
 }
 
 // restoreGovernor replays the oracle's restore_governor: validate the
@@ -155,7 +253,7 @@ func restoreService(unit, enabled, active string, stdout, stderr io.Writer) erro
 // node itself; a staged temp plus rename cannot create files under sysfs
 // and runs without sudo, so it can never restore a governor.
 func restoreGovernor(path, prev string) error {
-	if _, err := tune.GovernorRestoreInverse(path, prev); err != nil {
+	if err := tune.ValidateGovernorState(path, prev); err != nil {
 		return err
 	}
 	r := realRunner{}
@@ -209,7 +307,8 @@ func ncclDiscardStage(id string) error {
 	if err != nil {
 		return fmt.Errorf("commands: nccl discard %s: %w", ownerPath, err)
 	}
-	if strings.TrimSuffix(string(raw), "\n") != "spark-pair-nccl-v1 "+id {
+	owner := strings.TrimSuffix(string(raw), "\n")
+	if owner != nccl.BuildOwnerPrefix+id {
 		return fmt.Errorf("commands: nccl discard %s: owner mismatch", dir)
 	}
 	if err := os.RemoveAll(dir); err != nil {
@@ -285,183 +384,156 @@ func policyStateRestore(r runner, policy, file string, stdout, stderr io.Writer)
 		}
 		return nil
 	}
+	prior := make([]servicePreimage, 0, len(lines))
 	for _, line := range lines {
 		fields := strings.Fields(line)
-		if len(fields) != 3 {
-			return fmt.Errorf("commands: policy restore: bad row %q", line)
-		}
-		if err := systemdRestore(r, fields[0], fields[1], fields[2], stdout, stderr); err != nil {
-			return err
+		prior = append(prior, servicePreimage{fields[0], fields[1], fields[2]})
+	}
+
+	// The OOM service can depend on its socket. Restore the enablement
+	// of every unit before starting either, then reapply the masks.
+	var result error
+	prepared := make([]bool, len(prior))
+	for i, unit := range prior {
+		err := unit.prepare(r, true)
+		result = errors.Join(result, err)
+		prepared[i] = err == nil
+	}
+	for i, unit := range prior {
+		if prepared[i] {
+			result = errors.Join(result, unit.restoreActivity(r))
 		}
 	}
-	return nil
+	for _, unit := range prior {
+		result = errors.Join(result, unit.restoreMask(r))
+	}
+	for _, unit := range prior {
+		result = errors.Join(result, unit.verify(r))
+	}
+	return result
 }
 
-// mtuRollback replays the oracle's mtu_rollback: restore the helper on
-// every MTU node recorded in the run context.
-func mtuRollback(r runner, stderr io.Writer) error {
-	runID := os.Getenv("SPARK_RUN_ID")
-	if runID == "" {
-		runID = os.Getenv("RUN_ID")
-	}
-	if !tx.ValidRunID(runID) {
-		return fmt.Errorf("commands: mtu rollback: bad run id %q", runID)
-	}
-	logDir := tx.LogDirFor(os.Getenv("HOME"))
-	runDir := filepath.Join(logDir, "run-"+runID)
-	raw, err := os.ReadFile(filepath.Join(runDir, "context"))
-	if err != nil {
-		return fmt.Errorf("commands: mtu rollback: read context: %w", err)
-	}
-	token := ""
-	var nodes []string
-	for _, line := range strings.Split(string(raw), "\n") {
-		if idx := strings.Index(line, "MTU_TOKEN="); idx >= 0 {
-			if v, err := unquoteContextValue(strings.TrimSpace(line[idx+len("MTU_TOKEN="):])); err == nil {
-				token = v
-			}
-		}
-		if idx := strings.Index(line, "MTU_NODES="); idx >= 0 {
-			// Extract quoted values in order.
-			rest := line[idx+len("MTU_NODES="):]
-			nodes = append(nodes, extractQuoted(rest)...)
-		}
-	}
-	if token == "" || len(nodes) == 0 {
-		return fmt.Errorf("commands: mtu rollback: missing token or nodes")
-	}
-	failed := false
-	for _, node := range nodes {
-		if err := mtuControlRestore(r, nil, node, token); err != nil {
-			_, _ = fmt.Fprintf(stderr, "MTU recovery pending on %s.\n", node)
-			failed = true
-		}
-	}
-	if failed {
-		return fmt.Errorf("commands: mtu rollback: one or more nodes failed")
-	}
-	return nil
-}
-
-// extractQuoted returns every single/double-quoted token in order.
-func extractQuoted(s string) []string {
-	var out []string
-	var b strings.Builder
-	inSingle, inDouble := false, false
-	esc := false
-	for _, r := range s {
-		switch {
-		case esc:
-			b.WriteRune(r)
-			esc = false
-		case r == '\\' && (inSingle || inDouble):
-			esc = true
-		case r == '\'' && !inDouble:
-			if inSingle {
-				out = append(out, b.String())
-				b.Reset()
-			}
-			inSingle = !inSingle
-		case r == '"' && !inSingle:
-			if inDouble {
-				out = append(out, b.String())
-				b.Reset()
-			}
-			inDouble = !inDouble
-		case inSingle || inDouble:
-			b.WriteRune(r)
-		}
-	}
-	return out
-}
-
-// rollbackPeer replays the oracle's rollback_peer for one peer: stage the
-// current binary and run its coordinator recovery.
-func rollbackPeer(target, runID string, stderr io.Writer) error {
-	if target == "" || !tx.ValidRunID(runID) {
-		return fmt.Errorf("commands: rollback peer: bad target or run id")
-	}
-	dgxPath, _, err := stagePeerBinary(target)
-	if err != nil {
-		return err
+// rollbackPeer asks the staged peer executable to recover its own run.
+func rollbackPeer(target, dgxPath, runID string, stderr io.Writer) error {
+	if target == "" || !tx.ValidRunID(runID) || !validPeerBinaryPath(dgxPath) {
+		return fmt.Errorf("commands: rollback peer: invalid target, executable or run id")
 	}
 	remote := shellJoinWords([]string{dgxPath, "recover", runID, "--coordinator"})
-	code, err := sshPeerTTY(target, true, remote, nil, io.Discard, stderr)
+	code, err := sshPeerRecovery(target, true, remote, stderr)
 	if err != nil || code != 0 {
 		return fmt.Errorf("commands: rollback peer %s (exit %d): %v", target, code, err)
 	}
 	return nil
 }
 
-// systemdRestore mirrors restore_service's not-found and enablement arms.
-func systemdRestore(r runner, unit, enabled, active string, stdout, stderr io.Writer) error {
+// systemdRestore restores recorded enablement and activity before removal
+// of any unit file created by the transaction.
+func systemdRestore(r runner, unit, enabled, active string) error {
+	if err := tune.ValidateServiceState(unit, enabled, active); err != nil {
+		return err
+	}
+	prior := servicePreimage{unit, enabled, active}
 	if enabled == "not-found" {
-		current, _, code, err := r.localRun("systemctl", []string{"is-active", unit}, nil, nil)
-		if err == nil && code == 0 && strings.TrimSpace(current) == "active" {
-			if _, _, code, err := r.localRun("sudo", []string{"systemctl", "stop", unit}, nil, nil); err != nil || code != 0 {
-				return fmt.Errorf("commands: restore %s: stop (exit %d): %w", unit, code, err)
+		if err := prior.restoreActivity(r); err != nil {
+			return err
+		}
+		return prior.prepare(r, false)
+	}
+	if err := prior.prepare(r, active == "active"); err != nil {
+		return err
+	}
+	// A failed start must still leave the original mask in place.
+	activityErr := prior.restoreActivity(r)
+	return errors.Join(activityErr, prior.restoreMask(r))
+}
+
+type servicePreimage struct {
+	unit, enabled, active string
+}
+
+func (s servicePreimage) unitFileArgs(action string, runtime bool) []string {
+	if runtime {
+		return []string{action, "--runtime", s.unit}
+	}
+	return []string{action, s.unit}
+}
+
+func (s servicePreimage) prepare(r runner, clearMask bool) error {
+	var steps [][]string
+	if s.enabled == "not-found" {
+		// A persistent enablement link can hide runtime enablement.
+		// Recheck before disabling the second scope in case the unit disappeared.
+		for _, runtime := range []bool{false, true} {
+			enabled, _, err := queryUnitVerdicts(r, s.unit)
+			if err != nil {
+				return err
+			}
+			if enabled == "not-found" {
+				break
+			}
+			if err := systemdChange(r, s.unitFileArgs("disable", runtime)...); err != nil {
+				return fmt.Errorf("commands: restore %s: %w", s.unit, err)
 			}
 		}
-		if _, _, code, err := r.localRun("sudo", []string{"systemctl", "disable", unit}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: disable (exit %d): %w", unit, code, err)
+		steps = append(steps, []string{"daemon-reload"})
+	} else {
+		steps = append(steps, []string{"daemon-reload"})
+		switch s.enabled {
+		case "enabled", "enabled-runtime":
+			steps = append(steps, []string{"unmask", s.unit})
+			if s.enabled == "enabled-runtime" {
+				steps = append(steps, []string{"disable", s.unit})
+			}
+			steps = append(steps, s.unitFileArgs("enable", s.enabled == "enabled-runtime"))
+		case "disabled", "masked", "masked-runtime":
+			steps = append(steps, []string{"disable", s.unit})
+			if clearMask && strings.HasPrefix(s.enabled, "masked") {
+				steps = append(steps, s.unitFileArgs("unmask", s.enabled == "masked-runtime"))
+			}
 		}
-		if _, _, code, err := r.localRun("sudo", []string{"systemctl", "daemon-reload"}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: daemon-reload (exit %d): %w", unit, code, err)
+	}
+	for _, step := range steps {
+		if err := systemdChange(r, step...); err != nil {
+			return fmt.Errorf("commands: restore %s: %w", s.unit, err)
 		}
+	}
+	return nil
+}
+
+func (s servicePreimage) restoreActivity(r runner) error {
+	if s.enabled == "not-found" {
+		_, active, err := queryUnitVerdicts(r, s.unit)
+		if err != nil || active == "inactive" || active == "unknown" {
+			return err
+		}
+		return systemdChange(r, "stop", s.unit)
+	}
+	if s.active != "active" {
+		return systemdChange(r, "stop", s.unit)
+	}
+	if strings.HasSuffix(s.unit, ".socket") {
+		return systemdChange(r, "start", s.unit)
+	}
+	return systemdChange(r, "restart", s.unit)
+}
+
+func (s servicePreimage) restoreMask(r runner) error {
+	if !strings.HasPrefix(s.enabled, "masked") {
 		return nil
 	}
-	if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "daemon-reload"}, nil, nil); err != nil || code != 0 {
-		return fmt.Errorf("commands: restore %s: daemon-reload (exit %d): %s", unit, code, strings.TrimRight(serr, "\n"))
+	return systemdChange(r, s.unitFileArgs("mask", s.enabled == "masked-runtime")...)
+}
+
+func (s servicePreimage) verify(r runner) error {
+	enabled, active, err := queryUnitVerdicts(r, s.unit)
+	if err != nil {
+		return err
 	}
-	switch enabled {
-	case "enabled":
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "unmask", unit}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: unmask (exit %d): %s", unit, code, strings.TrimRight(serr, "\n"))
-		}
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "enable", unit}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: enable (exit %d): %s", unit, code, strings.TrimRight(serr, "\n"))
-		}
-	case "enabled-runtime":
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "disable", unit}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: disable (exit %d): %s", unit, code, strings.TrimRight(serr, "\n"))
-		}
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "enable", "--runtime", unit}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: enable (exit %d): %s", unit, code, strings.TrimRight(serr, "\n"))
-		}
-	case "disabled", "masked", "masked-runtime":
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "disable", unit}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: disable (exit %d): %s", unit, code, strings.TrimRight(serr, "\n"))
-		}
-	case "static", "indirect", "generated", "transient", "alias":
-	default:
-		return fmt.Errorf("commands: restore %s: Unknown previous enablement %s", unit, enabled)
+	enablementMatches := enabled == s.enabled || s.enabled == "not-found" && enabled == "disabled"
+	activityMatches := active == s.active || s.active != "active" && active == "inactive"
+	if !enablementMatches || !activityMatches {
+		return fmt.Errorf("commands: restore %s: expected %s/%s, got %s/%s", s.unit, s.enabled, s.active, enabled, active)
 	}
-	// Activity arm (no phase arg: the full "all" restore).
-	if active == "active" {
-		if enabled == "masked" || enabled == "masked-runtime" {
-			if _, _, _, err := r.localRun("sudo", []string{"systemctl", "unmask", unit}, nil, nil); err != nil {
-				return fmt.Errorf("commands: restore %s: unmask: %w", unit, err)
-			}
-		}
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "restart", unit}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: restart (exit %d): %s", unit, code, strings.TrimRight(serr, "\n"))
-		}
-	} else {
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "stop", unit}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: stop (exit %d): %s", unit, code, strings.TrimRight(serr, "\n"))
-		}
-	}
-	switch enabled {
-	case "masked":
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "mask", unit}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: mask (exit %d): %s", unit, code, strings.TrimRight(serr, "\n"))
-		}
-	case "masked-runtime":
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "mask", "--runtime", unit}, nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("commands: restore %s: mask (exit %d): %s", unit, code, strings.TrimRight(serr, "\n"))
-		}
-	}
-	_ = stdout
 	return nil
 }
 
@@ -500,40 +572,7 @@ func ncclCleanRestore(key string) error {
 	if _, err := os.Stat(filepath.Join(logDir, "accepted-"+runID)); err == nil {
 		runDir = filepath.Join(logDir, "accepted-"+runID)
 	}
-	var path string
-	switch {
-	case strings.HasPrefix(key, "build/"):
-		id := strings.TrimPrefix(key, "build/")
-		if !validNCCLHex32(id) {
-			return fmt.Errorf("commands: nccl clean restore: bad build key %q", key)
-		}
-		path = filepath.Join(home, ".local", "share", "spark-pair-nccl", "builds", id)
-	case strings.HasPrefix(key, "detail/"):
-		name := strings.TrimPrefix(key, "detail/")
-		if !strings.HasSuffix(name, ".log") {
-			return fmt.Errorf("commands: nccl clean restore: bad detail key %q", key)
-		}
-		path = filepath.Join(home, ".local", "share", "spark-pair-nccl", "details", name)
-	case strings.HasPrefix(key, "log/"):
-		name := strings.TrimPrefix(key, "log/")
-		if !MatchRunLogName(name) {
-			return fmt.Errorf("commands: nccl clean restore: bad log key %q", key)
-		}
-		path = filepath.Join(logDir, name)
-	default:
-		return fmt.Errorf("commands: nccl clean restore: bad key %q", key)
-	}
-	saved := filepath.Join(runDir, "nccl-trash", strings.ReplaceAll(key, "/", "."))
-	if _, err := os.Lstat(saved); err != nil {
-		return nil
-	}
-	if _, err := os.Lstat(path); err == nil {
-		return fmt.Errorf("commands: nccl clean restore: %s already present", path)
-	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return fmt.Errorf("commands: nccl clean restore: %w", err)
-	}
-	return os.Rename(saved, path)
+	return ncclCleanMove("restore", key, home, logDir, &tx.Tx{RunDir: runDir})
 }
 
 func validNCCLHex32(s string) bool {
@@ -548,12 +587,8 @@ func validNCCLHex32(s string) bool {
 	return true
 }
 
-// servingRestoreUndo replays serving_restore from the run's persisted
-// retained state (<RunDir>/serving-retained.json, written by
-// servingRetain). The run is identified by SPARK_RUN_ID and its directory
-// is resolved without taking the mutation lock: this child runs under the
-// parent recover's lock, exactly like _restore-snapshot, so a second
-// acquire would fail with "another mutating invocation".
+// Under the parent recovery lock, accepting or arming a second
+// transaction would fail and would interfere with the recorded decision.
 func servingRestoreUndo(stdout, stderr io.Writer) int {
 	runID := os.Getenv("SPARK_RUN_ID")
 	if runID == "" {
@@ -564,38 +599,25 @@ func servingRestoreUndo(stdout, stderr io.Writer) int {
 		return 1
 	}
 	logDir := tx.LogDirFor(os.Getenv("HOME"))
-	runDir := filepath.Join(logDir, "run-"+runID)
-	if _, err := os.Stat(filepath.Join(logDir, "accepted-"+runID)); err == nil {
-		runDir = filepath.Join(logDir, "accepted-"+runID)
+	decision, _, err := tx.DecisionRecord(logDir, runID)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
 	}
-	raw, err := os.ReadFile(filepath.Join(runDir, "serving-retained.json"))
+	if decision == tx.DecisionAccepted {
+		return 0
+	}
+	ret, err := loadRetainedServingState(filepath.Join(logDir, "run-"+runID))
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "commands: serving restore: read retained state: %v\n", err)
 		return 1
 	}
-	var saved struct {
-		Service string            `json:"service"`
-		TXID    string            `json:"txid"`
-		Hosts   []string          `json:"hosts"`
-		Old     map[string]string `json:"old"`
-		Running map[string]string `json:"running"`
-	}
-	if err := json.Unmarshal(raw, &saved); err != nil {
-		_, _ = fmt.Fprintf(stderr, "commands: serving restore: parse retained state: %v\n", err)
+	if ret == nil {
+		_, _ = fmt.Fprintln(stderr, "commands: serving restore: missing retained state")
 		return 1
 	}
-	ret := &retainedState{
-		service: saved.Service,
-		txID:    saved.TXID,
-		hosts:   saved.Hosts,
-		old:     saved.Old,
-		running: saved.Running,
-		fresh:   map[string]string{},
-	}
-	h := resolveServeHost()
-	env := resolveServeEnv()
-	if err := replayServingRestore(realRunner{}, h, env, ret, stderr); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
+	if err := replayServingRestore(realRunner{}, resolveServeHost(), resolveServeEnv(), ret, stderr); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	_ = stdout
@@ -608,69 +630,79 @@ func replayServingRestore(r runner, h serveHost, env serveEnv, ret *retainedStat
 	if ret == nil {
 		return nil
 	}
+	failed := false
 	for _, entry := range ret.hosts {
 		host, svc := parseRetainEntry(entry, ret.service)
-		target := ""
-		if host != "local" {
-			target = transferTarget(h, host)
-		}
+		target := retainedServingTarget(h, host)
 		id, err := servingID(r, env, host, target, svc)
 		if err != nil {
-			return fmt.Errorf("Container recovery pending: could not stop every replacement; originals retained.") //nolint:staticcheck // verbatim oracle diagnostic
+			failed = true
+			continue
 		}
 		if id == "" || id == ret.old[entry] {
 			continue
 		}
-		if servingOwned(r, env, host, target, id, svc, ret.txID) == nil {
-			if _, _, code, err := servingDocker(r, env, target, host, "rm", "-f", id); err != nil || code != 0 {
-				return fmt.Errorf("Container recovery pending: could not stop every replacement; originals retained.") //nolint:staticcheck // verbatim oracle diagnostic
-			}
+		if err := servingOwned(r, env, host, target, id, svc, ret.txID); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			failed = true
+			continue
 		}
+		if err := removeServingContainer(r, env, target, host, svc, id, true); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			failed = true
+		}
+	}
+	if failed {
+		return fmt.Errorf("Container recovery pending: could not stop every replacement; originals retained.") //nolint:staticcheck // verbatim oracle diagnostic
 	}
 	for _, entry := range ret.hosts {
 		host, svc := parseRetainEntry(entry, ret.service)
-		target := ""
-		if host != "local" {
-			target = transferTarget(h, host)
-		}
+		target := retainedServingTarget(h, host)
 		old := ret.old[entry]
 		if old == "" {
 			continue
 		}
+		if err := servingOwned(r, env, host, target, old, svc, ""); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			failed = true
+			continue
+		}
 		name, _, code, err := servingDocker(r, env, target, host, "inspect", "-f", "{{.Name}}", old)
 		if err != nil || code != 0 {
-			return fmt.Errorf("Container recovery pending: original names could not all be restored.") //nolint:staticcheck // verbatim oracle diagnostic
+			failed = true
+			continue
 		}
 		switch strings.TrimSpace(name) {
 		case "/spark-" + svc:
 		case "/spark-" + svc + ".previous-" + ret.txID:
 			if _, _, code, err := servingDocker(r, env, target, host, "rename", old, "spark-"+svc); err != nil || code != 0 {
-				return fmt.Errorf("Container recovery pending: original names could not all be restored.") //nolint:staticcheck // verbatim oracle diagnostic
+				failed = true
 			}
 		default:
 			_, _ = fmt.Fprintf(stderr, "Original identity/name changed on %s: %s (%s)\n", host, old, strings.TrimSpace(name))
+			failed = true
 		}
 	}
+	if failed {
+		return fmt.Errorf("Container recovery pending: original names could not all be restored.") //nolint:staticcheck // verbatim oracle diagnostic
+	}
 	for _, entry := range ret.hosts {
-		host, svc := parseRetainEntry(entry, ret.service)
-		target := ""
-		if host != "local" {
-			target = transferTarget(h, host)
-		}
+		host, _ := parseRetainEntry(entry, ret.service)
+		target := retainedServingTarget(h, host)
 		old := ret.old[entry]
 		if old == "" {
 			continue
 		}
-		_ = svc
+		action := "stop"
 		if ret.running[entry] == "true" {
-			if _, _, code, err := servingDocker(r, env, target, host, "start", old); err != nil || code != 0 {
-				return fmt.Errorf("Container recovery pending: originals could not be restored.") //nolint:staticcheck // verbatim oracle diagnostic
-			}
-		} else {
-			if _, _, code, err := servingDocker(r, env, target, host, "stop", old); err != nil || code != 0 {
-				return fmt.Errorf("Container recovery pending: originals could not be restored.") //nolint:staticcheck // verbatim oracle diagnostic
-			}
+			action = "start"
 		}
+		if _, _, code, err := servingDocker(r, env, target, host, action, old); err != nil || code != 0 {
+			failed = true
+		}
+	}
+	if failed {
+		return fmt.Errorf("Container recovery pending: check the logged original IDs and running states.") //nolint:staticcheck // verbatim oracle diagnostic
 	}
 	return nil
 }

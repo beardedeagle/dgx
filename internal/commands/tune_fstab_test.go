@@ -11,7 +11,6 @@ import (
 )
 
 const fstabPath = "/etc/fstab"
-const fstabBackupPath = "/etc/fstab.spark-bak"
 
 // runTuneFstab runs tuneFstab against a fresh HOME, releasing the held
 // transaction after (dispatch owns it in production).
@@ -79,23 +78,19 @@ func TestTuneFstabHappyRewriteRemount(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code = %d stderr %q", code, serr)
 	}
-	wantOut := "Updated fstab; backup at " + fstabBackupPath + ".\n" +
+	wantOut := "Updated fstab; backup at " + filepath.Join(os.Getenv("HOME"), ".spark-pair-logs", "baseline-fstab") + ".\n" +
 		"noatime set on / in fstab and the live mount.\n" +
 		"Access-time updates are disabled. Existing discard and fstrim settings are unchanged.\n"
 	if out != wantOut {
 		t.Errorf("stdout = %q, want %q", out, wantOut)
 	}
-	if len(f.writes) != 3 {
-		t.Fatalf("writes = %d, want 3 (backup, staged, fstab)", len(f.writes))
+	if len(f.writes) != 2 || f.writes[0].Path == fstabPath ||
+		f.writes[1].Path != fstabPath || string(f.writes[1].Content) != fstabAlreadyNoatime {
+		t.Fatalf("writes = %v, want staged validation then rewritten fstab", f.writes)
 	}
-	if f.writes[0].Path != fstabBackupPath {
-		t.Errorf("write[0].Path = %q, want backup first (oracle order)", f.writes[0].Path)
-	}
-	if f.writes[1].Path == fstabBackupPath || f.writes[1].Path == fstabPath {
-		t.Errorf("write[1].Path = %q, want self-provisioned staged temp", f.writes[1].Path)
-	}
-	if f.writes[2].Path != fstabPath || string(f.writes[2].Content) != "UUID=1111-2222 / ext4 defaults,noatime 0 1\n" {
-		t.Errorf("write[2] = %q %q, want rewritten fstab last", f.writes[2].Path, f.writes[2].Content)
+	original, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".spark-pair-logs", "baseline-fstab", "before"))
+	if err != nil || string(original) != fstabNeedsRewrite {
+		t.Fatalf("fstab baseline = %q: %v", original, err)
 	}
 	// Remount with live options + noatime, once.
 	mounts := 0
@@ -116,14 +111,10 @@ func TestTuneFstabHappyRewriteRemount(t *testing.T) {
 		t.Fatalf("read journal: %v", err)
 	}
 	journal := string(raw)
-	iRemount := strings.Index(journal, "remount,rw,relatime")
-	iFstab := strings.Index(journal, "_restore-snapshot")
-	iBackup := strings.Index(journal, fstabBackupPath)
+	iRemount := strings.Index(journal, "rw,relatime")
+	iFstab := strings.Index(journal, "restore_snapshot")
 	if iRemount < 0 || iFstab < 0 || iRemount > iFstab {
 		t.Errorf("journal order = %q, want remount inverse then fstab restore", journal)
-	}
-	if iBackup < iFstab {
-		t.Errorf("journal = %q, want fstab restore before backup restore", journal)
 	}
 }
 
@@ -157,10 +148,10 @@ func TestTuneFstabNoOp(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read journal: %v", err)
 	}
-	if !strings.Contains(string(raw), "_restore-snapshot") || !strings.Contains(string(raw), fstabPath) {
+	if !strings.Contains(string(raw), "restore_snapshot") || !strings.Contains(string(raw), tx.SnapshotName(fstabPath)) {
 		t.Errorf("journal = %q, want fstab restore inverse on NoOp", raw)
 	}
-	if strings.Contains(string(raw), "mount -o") {
+	if strings.Contains(string(raw), "remount_root") {
 		t.Errorf("journal = %q, want no remount inverse when live already has noatime", raw)
 	}
 }
@@ -256,10 +247,9 @@ func TestTuneFstabStagedVerifyFailure(t *testing.T) {
 	if !strings.Contains(serr, "edited fstab failed 'findmnt --verify'; configuration not applied.") {
 		t.Errorf("stderr = %q, want staged-verify die text", serr)
 	}
-	// The backup was already written (oracle order), the fstab itself was
-	// never published (the staged temp write is not the fstab).
-	if len(f.writes) == 0 || f.writes[0].Path != fstabBackupPath {
-		t.Errorf("writes = %+v, want backup first", f.writes)
+	baseline := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs", "baseline-fstab", "before")
+	if data, err := os.ReadFile(baseline); err != nil || string(data) != fstabNeedsRewrite {
+		t.Fatalf("missing fstab baseline after validation failure: %q, %v", data, err)
 	}
 	for _, w := range f.writes {
 		if w.Path == fstabPath {
@@ -304,7 +294,7 @@ func TestTuneFstabSymlink(t *testing.T) {
 		t.Fatalf("read journal: %v", err)
 	}
 	journal := string(raw)
-	if !strings.Contains(journal, fstabPath) || !strings.Contains(journal, real) {
+	if !strings.Contains(journal, tx.SnapshotName(fstabPath)) || !strings.Contains(journal, tx.SnapshotName(real)) {
 		t.Errorf("journal = %q, want link and referent restore inverses", journal)
 	}
 	logDir := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs")

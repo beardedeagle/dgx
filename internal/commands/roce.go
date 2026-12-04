@@ -1,59 +1,17 @@
-// roce-ipv4-only: disable IPv6 on the RoCE fabrics (roce_ipv4_local apply).
-//
-// Flow mirrors roce_ipv4_local apply: require a regular user, confirm the
-// paired head (SPARK_NODE_INDEX=1 in ~/.spark-fabric.env), arm the
-// transaction, validate sudo, select the RoCE devices from the registered
-// fabric addresses (ip -j addr show matched against SPARK_FABRIC_IP*),
-// validate each device (RoCE port, no default route, no shared/slave
-// state, RoCEv2 GIDs present, disable_ipv6 observable), snapshot the policy
-// file, write the policy file when absent, then per device journal the live
-// disable_ipv6 inverse and set 1 with a read-back verify.
-//
-// The multi-host wrapper (cmd_roce_ipv4_only's peer loop over peer_prepare
-// / peer_run, management-fabric target selection) is implemented by the
-// orchestrator below: peers are preflighted with their plan apply, the head
-// applies locally, then each peer applies locally (`-t`). The peer verbs
-// ride the staged-dgx peer transport (peerPrepareReal/peerRunBinary); the
-// remote verbs are the oracle's `_run-command provisional roce_ipv4_plan
-// apply` / `roce_ipv4_local apply` strings, which need the _run-command
-// shell-function delegation to execute on peers (that dispatcher is a
-// separate stub). Until it lands the fan-out fails closed on peers, but the
-// coordinator-side ordering, journaling and local apply match.
-//
-// Divergences from the oracle, deliberate and documented:
-//   - The policy-header check accepts both the oracle header
-//     ("# spark-pair-setup roce-ipv4-only v1") and the port header
-//     ("# dgx roce-ipv4-only v1"), so a host tuned by the oracle keeps
-//     working; the oracle itself rejects any other header. New files are
-//     rendered with the port header by sysctl.RoCEIPv4Conf.
-//   - The journaled live inverse is `sudo sysctl -q -w
-//     net/ipv6/conf/<dev>/disable_ipv6=<value>` instead of the oracle's
-//     roce_ipv4_set shell function call (the function itself does a MAC
-//     re-check before setting; the inverse here sets the observed value
-//     directly).
-//   - The final verify re-reads each device's disable_ipv6 and re-checks
-//     the ip -j addr dump for inet6 addresses, rather than re-running the
-//     full selector.
-//   - No policy-baseline (file_baseline) capture is performed; rollback
-//     relies on the transaction snapshot, like the other tune commands.
-//     Restore for purge/self --rollback is available via RoCEIPv4Restore.
-//
-// Wiring note: the dispatch case "roce-ipv4-only" is bound to
-// RoCEIPv4Only; dispatch accepts on 0 and rolls back on 1, so this function
-// never calls tx.Release.
+// roce-ipv4-only preflights all ranks before journaling and changing
+// the registered RoCE ports. It refuses devices shared with management.
 package commands
 
 import (
-	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 
+	"github.com/beardedeagle/dgx/internal/netlink"
 	"github.com/beardedeagle/dgx/internal/sysctl"
 	"github.com/beardedeagle/dgx/internal/tune"
 	"github.com/beardedeagle/dgx/internal/tx"
@@ -120,95 +78,31 @@ var (
 	roceHeadPattern     = regexp.MustCompile(`(?m)^export SPARK_NODE_INDEX=("1"|1)$`)
 	roceDevicePattern   = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,14}$`)
 	roceMACPattern      = regexp.MustCompile(`^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$`)
-	rocePortPattern     = regexp.MustCompile(`(?m)^(\w[\w.-]*) port (\d+) ==> (\S+) \(`)
 	rocePriorPattern    = regexp.MustCompile(`(?m)^# ([A-Za-z0-9_-][A-Za-z0-9_.-]{0,14}) ((?:[0-9a-f]{2}:){5}[0-9a-f]{2}) ([01])$`)
 )
 
-// ipAddrInfo is one addr_info entry of ip -j addr show (fields the oracle
-// selector reads-only).
-type ipAddrInfo struct {
-	Family string `json:"family"`
-	Local  string `json:"local"`
-	Scope  string `json:"scope"`
-}
-
-// ipDevice is one device of ip -j addr show.
-type ipDevice struct {
-	Ifname   string       `json:"ifname"`
-	Address  string       `json:"address"`
-	Master   *string      `json:"master"`
-	AddrInfo []ipAddrInfo `json:"addr_info"`
-}
-
-// ipRoute is one route of ip -j ... route show.
-type ipRoute struct {
-	Dev      string `json:"dev"`
-	Nexthops []struct {
-		Dev string `json:"dev"`
-	} `json:"nexthops"`
-}
-
-// ipAddrShow runs ip -j addr show and parses it.
-func ipAddrShow(r runner) ([]ipDevice, error) {
-	out, serr, code, err := r.localRun("ip", []string{"-j", "addr", "show"}, nil, nil)
-	if err != nil || code != 0 {
-		if serr != "" {
-			return nil, fmt.Errorf("commands: ip addr show: %s", strings.TrimRight(serr, "\n"))
-		}
-		return nil, fmt.Errorf("commands: ip addr show: exit %d", code)
-	}
-	var devices []ipDevice
-	if err := json.Unmarshal([]byte(out), &devices); err != nil {
-		return nil, fmt.Errorf("commands: parse ip -j addr: %w", err)
-	}
-	return devices, nil
-}
-
-// ipDefaultRoutes returns the device names carrying a default route for
-// the v4 and v6 tables (the oracle checks both).
-func ipDefaultRoutes(r runner) (map[string]bool, error) {
-	carrying := map[string]bool{}
-	for _, family := range []string{"-4", "-6"} {
-		out, serr, code, err := r.localRun("ip", []string{"-j", family, "route", "show", "table", "all", "default"}, nil, nil)
-		if err != nil || code != 0 {
-			if serr != "" {
-				return nil, fmt.Errorf("commands: ip route show: %s", strings.TrimRight(serr, "\n"))
-			}
-			return nil, fmt.Errorf("commands: ip route show: exit %d", code)
-		}
-		var routes []ipRoute
-		if err := json.Unmarshal([]byte(out), &routes); err != nil {
-			return nil, fmt.Errorf("commands: parse ip routes: %w", err)
+// defaultRouteOutputs includes every table and every IPv4 or IPv6 next hop.
+func defaultRouteOutputs(r runner) (map[int32]bool, error) {
+	outputs := make(map[int32]bool)
+	for _, ipv6 := range []bool{false, true} {
+		routes, err := r.networkRoutes(ipv6)
+		if err != nil {
+			return nil, err
 		}
 		for _, route := range routes {
-			if route.Dev != "" {
-				carrying[route.Dev] = true
+			if route.Destination.Bits() != 0 {
+				continue
 			}
+			if route.Output == 0 && len(route.Nexthops) == 0 && (route.Type == netlink.RouteUnicast || route.ViaGateway) {
+				return nil, fmt.Errorf("cannot resolve default route output")
+			}
+			outputs[route.Output] = true
 			for _, hop := range route.Nexthops {
-				if hop.Dev != "" {
-					carrying[hop.Dev] = true
-				}
+				outputs[hop] = true
 			}
 		}
 	}
-	return carrying, nil
-}
-
-// ibdevPorts maps netdev names to their infiniband port (hca, port) from
-// ibdev2netdev output.
-func ibdevPorts(r runner) (map[string][2]string, error) {
-	out, serr, code, err := r.localRun("ibdev2netdev", nil, nil, nil)
-	if err != nil || code != 0 {
-		if serr != "" {
-			return nil, fmt.Errorf("commands: ibdev2netdev: %s", strings.TrimRight(serr, "\n"))
-		}
-		return nil, fmt.Errorf("commands: ibdev2netdev: exit %d", code)
-	}
-	ports := map[string][2]string{}
-	for _, m := range rocePortPattern.FindAllStringSubmatch(out, -1) {
-		ports[m[3]] = [2]string{m[1], m[2]}
-	}
-	return ports, nil
+	return outputs, nil
 }
 
 // rocePrior is one device's rollback metadata from an existing policy file.
@@ -252,7 +146,7 @@ func selectRoCEDevices(r runner, envRaw string, managementGP, sshConn string) ([
 	for _, m := range registered {
 		regIPs = append(regIPs, m[1])
 	}
-	nics, err := ipAddrShow(r)
+	nics, err := networkDevices(r, true)
 	if err != nil {
 		return nil, err
 	}
@@ -265,10 +159,10 @@ func selectRoCEDevices(r runner, envRaw string, managementGP, sshConn string) ([
 		regSet[ip] = true
 	}
 	for _, d := range nics {
-		for _, a := range d.AddrInfo {
-			if a.Family == "inet" && regSet[a.Local] {
-				matched = append(matched, struct{ name, ip string }{d.Ifname, a.Local})
-				selected[d.Ifname] = true
+		for _, a := range d.addresses {
+			if regSet[a.IPv4] {
+				matched = append(matched, struct{ name, ip string }{d.Name, a.IPv4})
+				selected[d.Name] = true
 			}
 		}
 	}
@@ -308,21 +202,31 @@ func selectRoCEDevices(r runner, envRaw string, managementGP, sshConn string) ([
 		(len(prior) > 0 && !sameKeys(prior, selected)) {
 		return nil, fmt.Errorf("tune: roce-ipv4-only: Registered RoCE endpoints are missing, ambiguous or changed")
 	}
-	ports, err := ibdevPorts(r)
+	ports, err := r.rocePorts()
 	if err != nil {
 		return nil, err
 	}
+	hcas := make(map[string]string, len(ports))
+	for _, port := range ports {
+		if !selected[port.Iface] {
+			continue
+		}
+		if hcas[port.Iface] != "" || !reExistingIface.MatchString(port.Dev) || port.Dev == "." || port.Dev == ".." {
+			return nil, fmt.Errorf("tune: roce-ipv4-only: Invalid RoCE interface identity")
+		}
+		hcas[port.Iface] = port.Dev
+	}
 	for name := range selected {
-		if _, ok := ports[name]; !ok || name == "all" || name == "default" || name == "lo" || name == managementGP {
+		if hcas[name] == "" || name == "all" || name == "default" || name == "lo" || name == managementGP {
 			return nil, fmt.Errorf("tune: roce-ipv4-only: Refusing a non-RoCE or management interface")
 		}
 	}
-	carrying, err := ipDefaultRoutes(r)
+	carrying, err := defaultRouteOutputs(r)
 	if err != nil {
 		return nil, err
 	}
-	for name := range selected {
-		if carrying[name] {
+	for _, device := range nics {
+		if selected[device.Name] && carrying[device.Index] {
 			return nil, fmt.Errorf("tune: roce-ipv4-only: A selected RoCE port carries a default route")
 		}
 	}
@@ -332,21 +236,21 @@ func selectRoCEDevices(r runner, envRaw string, managementGP, sshConn string) ([
 	}
 	rows := []sysctl.RoCEIPv4Row{}
 	for _, d := range nics {
-		name := d.Ifname
+		name := d.Name
 		if !selected[name] {
 			continue
 		}
-		address := strings.ToLower(d.Address)
+		address := strings.ToLower(d.MAC)
 		if !roceDevicePattern.MatchString(name) || !roceMACPattern.MatchString(address) {
 			return nil, fmt.Errorf("tune: roce-ipv4-only: Invalid RoCE interface identity")
 		}
-		if d.Master != nil {
+		if d.Master != 0 {
 			return nil, fmt.Errorf("tune: roce-ipv4-only: Refusing to change a shared or explicitly addressed interface: %s", name)
 		}
-		for _, a := range d.AddrInfo {
-			if a.Local == sshLocal && sshLocal != "" ||
-				a.Family == "inet6" && a.Scope != "link" ||
-				a.Family == "inet" && !regSet[a.Local] {
+		for _, a := range d.addresses {
+			if sshLocal != "" && (a.IPv4 == sshLocal || a.IPv6 == sshLocal) ||
+				a.IPv6 != "" && a.Scope != netlink.ScopeLink ||
+				a.IPv4 != "" && !regSet[a.IPv4] {
 				return nil, fmt.Errorf("tune: roce-ipv4-only: Refusing to change a shared or explicitly addressed interface: %s", name)
 			}
 		}
@@ -358,12 +262,12 @@ func selectRoCEDevices(r runner, envRaw string, managementGP, sshConn string) ([
 		if current != "0" && current != "1" {
 			return nil, fmt.Errorf("tune: roce-ipv4-only: RoCE interface identity or IPv6 state changed: %s", name)
 		}
-		gids, err := roceV4GIDs(r, ports[name], name)
+		gids, err := r.roceV4GIDs(hcas[name], name)
 		if err != nil {
 			return nil, err
 		}
-		for _, a := range d.AddrInfo {
-			if a.Family == "inet" && !gids[a.Local] {
+		for _, a := range d.addresses {
+			if a.IPv4 != "" && !gids[a.IPv4] {
 				return nil, fmt.Errorf("tune: roce-ipv4-only: Missing IPv4 RoCEv2 GID on %s", name)
 			}
 		}
@@ -395,55 +299,16 @@ func sameKeys(prior map[string]rocePrior, selected map[string]bool) bool {
 	return true
 }
 
-// roceV4GIDs returns the IPv4-mapped addresses of the RoCEv2 GIDs a device
-// holds on its infiniband port, mirroring the oracle's gid_attrs walk
-// (empty kernel slots are skipped, as the oracle's OSError guard does).
-func roceV4GIDs(r runner, port [2]string, name string) (map[string]bool, error) {
-	dir := "/sys/class/infiniband/" + port[0] + "/ports/" + port[1]
-	out, _, code, err := r.localRun("find", []string{dir + "/gid_attrs/ndevs", "-maxdepth", "1", "-type", "f"}, nil, nil)
-	if err != nil || code != 0 {
-		return map[string]bool{}, nil
-	}
-	gids := map[string]bool{}
-	for _, entry := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
-		if entry == "" {
-			continue
-		}
-		ndev, err := r.readPath(entry, false)
-		if err != nil || strings.TrimSpace(string(ndev)) != name {
-			continue
-		}
-		base := filepath.Base(entry)
-		gidAttrs := filepath.Dir(filepath.Dir(entry)) + "/"
-		typ, err := r.readPath(gidAttrs+"types/"+base, false)
-		if err != nil || strings.TrimSpace(string(typ)) != "RoCE v2" {
-			continue
-		}
-		raw, err := r.readPath(gidAttrs+"gids/"+base, false)
-		if err != nil {
-			continue
-		}
-		ip := net.ParseIP(strings.TrimSpace(string(raw)))
-		if ip == nil {
-			continue
-		}
-		if v4 := ip.To4(); v4 != nil {
-			gids[v4.String()] = true
-		}
-	}
-	return gids, nil
-}
-
 // verifyRoCE re-checks each device after the local apply: disable_ipv6
 // must read back 1 and the device must carry no inet6 address.
 func verifyRoCE(r runner, rows []sysctl.RoCEIPv4Row) error {
-	nics, err := ipAddrShow(r)
+	nics, err := networkDevices(r, true)
 	if err != nil {
 		return err
 	}
-	byName := map[string]ipDevice{}
+	byName := map[string]networkDevice{}
 	for _, d := range nics {
-		byName[d.Ifname] = d
+		byName[d.Name] = d
 	}
 	for _, row := range rows {
 		raw, err := r.readPath("/proc/sys/net/ipv6/conf/"+row.Name+"/disable_ipv6", false)
@@ -454,8 +319,8 @@ func verifyRoCE(r runner, rows []sysctl.RoCEIPv4Row) error {
 		if !ok {
 			return fmt.Errorf("tune: roce-ipv4-only: A recorded RoCE device is missing")
 		}
-		for _, a := range d.AddrInfo {
-			if a.Family == "inet6" {
+		for _, a := range d.addresses {
+			if a.IPv6 != "" {
 				return fmt.Errorf("tune: roce-ipv4-only: IPv6 is still active on %s", row.Name)
 			}
 		}
@@ -592,7 +457,7 @@ func roceIPv4LocalApply(r runner, tr *tx.Tx, rows []sysctl.RoCEIPv4Row, plan tun
 		if current != "1" {
 			// Journal the live inverse before the set (oracle's
 			// journal_cmd roce_ipv4_set ... "$current").
-			if err := tr.Journal(fmt.Sprintf("sudo sysctl -q -w %s=%s", key, current)); err != nil {
+			if err := tr.Journal("roce_ipv4_set", row.Name, row.MAC, current); err != nil {
 				_, _ = fmt.Fprintln(stderr, err.Error())
 				return 1
 			}
@@ -741,7 +606,7 @@ func roceIPv4RestoreWithTx(r runner, tr *tx.Tx, stdout, stderr io.Writer) error 
 		}
 		if current != meta.original {
 			key := "net/ipv6/conf/" + name + "/disable_ipv6"
-			if err := tr.Journal(fmt.Sprintf("sudo sysctl -q -w %s=%s", key, current)); err != nil {
+			if err := tr.Journal("roce_ipv4_set", name, meta.mac, current); err != nil {
 				return err
 			}
 			if _, serr, code, err := r.localRun("sudo", []string{"sysctl", "-q", "-w", key + "=" + meta.original}, nil, nil); err != nil || code != 0 {

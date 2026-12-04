@@ -2,16 +2,22 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/json"
 	"encoding/pem"
+	"fmt"
+	"io"
 	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,10 +29,12 @@ import (
 )
 
 const (
-	testImageID = "sha256:" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	testTxID    = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
-	testNewID   = "cccccccccccccccccccccccccccccccc"
-	testRemID   = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	testImageID      = "sha256:" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	testTxID         = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	testNewID        = "cccccccccccccccccccccccccccccccc"
+	testRemID        = "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+	testVLLMRankID   = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	testSGLangRankID = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 )
 
 // releaseHeld releases the process-held transaction/mutex after one serving
@@ -75,7 +83,7 @@ func testServeEnv(home string) serveEnv {
 	return serveEnv{home: home, user: "spark"}
 }
 
-// fakeServeRunner fakes docker/ssh/sg with a learnable transaction id: the
+// fakeServeRunner fakes Docker and SSH with a learnable transaction ID: the
 // first `docker run` records its transaction label, and every later labels
 // inspect echoes it, so ownership checks pin correctly without the test
 // knowing the minted id. Removal listings are service-specific ("id-<svc>")
@@ -125,25 +133,27 @@ func (f *fakeServeRunner) run(name string, args []string, env map[string]string,
 	switch name {
 	case "id":
 		return f.groups(), "", 0, nil
-	case "getent", "sudo":
+	case "getent":
 		return "", "", 0, nil
-	case "sg":
-		if len(args) >= 2 && strings.HasPrefix(args[1], "docker build") {
-			if got := string(stdin); got != "FROM "+serving.DefaultVLLMImage+"\nRUN pip install --no-cache-dir \"ray[default]>=2.9,<3\"\n" {
-				return "", "bad dockerfile: " + got, 1, nil
+	case "sudo":
+		if len(args) >= 9 && args[6] == "_docker-access" {
+			input := bytes.NewReader(stdin)
+			if _, err := readDockerAccessEnvironment(input); err != nil {
+				return "", "", 1, err
 			}
-		}
-		joined := strings.Join(args, " ")
-		switch {
-		case strings.Contains(joined, "RepoDigests"):
-			return "nvcr.io/nvidia/vllm@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\n", "", 0, nil
-		case strings.Contains(joined, "{{.Id}}"):
-			return testImageID + "\n", "", 0, nil
-		case strings.Contains(joined, "docker save"):
-			return "SAVE-BYTES", "", 0, nil
+			payload, err := io.ReadAll(input)
+			if err != nil {
+				return "", "", 1, err
+			}
+			return f.run("docker", args[8:], env, payload)
 		}
 		return "", "", 0, nil
 	case "docker":
+		if len(args) != 0 && args[0] == "build" {
+			if got := string(stdin); got != "FROM "+serving.DefaultVLLMImage+"\n"+`RUN ["pip", "install", "--no-cache-dir", "ray[default]>=2.9,<3"]`+"\n" {
+				return "", "bad dockerfile: " + got, 1, nil
+			}
+		}
 		return f.docker(args)
 	case "ssh":
 		return f.ssh(args, stdin)
@@ -164,10 +174,20 @@ func (f *fakeServeRunner) labelsFor(id string) string {
 // serviceFromID inverts the removal listing's "id-<service>" shape; run
 // containers in these tests always serve vllm.
 func serviceFromID(id string) string {
+	if id == testSGLangRankID {
+		return "sglang"
+	}
 	if strings.HasPrefix(id, "id-") {
 		return strings.TrimPrefix(id, "id-")
 	}
 	return "vllm"
+}
+
+func createdServingTestID(service string) string {
+	if service == "sglang" {
+		return testSGLangRankID
+	}
+	return testVLLMRankID
 }
 
 func (f *fakeServeRunner) docker(args []string) (string, string, int, error) {
@@ -187,6 +207,8 @@ func (f *fakeServeRunner) docker(args []string) (string, string, int, error) {
 		id := args[len(args)-1]
 		for _, a := range args {
 			switch {
+			case strings.Contains(a, gatewayConfigLabel):
+				return "1\n" + fmt.Sprintf(`[{"Type":"volume","Name":"%s","Destination":%q}]`, strings.Repeat("e", 64), gatewayConfigMount) + "\n", "", 0, nil
 			case strings.Contains(a, "RepoDigests"):
 				return "nvcr.io/nvidia/vllm@sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd\n", "", 0, nil
 			case strings.Contains(a, "Os") || strings.Contains(a, "Architecture"):
@@ -226,7 +248,7 @@ func (f *fakeServeRunner) docker(args []string) (string, string, int, error) {
 			}
 		}
 		return "", "", 0, nil
-	case "run":
+	case "run", "create":
 		f.mu.Lock()
 		defer f.mu.Unlock()
 		id := testNewID
@@ -237,6 +259,9 @@ func (f *fakeServeRunner) docker(args []string) (string, string, int, error) {
 			if a == "--name" && i+1 < len(args) {
 				svc := strings.TrimPrefix(args[i+1], "spark-")
 				id = "id-" + svc
+				if args[0] == "create" {
+					id = createdServingTestID(svc)
+				}
 				f.byService[svc] = id
 				f.byName[args[i+1]] = id
 			}
@@ -295,7 +320,7 @@ func (f *fakeServeRunner) ssh(args []string, stdin []byte) (string, string, int,
 	case strings.Contains(joined, "docker inspect"):
 		id := ""
 		for _, a := range fields {
-			if strings.HasPrefix(a, "id-") || a == testNewID {
+			if strings.HasPrefix(a, "id-") || a == testNewID || validServingDigest(a) {
 				id = a
 			}
 		}
@@ -311,7 +336,7 @@ func (f *fakeServeRunner) ssh(args []string, stdin []byte) (string, string, int,
 			return testImageID + "\n", "", 0, nil
 		}
 		return "", "", 0, nil
-	case strings.Contains(joined, "docker run"):
+	case strings.Contains(joined, "docker run"), strings.Contains(joined, "docker create"):
 		f.mu.Lock()
 		id := testNewID
 		for i, a := range fields {
@@ -319,7 +344,11 @@ func (f *fakeServeRunner) ssh(args []string, stdin []byte) (string, string, int,
 				f.seenTX = strings.TrimPrefix(fields[i+1], "io.dgx.transaction=")
 			}
 			if a == "--name" && i+1 < len(fields) {
-				id = "id-" + strings.TrimPrefix(fields[i+1], "spark-")
+				svc := strings.TrimPrefix(fields[i+1], "spark-")
+				id = "id-" + svc
+				if strings.Contains(joined, "docker create") {
+					id = createdServingTestID(svc)
+				}
 				f.sshByName[fields[i+1]] = id
 			}
 		}
@@ -363,12 +392,26 @@ func TestSetupVLLMHappy(t *testing.T) {
 	releaseHeld(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	stubDockerExecutable(t)
 	f := newFakeServe()
 	f.inGroup = false // force the group-add path so the journal records
+	previous := peerDockerGroup
+	defer func() { peerDockerGroup = previous }()
+	var membershipTarget string
+	peerDockerGroup = func(_ runner, tr *tx.Tx, target string, _ io.Writer) error {
+		if tr == nil || tr.RunID == "" {
+			t.Fatal("peer membership changed without a transaction")
+		}
+		membershipTarget = target
+		return nil
+	}
 	var out, serr bytes.Buffer
 	code := setupVLLM(f, testServeEnv(home), testServeHost(home), nil, &out, &serr)
 	if code != 0 {
 		t.Fatalf("code %d stderr %q", code, serr.String())
+	}
+	if membershipTarget != "spark-2-cx0" {
+		t.Errorf("peer membership target = %q", membershipTarget)
 	}
 	for _, want := range []string{
 		"Docker group\n",
@@ -469,23 +512,16 @@ func TestVLLMUpBadTimeout(t *testing.T) {
 	}
 }
 
-// stubModels makes the readiness payload list model without an HTTP dial.
+// stubModels simulates the container reporting the expected model.
 func stubModels(model string) func() {
-	prev := modelsProbe
-	modelsProbe = func(port int, got string) (string, error) {
+	previous := apiProbe
+	apiProbe = func(_ context.Context, _ runner, _, _, got string, _ []string) error {
 		if got != model {
-			return "", errModelsWanted
+			return errModelsWanted
 		}
-		return `{"data": [{"id": "` + model + `"}]}`, nil
+		return nil
 	}
-	prevAPI := apiProbe
-	apiProbe = func(r runner, containerID, service, remaining, m string, flags []string) (string, error) {
-		if m != model {
-			return "", errModelsWanted
-		}
-		return `{"data": [{"id": "` + model + `"}]}`, nil
-	}
-	return func() { modelsProbe = prev; apiProbe = prevAPI }
+	return func() { apiProbe = previous }
 }
 
 var errModelsWanted = errTest("wanted different model")
@@ -514,10 +550,10 @@ func TestVLLMUpRayHappy(t *testing.T) {
 	if j := heldJournal(t); !strings.Contains(j, "serving_restore") {
 		t.Errorf("journal = %q, want serving_restore inverse", j)
 	}
-	// The head docker run argv is exact.
+	// The head keeps the same engine arguments without a shell entrypoint.
 	var head []string
 	for _, c := range f.calls {
-		if c.Name == "docker" && len(c.Args) > 1 && c.Args[0] == "run" && c.Args[1] == "-d" {
+		if c.Name == "docker" && len(c.Args) > 1 && c.Args[0] == "create" {
 			var name string
 			for i, a := range c.Args {
 				if a == "--name" {
@@ -532,13 +568,19 @@ func TestVLLMUpRayHappy(t *testing.T) {
 	if head == nil {
 		t.Fatal("no local spark-vllm run recorded")
 	}
-	want := []string{"run", "-d", "--name", "spark-vllm", "--privileged", "--gpus", "all", "--network", "host", "--ipc=host",
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"create", "--name", "spark-vllm", "--privileged", "--gpus", "all", "--network", "host", "--ipc=host",
 		"--ulimit", "nofile=1048576:1048576",
 		"-e", "NCCL_SOCKET_IFNAME=enp1s0f0", "-e", "NCCL_IB_HCA=", "-e", "NCCL_IB_MERGE_NICS=1", "-e", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True",
 		"--label", "io.dgx.owner=dgx", "--label", "io.dgx.service=vllm", "--label", "io.dgx.transaction=" + f.seenTX,
+		"--volume", executable + ":/run/dgx-serving-probe:ro",
 		"-e", "VLLM_HOST_IP=192.168.100.10", "-v", home + "/.cache/huggingface:/root/.cache/huggingface",
-		"--entrypoint", "bash", testImageID, "-c", wrapRayScript(rayHeadScript), "spark-ray", "192.168.100.10", "2", "900", "bash", "-c",
-		"exec vllm serve org/model --tensor-parallel-size 2 --distributed-executor-backend ray --gpu-memory-utilization 0.7 --enable-prefix-caching --host 0.0.0.0 --port 8000 --port 8001 --max-model-len 8192"}
+		"--entrypoint", servingStartPath, testImageID, "_serving-start", "ray-head", "192.168.100.10", "900", "2",
+		"vllm", "serve", "org/model", "--tensor-parallel-size", "2", "--distributed-executor-backend", "ray", "--gpu-memory-utilization", "0.7",
+		"--enable-prefix-caching", "--host", "0.0.0.0", "--port", "8000", "--port", "8001", "--max-model-len", "8192"}
 	if !reflect.DeepEqual(head, want) {
 		t.Errorf("head argv\n got:  %q\n want: %q", head, want)
 	}
@@ -561,13 +603,13 @@ func TestVLLMUpNoRayHappy(t *testing.T) {
 			t.Errorf("stdout missing %q\n%s", want, out.String())
 		}
 	}
-	// Workers first: the first docker-run-shaped ssh precedes the local run.
+	// The worker container is created and started before the head.
 	firstSSH, localRun := -1, -1
 	for i, c := range f.calls {
-		if c.Name == "ssh" && strings.Contains(strings.Join(c.Args, " "), "docker run") && firstSSH < 0 {
+		if c.Name == "ssh" && strings.Contains(strings.Join(c.Args, " "), "docker create") && firstSSH < 0 {
 			firstSSH = i
 		}
-		if c.Name == "docker" && len(c.Args) > 0 && c.Args[0] == "run" && localRun < 0 {
+		if c.Name == "docker" && len(c.Args) > 0 && c.Args[0] == "create" && localRun < 0 {
 			localRun = i
 		}
 	}
@@ -576,12 +618,12 @@ func TestVLLMUpNoRayHappy(t *testing.T) {
 	}
 	var worker string
 	for _, c := range f.calls {
-		if c.Name == "ssh" && strings.Contains(strings.Join(c.Args, " "), "docker run") {
+		if c.Name == "ssh" && strings.Contains(strings.Join(c.Args, " "), "docker create") {
 			worker = strings.Join(c.Args, " ")
 			break
 		}
 	}
-	if !strings.Contains(worker, "docker run") || !strings.Contains(worker, "vllm serve org/model") || !strings.Contains(worker, "--headless") {
+	if !strings.Contains(worker, "_serving-start native vllm serve org/model") || !strings.Contains(worker, "--headless") {
 		t.Errorf("worker ssh = %q", worker)
 	}
 }
@@ -605,7 +647,7 @@ func TestSGLangUpHappy(t *testing.T) {
 	}
 	var head []string
 	for _, c := range f.calls {
-		if c.Name == "docker" && len(c.Args) > 0 && c.Args[0] == "run" {
+		if c.Name == "docker" && len(c.Args) > 0 && c.Args[0] == "create" {
 			for i, a := range c.Args {
 				if a == "--name" && i+1 < len(c.Args) && c.Args[i+1] == "spark-sglang" {
 					head = c.Args
@@ -748,22 +790,17 @@ func TestWaitForAPIReadyAndTimeout(t *testing.T) {
 	restore := stubModels("org/model")
 	defer restore()
 	var out, serr bytes.Buffer
-	if rc := waitForAPI(f, testServeHost(home), testServeEnv(home), ret, "spark-vllm", "vllm", 8000, "org/model", 5, false, &out, &serr); rc != 0 {
+	if rc := waitForAPI(f, testServeHost(home), testServeEnv(home), ret, vllmRayBackend, "spark-vllm", 8000, "org/model", 5, false, &out, &serr); rc != 0 {
 		t.Fatalf("rc %d stderr %q", rc, serr.String())
 	}
 	if !strings.Contains(out.String(), "  Expected model org/model ready on :8000") {
 		t.Errorf("stdout %q", out.String())
 	}
-	prev := modelsProbe
-	modelsProbe = func(port int, model string) (string, error) { return `{"data": []}`, nil }
-	prevAPI := apiProbe
-	apiProbe = func(r runner, containerID, service, remaining, m string, flags []string) (string, error) {
-		return `{"data": []}`, nil
-	}
-	defer func() { modelsProbe = prev; apiProbe = prevAPI }()
+	restoreMissing := stubModels("different/model")
+	defer restoreMissing()
 	out.Reset()
 	serr.Reset()
-	if rc := waitForAPI(f, testServeHost(home), testServeEnv(home), ret, "spark-vllm", "vllm", 8000, "org/model", 1, false, &out, &serr); rc != 1 {
+	if rc := waitForAPI(f, testServeHost(home), testServeEnv(home), ret, vllmRayBackend, "spark-vllm", 8000, "org/model", 1, false, &out, &serr); rc != 1 {
 		t.Fatalf("timeout rc %d, want 1", rc)
 	}
 	if !strings.Contains(serr.String(), "Startup timed out after 1s") || !strings.Contains(serr.String(), "Last probe:") {
@@ -786,7 +823,7 @@ func TestWaitForAPIFailedRank(t *testing.T) {
 		fresh:   map[string]string{},
 		labels:  servingLabels("vllm", testTxID)}
 	var out, serr bytes.Buffer
-	if rc := waitForAPI(f, testServeHost(home), testServeEnv(home), ret, "spark-vllm", "vllm", 8000, "org/model", 5, false, &out, &serr); rc != 2 {
+	if rc := waitForAPI(f, testServeHost(home), testServeEnv(home), ret, vllmRayBackend, "spark-vllm", 8000, "org/model", 5, false, &out, &serr); rc != 2 {
 		t.Fatalf("rc %d, want 2", rc)
 	}
 	if !strings.Contains(serr.String(), "Worker/server failed or unreachable") || !strings.Contains(serr.String(), "LOG-TAIL") {
@@ -895,6 +932,9 @@ func TestGatewayShapes(t *testing.T) {
 		}
 	}
 	cfg := caddyConfigJSON("0.0.0.0:8443")
+	if !json.Valid([]byte(cfg)) {
+		t.Fatalf("invalid Caddy JSON: %s", cfg)
+	}
 	for _, want := range []string{`"listen": ["0.0.0.0:8443"]`, `"dial": "127.0.0.1:8265"`, `"tags": ["ray"]`, `"mode": "require_and_verify"`} {
 		if !strings.Contains(cfg, want) {
 			t.Errorf("caddy config missing %q\n%s", want, cfg)
@@ -918,7 +958,7 @@ func TestGatewayDisabledSkipsDocker(t *testing.T) {
 		t.Fatalf("st %+v err %v", st, err)
 	}
 	for _, c := range f.calls {
-		if c.Name == "docker" || c.Name == "sg" {
+		if c.Name == "docker" || c.Name == "sudo" {
 			t.Errorf("docker call while gateway disabled: %v", c)
 		}
 	}
@@ -1030,19 +1070,11 @@ func TestNCCLDecisions(t *testing.T) {
 	if _, err := ncclRouteAssignments("bogus"); err == nil || !strings.Contains(err.Error(), "No single NCCL IPv4 prefix") {
 		t.Errorf("bogus err = %v", err)
 	}
-	if mode, _, _, _, err := parseNCCLProbe("SPARK_NCCL\tcustom\n"); err != nil || mode != "custom" {
-		t.Errorf("custom = %q %v", mode, err)
+	if evidence, err := parseServingNCCLEvidence(customNCCLRecord); err != nil || evidence.Mode != "custom" {
+		t.Errorf("custom = %q %v", evidence.Mode, err)
 	}
-	if _, _, _, _, err := parseNCCLProbe("garbage\n"); err == nil {
+	if _, err := parseServingNCCLEvidence("garbage\n"); err == nil {
 		t.Error("garbage accepted")
-	}
-	t.Setenv("NCCL_IB_DISABLE", "1")
-	if !ncclCustomTransport() {
-		t.Error("DISABLE=1 not custom")
-	}
-	t.Setenv("NCCL_IB_DISABLE", "")
-	if ncclCustomTransport() {
-		t.Error("unset is custom")
 	}
 	for _, tc := range []string{"0", "1"} {
 		got, err := selectRoutePrefix([][]string{{"192.168.100.10/24"}, {"192.168.100.11/24"}})
@@ -1054,11 +1086,20 @@ func TestNCCLDecisions(t *testing.T) {
 }
 
 func TestDockerGroupFallback(t *testing.T) {
+	docker := stubDockerExecutable(t)
+	t.Setenv("DOCKER_CONTEXT", "fixture-context")
+	const archive = "fixture Docker stdin"
 	outOfGroup := &fakeRunner{runFn: func(name string, args []string, env map[string]string, stdin []byte) (string, string, int, error) {
 		if name == "id" {
 			return "spark\n", "", 0, nil
 		}
-		if name == "sg" {
+		if name == "sudo" {
+			source := bytes.NewReader(stdin)
+			vars, err := readDockerAccessEnvironment(source)
+			body, errBody := io.ReadAll(source)
+			if err != nil || errBody != nil || !slices.Contains(vars, "DOCKER_CONTEXT=fixture-context") || string(body) != archive {
+				t.Error("sudo helper did not preserve Docker context and original stdin")
+			}
 			return "", "", 0, nil
 		}
 		t.Errorf("unexpected %s", name)
@@ -1067,13 +1108,29 @@ func TestDockerGroupFallback(t *testing.T) {
 	if dockerInGroup(outOfGroup) {
 		t.Error("out-of-group reported in-group")
 	}
-	if _, _, code, err := dkr(outOfGroup, "ps"); err != nil || code != 0 {
-		t.Errorf("sg dkr: code %d err %v", code, err)
+	if _, _, code, err := dkrIO(outOfGroup, []byte(archive), "load"); err != nil || code != 0 {
+		t.Errorf("sudo Docker access: code %d err %v", code, err)
 	}
-	calls := outOfGroup.callsTo("sg")
-	if len(calls) != 1 || len(calls[0].Args) != 3 || calls[0].Args[0] != "docker" || calls[0].Args[1] != "-c" || calls[0].Args[2] != "docker ps" {
-		t.Errorf("sg argv = %q", calls)
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
 	}
+	calls := outOfGroup.callsTo("sudo")
+	want := []string{"-u", "#" + strconv.Itoa(os.Getuid()), "-g", "docker", "--", self, "_docker-access", docker, "load"}
+	if len(calls) != 1 || !slices.Equal(calls[0].Args, want) {
+		t.Error("fallback did not use the invoking user and Docker group with literal args")
+	}
+}
+
+func stubDockerExecutable(t *testing.T) string {
+	t.Helper()
+	bin := t.TempDir()
+	path := filepath.Join(bin, "docker")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nexit 0\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return path
 }
 
 func TestDockerImageIDInvalid(t *testing.T) {
@@ -1088,6 +1145,189 @@ func TestDockerImageIDInvalid(t *testing.T) {
 	}
 	if _, err := dockerImageID(f, "some:image"); err == nil || !strings.Contains(err.Error(), "Invalid image ID") {
 		t.Errorf("err = %v", err)
+	}
+}
+
+func TestServingNCCLPreflightsEachPeerWithEffectiveEnvironment(t *testing.T) {
+	home := t.TempDir()
+	ledger := "nccl_route_prefix=24\nmtu_lan_worker=192.0.2.4\n"
+	if err := os.WriteFile(filepath.Join(home, ".spark-pair-state"), []byte(ledger), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	const localEnv = "-e NCCL_IB_MERGE_NICS=0"
+	ready := servingNCCLRecord("ready", strings.Repeat("a", 64), "/usr/lib/libnccl.so.2")
+	other := strings.Replace(ready, strings.Repeat("a", 64), strings.Repeat("b", 64), 1)
+	var sawLocal, sawPeer bool
+	f := &fakeRunner{runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+		switch name {
+		case "id":
+			return "docker\n", "", 0, nil
+		case "docker":
+			sawLocal = true
+			if got := strings.Join(args, " "); !strings.Contains(got, "-e NCCL_IB_MERGE_NICS=0") {
+				t.Errorf("missing user environment in local NCCL probe: %q", got)
+			}
+			return ready, "", 0, nil
+		case "ssh":
+			if args[len(args)-1] == "cat .spark-fabric.env" {
+				return "", "", 1, nil
+			}
+			sawPeer = true
+			if got := strings.Join(args, " "); !strings.Contains(got, "192.0.2.4") ||
+				!strings.Contains(got, "-e NCCL_IB_MERGE_NICS=0") {
+				t.Errorf("wrong target or environment in peer NCCL probe: %q", got)
+			}
+			return other, "", 0, nil
+		default:
+			t.Fatalf("unexpected NCCL probe command: %s %q", name, args)
+			return "", "", 1, nil
+		}
+	}}
+	h := testServeHost(home)
+	h.management, h.peers = true, []string{"worker"}
+	env := testServeEnv(home)
+	env.vllmExtraRaw = localEnv
+	_, err := vllmRayBackend.preflight(f, h, env, nil, testImageID, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "mismatch on worker") || !sawLocal || !sawPeer {
+		t.Fatalf("expected remote mismatch, got local=%t peer=%t err=%v", sawLocal, sawPeer, err)
+	}
+}
+
+func TestServingNCCLAllowsExplicitTransportWithIncompatibleFabric(t *testing.T) {
+	home := t.TempDir()
+	if err := os.WriteFile(filepath.Join(home, ".spark-pair-state"), []byte("nccl_route_prefix=incompatible\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := &fakeRunner{runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+		if name == "id" {
+			return "docker\n", "", 0, nil
+		}
+		if name != "docker" || !strings.Contains(strings.Join(args, " "), "-e NCCL_IB_DISABLE=1") {
+			t.Fatalf("unexpected custom-transport probe: %s %q", name, args)
+		}
+		return customNCCLRecord, "", 0, nil
+	}}
+	h := testServeHost(home)
+	h.management, h.peers = true, []string{"worker"}
+	env := testServeEnv(home)
+	env.sglangExtraRaw = "-e NCCL_IB_DISABLE=1"
+	var out bytes.Buffer
+	got, err := sglangBackend.preflight(f, h, env, nil, testImageID, &out)
+	if err != nil || !strings.Contains(strings.Join(got["local"], " "), "-e NCCL_IB_DISABLE=1") ||
+		strings.Contains(strings.Join(got["local"], " "), "NCCL_IB_SUBNET_AWARE_ROUTING") ||
+		!strings.Contains(out.String(), "explicitly configured") {
+		t.Fatalf("expected custom-transport bypass, got %q, %v: %s", got, err, out.String())
+	}
+}
+
+const customNCCLRecord = "SPARK_NCCL\t" + `{"mode":"custom"}` + "\n"
+
+func servingNCCLRecord(mode, digest, path string) string {
+	return fmt.Sprintf("SPARK_NCCL\t{\"mode\":%q,\"version\":23207,\"sha256\":%q,\"torch_path\":%q,\"backend_path\":%q,\"routing\":%t}\n",
+		mode, digest, path, path, mode == "ready")
+}
+
+func TestVLLMRejectsPeerNCCLMismatchBeforeRetaining(t *testing.T) {
+	releaseHeld(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	h := testServeHost(home)
+	h.management = true
+	h.hosts += "192.0.2.1 spark-1-mgmt\n192.0.2.2 spark-2-mgmt\n"
+	if err := os.WriteFile(StatePathFor(home), []byte("nccl_route_prefix=24\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := newFakeServe()
+	f.inGroup = true
+	const path = "/usr/lib/libnccl.so.2"
+	f.runFn = func(name string, args []string, env map[string]string, input []byte) (string, string, int, error) {
+		if strings.Contains(strings.Join(args, " "), "run --rm -i --network none --gpus all") {
+			if !bytes.Equal(input, servingNCCLProbePayload) {
+				t.Fatal("probe did not use the embedded runtime check")
+			}
+			hash := strings.Repeat("a", 64)
+			if name == "ssh" {
+				hash = strings.Repeat("b", 64)
+			}
+			return servingNCCLRecord("ready", hash, path), "", 0, nil
+		}
+		return f.run(name, args, env, input)
+	}
+	var stderr bytes.Buffer
+	code := vllmUp(f, testServeEnv(home), h, []string{"model"}, io.Discard, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "mismatch on spark-2") {
+		t.Fatalf("launch exit %d: %s", code, &stderr)
+	}
+	for _, call := range f.calls {
+		argv := strings.Join(call.Args, " ")
+		if strings.Contains(argv, "stop ") || strings.Contains(argv, "rename ") || strings.Contains(argv, "run -d") || strings.Contains(argv, "create --name") {
+			t.Fatalf("failed probe displaced part of the deployment: %s", argv)
+		}
+	}
+}
+
+func TestServingNCCLReprobesVerifiedHostMountOnEveryRank(t *testing.T) {
+	home := t.TempDir()
+	const loaded = "/usr/lib/libnccl.so.2"
+	const remoteLibrary = "/home/peer/src/nccl/build/lib/libnccl.so.2"
+	digest := strings.Repeat("a", 64)
+	if err := os.WriteFile(StatePathFor(home), []byte("nccl_route_prefix=24\nnccl_active_digest="+digest+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	localLibrary := filepath.Join(home, "libnccl.so.2")
+	library := []byte("fixture library")
+	if err := os.WriteFile(localLibrary, library, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	localMount := "type=bind,src=" + localLibrary + ",dst=" + loaded + ",readonly"
+	remoteMount := "type=bind,src=" + remoteLibrary + ",dst=" + loaded + ",readonly"
+	h := testServeHost(home)
+	h.management = true
+	previous := loadServingHostLibrary
+	defer func() { loadServingHostLibrary = previous }()
+	loadServingHostLibrary = func(_ runner, _ serveHost, _ *tx.Tx, host, _, id string) (string, error) {
+		if id != "legacy" {
+			t.Fatalf("verified wrong build: %q", id)
+		}
+		if host == "local" {
+			return localLibrary, nil
+		}
+		return remoteLibrary, nil
+	}
+	var probes []string
+	f := &fakeRunner{runFn: func(name string, args []string, _ map[string]string, input []byte) (string, string, int, error) {
+		if name == "id" {
+			return "docker\n", "", 0, nil
+		}
+		if name == "ssh" && args[len(args)-1] == "cat .spark-fabric.env" {
+			return "", "", 1, nil
+		}
+		if !bytes.Equal(input, servingNCCLProbePayload) {
+			t.Fatal("expected the runtime probe on stdin")
+		}
+		argv := strings.Join(args, " ")
+		if name == "docker" && !strings.Contains(argv, "--mount") {
+			probes = append(probes, "bundled")
+			return servingNCCLRecord("older", digest, loaded), "", 0, nil
+		}
+		mount := localMount
+		if name == "ssh" {
+			mount = remoteMount
+		}
+		if !strings.Contains(argv, mount) {
+			t.Fatalf("unexpected fallback probe mount: %q", argv)
+		}
+		probes = append(probes, name)
+		return servingNCCLRecord("ready", sha256Hex(library), loaded), "", 0, nil
+	}}
+	options, err := sglangBackend.preflight(f, h, testServeEnv(home), nil, testImageID, io.Discard)
+	if err != nil || strings.Join(probes, " ") != "bundled docker ssh" {
+		t.Fatalf("fallback probes %v: %v", probes, err)
+	}
+	for host, mount := range map[string]string{"local": localMount, "spark-2": remoteMount} {
+		if !strings.Contains(strings.Join(options.withLabels(host, []string{"--label", "fixture"}), " "), mount) {
+			t.Fatalf("rank %s lost the verified mount in its launch options", host)
+		}
 	}
 }
 
@@ -1194,16 +1434,6 @@ func TestServingCommitRefusesWrongName(t *testing.T) {
 	}
 	if !strings.Contains(serr.String(), "Retained-container cleanup pending") {
 		t.Errorf("stderr = %q, want pending line", serr.String())
-	}
-}
-
-func TestWrapRayScriptUsesStdin(t *testing.T) {
-	got := wrapRayScript("echo hi\n")
-	if !strings.Contains(got, "bash -s -- \"$@\"") {
-		t.Errorf("wrapper = %q, want bash -s --", got)
-	}
-	if strings.Contains(got, "dummy") {
-		t.Errorf("wrapper = %q, must not contain dummy", got)
 	}
 }
 

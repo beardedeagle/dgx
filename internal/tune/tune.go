@@ -78,8 +78,6 @@ import (
 const (
 	// FstabPath is the destination of the tune-fstab fstab rewrite.
 	FstabPath = "/etc/fstab"
-	// FstabBackupPath is the pre-tune backup tune-fstab preserves.
-	FstabBackupPath = "/etc/fstab.spark-bak"
 	// EarlyoomDropInDir is the tune-oom systemd drop-in directory.
 	EarlyoomDropInDir = "/etc/systemd/system/earlyoom.service.d"
 	// GovernorGlob is the CPU governor file glob tune-cpu enumerates.
@@ -299,7 +297,7 @@ func isTunePath(path string) bool {
 	case sysctl.SysctlConfPath, sysctl.LimitsConfPath, sysctl.GPUPersistenceUnitPath,
 		sysctl.EarlyoomDefaultPath, sysctl.EarlyoomOverridePath, sysctl.RoCEIPv4ConfPath,
 		sysctl.SwapConfPath, sysctl.CPUPerformanceUnitPath, sysctl.DockerDaemonPath,
-		FstabPath, FstabBackupPath, EarlyoomDropInDir:
+		FstabPath, EarlyoomDropInDir:
 		return true
 	}
 	return false
@@ -308,12 +306,6 @@ func isTunePath(path string) bool {
 // shellQuote renders s as one shell single-quoted word, escaping interior
 // quotes. Inputs here are already allowlisted; quoting is defence in depth
 // so a future allowlist widening cannot inject commands.
-func shellQuote(s string) string {
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-// isServiceEnabled reports whether enabled is a systemd enablement verdict
-// the original restore_service understands.
 func isServiceEnabled(enabled string) bool {
 	switch enabled {
 	case "enabled", "enabled-runtime", "disabled", "masked", "masked-runtime",
@@ -333,63 +325,42 @@ func isServiceActive(active string) bool {
 	return false
 }
 
-// ServiceInverse builds the journal inverse that restores one unit's
-// enablement and activity. It mirrors snapshot_service's journal line.
-//
-// Args: unit is the unit name; enabled and active are the observed
-// is-enabled/is-active verdicts.
-//
-// Returns: the inverse shell snippet, or an error naming the invalid input.
-func ServiceInverse(unit, enabled, active string) (string, error) {
+// ValidateServiceState checks the unit name and recorded systemd verdicts.
+func ValidateServiceState(unit, enabled, active string) error {
 	if !unitPattern.MatchString(unit) {
-		return "", fmt.Errorf("tune: service inverse: invalid unit %q", unit)
+		return fmt.Errorf("tune: service inverse: invalid unit %q", unit)
 	}
 	if !isServiceEnabled(enabled) {
-		return "", fmt.Errorf("tune: service inverse: invalid enabled state %q for %q", enabled, unit)
+		return fmt.Errorf("tune: service inverse: invalid enabled state %q for %q", enabled, unit)
 	}
 	if !isServiceActive(active) {
-		return "", fmt.Errorf("tune: service inverse: invalid active state %q for %q", active, unit)
+		return fmt.Errorf("tune: service inverse: invalid active state %q for %q", active, unit)
 	}
-	return "restore_service " + shellQuote(unit) + " " + shellQuote(enabled) + " " + shellQuote(active), nil
+	return nil
 }
 
-// LiveSysctlInverse builds the journal inverse that restores observed live
-// sysctl values. It mirrors the original shell tool's snapshot_sysctls
-// journal string; every key and value is allowlisted before quoting, so the
-// concatenated snippet cannot inject commands.
-//
-// Args: values are the observed key/value pairs in journal order.
-//
-// Returns: the inverse shell snippet (empty for no values), or an error
-// naming the first invalid key or value.
-func LiveSysctlInverse(values []LiveValue) (string, error) {
+// LiveSysctlArgs returns validated sysctl assignments in capture order.
+func LiveSysctlArgs(values []LiveValue) ([]string, error) {
 	seen := make(map[string]bool, len(values))
-	var b strings.Builder
+	args := make([]string, 0, len(values))
 	for _, v := range values {
 		if !sysctlLiveKeySet[v.Key] {
-			return "", fmt.Errorf("tune: live sysctl inverse: unknown key %q", v.Key)
+			return nil, fmt.Errorf("tune: live sysctl inverse: unknown key %q", v.Key)
 		}
 		if seen[v.Key] {
-			return "", fmt.Errorf("tune: live sysctl inverse: duplicate key %q", v.Key)
+			return nil, fmt.Errorf("tune: live sysctl inverse: duplicate key %q", v.Key)
 		}
 		seen[v.Key] = true
 		if !isSysctlValue(v.Value) {
-			return "", fmt.Errorf("tune: live sysctl inverse: invalid value %q for %q", v.Value, v.Key)
+			return nil, fmt.Errorf("tune: live sysctl inverse: invalid value %q for %q", v.Value, v.Key)
 		}
-		b.WriteString("sudo sysctl -w ")
-		b.WriteString(v.Key)
-		b.WriteString("=")
-		b.WriteString(shellQuote(v.Value))
-		b.WriteString(" > /dev/null; ")
+		args = append(args, v.Key+"="+v.Value)
 	}
-	return b.String(), nil
+	return args, nil
 }
 
-// isSysctlValue reports whether value is safe inside single quotes: no
-// quote, newline or shell metacharacter, and no stray surrounding space.
-// Interior tabs and space runs are allowed: the kernel separates
-// tcp_rmem/tcp_wmem tuples with tabs, so live values read from /proc
-// routinely carry them.
+// isSysctlValue accepts the observed single values and whitespace-separated
+// kernel tuples, including the tabs in tcp_rmem and tcp_wmem.
 func isSysctlValue(v string) bool {
 	if v == "" || strings.TrimSpace(v) != v {
 		return false
@@ -428,23 +399,15 @@ func GPUDeviceRestoreArgs(index, mode string) ([]string, error) {
 	return []string{"-i", index, "-pm", flag}, nil
 }
 
-// GovernorRestoreInverse builds the journal inverse that restores one CPU
-// governor file. It mirrors the original shell tool's restore_governor
-// journal line; only canonical governor paths and simple governor names
-// pass, so the shell string cannot inject.
-//
-// Args: governorPath is the resolved scaling_governor path; previous is the
-// observed governor name.
-//
-// Returns: the inverse shell snippet, or an error naming the invalid input.
-func GovernorRestoreInverse(governorPath, previous string) (string, error) {
+// ValidateGovernorState checks the resolved sysfs path and recorded governor.
+func ValidateGovernorState(governorPath, previous string) error {
 	if !governorPathPattern.MatchString(governorPath) {
-		return "", fmt.Errorf("tune: governor restore: invalid governor path %q", governorPath)
+		return fmt.Errorf("tune: governor restore: invalid governor path %q", governorPath)
 	}
 	if !governorPrevPattern.MatchString(previous) {
-		return "", fmt.Errorf("tune: governor restore: invalid governor %q for %q", previous, governorPath)
+		return fmt.Errorf("tune: governor restore: invalid governor %q for %q", previous, governorPath)
 	}
-	return "restore_governor " + shellQuote(governorPath) + " " + shellQuote(previous), nil
+	return nil
 }
 
 // RemountInverseOptions derives the journaled mount options that clear the
@@ -723,7 +686,6 @@ func FstabPlan(existing string, mountOptions string) (Plan, error) {
 		Snapshots: []SnapshotReq{{Path: FstabPath, Root: true}},
 	}
 	if !persistent {
-		plan.Snapshots = append(plan.Snapshots, SnapshotReq{Path: FstabBackupPath, Root: true})
 		plan.Writes = []WriteReq{
 			{Path: FstabPath, Content: []byte(rewritten), Mode: 0o644, PublishCheck: PublishCheckFindmntVerify},
 		}

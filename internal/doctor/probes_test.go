@@ -114,18 +114,13 @@ func TestPingUnresolvable(t *testing.T) {
 	}
 }
 
-// TestPingLoopback is the only test that opens a real raw socket:
-// loopback only, and it tolerates the unprivileged build host where
-// opening ip4:icmp fails (Ping then degrades to the same unreachable
-// shape the original implementation's failed ping produces). Byte-level
-// correctness above — encoding, checksum, reply parsing, matching — is
-// what the loopback verdict itself rests on.
+// TestPingLoopback allows hosts whose kernels do not permit ICMP sockets.
 func TestPingLoopback(t *testing.T) {
 	ok, err := Ping("127.0.0.1", time.Second, 0, false)
 	if err != nil {
 		t.Fatalf("Ping(127.0.0.1) err = %v, want nil", err)
 	}
-	t.Logf("Ping(127.0.0.1) reachable = %v (false when raw socket needs privileges)", ok)
+	t.Logf("Ping(127.0.0.1) reachable = %v", ok)
 	ok, err = Ping("127.0.0.1", time.Second, 0, true)
 	if err != nil {
 		t.Fatalf("Ping(127.0.0.1, jumbo) err = %v, want nil", err)
@@ -139,13 +134,16 @@ type fakeConn struct {
 	replies  [][]byte
 	written  [][]byte
 	writeErr error
+	dst      net.Addr
+	source   net.Addr
 }
 
-func (f *fakeConn) WriteTo(b []byte, _ net.Addr) (int, error) {
+func (f *fakeConn) WriteTo(b []byte, dst net.Addr) (int, error) {
 	if f.writeErr != nil {
 		return 0, f.writeErr
 	}
 	f.written = append(f.written, append([]byte(nil), b...))
+	f.dst = dst
 	return len(b), nil
 }
 
@@ -155,7 +153,11 @@ func (f *fakeConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	}
 	pkt := f.replies[0]
 	f.replies = f.replies[1:]
-	return copy(b, pkt), nil, nil
+	source := f.source
+	if source == nil {
+		source = f.dst
+	}
+	return copy(b, pkt), source, nil
 }
 
 func (f *fakeConn) Close() error                     { return nil }
@@ -192,6 +194,20 @@ func TestPingOnceMatching(t *testing.T) {
 	conn = &fakeConn{replies: [][]byte{echoReplyBytes(0x1111, 9, nil)}}
 	if got := pingOnce(conn, dst, 0x4242, 9, req, time.Second); got {
 		t.Error("pingOnce(foreign only) = true, want false")
+	}
+
+	conn = &fakeConn{
+		replies: [][]byte{echoReplyBytes(0x4242, 9, nil)},
+		source:  &net.IPAddr{IP: net.IPv4(127, 0, 0, 2)},
+	}
+	if got := pingOnce(conn, dst, 0x4242, 9, req, time.Second); got {
+		t.Error("pingOnce(other source) = true, want false")
+	}
+
+	jumbo := encodeICMPEcho(0x4242, 9, make([]byte, DefaultJumboPayload))
+	conn = &fakeConn{replies: [][]byte{echoReplyBytes(0x4242, 9, nil)}}
+	if got := pingOnce(conn, dst, 0x4242, 9, jumbo, time.Second); got {
+		t.Error("pingOnce(short reply to jumbo probe) = true, want false")
 	}
 
 	// Write failure: false, no hang.

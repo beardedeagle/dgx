@@ -89,13 +89,11 @@ func tuneGPU(r runner, stdout, stderr io.Writer) int {
 		if !ok {
 			return requireFail(stderr, "Cannot read GPU persistence state.")
 		}
-		args, err := tune.GPUDeviceRestoreArgs(index, mode)
-		if err != nil {
+		if _, err := tune.GPUDeviceRestoreArgs(index, mode); err != nil {
 			return requireFail(stderr, "Cannot read GPU persistence state.")
 		}
 		remaining[index] = true
-		inverse := "sudo nvidia-smi " + strings.Join(args, " ")
-		if err := tr.Journal(inverse); err != nil {
+		if err := tr.Journal("restore_gpu", index, mode); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
@@ -114,21 +112,13 @@ func tuneGPU(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	if err := tr.Journal("sudo systemctl disable --now spark-gpu-persistence.service"); err != nil {
+	if err := tr.Journal("disable_tune_unit", "spark-gpu-persistence.service"); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	// daemon-reload/enable/restart under sudo; stdout discarded.
 	for _, step := range plan.Execs[:3] {
-		_, serr, code, err := r.localRun("sudo", append([]string{step.Command}, step.Args...), step.Env, nil)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		if code != 0 {
-			if serr != "" {
-				_, _ = fmt.Fprint(stderr, serr)
-			}
+		if err := systemdChange(r, step.Args...); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
 			return 1
 		}
 	}

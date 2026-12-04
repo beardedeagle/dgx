@@ -1,41 +1,17 @@
-// Package netlink replaces three external commands the original
-// implementation shells out to — `ip`, `ethtool`, and `ibdev2netdev` (plus
-// the `sort` pipeline feeding detect_ifaces) — with raw syscalls: rtnetlink
-// for addresses, SIOCETHTOOL ioctls plus the ethtool generic-netlink family
-// for ethtool data, and /sys reads for the ibdev2netdev mapping. The goal is
-// that commands/doctor.go can drop its external-command probes with no
-// change in printed output.
-//
-// Nothing in this package is wired into commands yet; the callers still use
-// the CLI text parsers (doctor.ParseEthtool*, fabric.ParseIdev2Netdev). The
-// wiring notes and parity gaps are documented per function.
-//
-// Wire constants and syscall trap numbers are anchored to the DGX Spark
-// (linux kernel 7.0.0-1025-nvidia) under /usr/include/linux and captured
-// traffic; each constant cites its evidence. Corrections to the draft brief
-// that the probes settled:
-//
-//   - Driver info is ETHTOOL_GDRVINFO = 3 (struct ethtool_drvinfo), not
-//     "GSET_INFO = 37" — 37 is ETHTOOL_GSSET_INFO (string set info).
-//   - SIOCETHTOOL is 0x8946 (linux/sockios.h), not 0x89EC.
-//   - Rings are ETHTOOL_GRINGPARAM = 0x10, not 29/31.
-//   - Speed is not in ETHTOOL_GLINKSETTINGS (stays 0 on this driver); it is
-//     ETHTOOL_MSG_LINKMODES_GET's ETHTOOL_A_LINKMODES_SPEED attr.
-//   - Offloads have no byte-exact raw equivalent: ETHTOOL_GFEATURES is a
-//     stub on this kernel (garbage return blocks), and ETHTOOL_MSG_FEATURES_GET
-//     returns a legacy/modern mixed feature index space that only ethtool's
-//     userspace alias table renders as `ethtool -k` text. Offloads reports
-//     that as an error instead of an invented count.
+// Package netlink reads and updates Linux network interfaces, addresses,
+// routes, and neighbors. It also reads ethtool data and RoCE mappings.
 package netlink
 
 import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"runtime"
 	"sync/atomic"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -47,10 +23,12 @@ var ErrUnsupported = errors.New("netlink: raw netlink requires Linux")
 // Linux netlink protocol constants. One-word evidence is cited per group;
 // all group values were read from the headers on sync-spark-1.
 const (
-	afNetlink      = 16 // AF_NETLINK, linux/socket.h
-	netlinkRoute   = 0  // NETLINK_ROUTE
-	netlinkGeneric = 16 // NETLINK_GENERIC, linux/netlink.h
-	sockRaw        = 1  // SOCK_RAW
+	afNetlink             = 16 // AF_NETLINK, linux/socket.h
+	netlinkRoute          = 0  // NETLINK_ROUTE
+	netlinkGeneric        = 16 // NETLINK_GENERIC, linux/netlink.h
+	sockRaw               = 3  // SOCK_RAW
+	linuxSOReceiveTimeout = 20
+	linuxSOSendTimeout    = 21
 
 	nlmsgDone  = 3 // NLMSG_DONE, linux/netlink.h
 	nlmsgError = 2 // NLMSG_ERROR
@@ -78,11 +56,15 @@ const (
 
 // ifinfomsg/ifaddrmsg and attribute types (linux/if_link.h, linux/if_addr.h).
 const (
-	iflaAddress   = 1  // IFLA_ADDRESS (MAC, 6 bytes)
-	iflaIfname    = 3  // IFLA_IFNAME (string)
+	iflaAddress   = 1 // IFLA_ADDRESS (MAC, 6 bytes)
+	iflaIfname    = 3 // IFLA_IFNAME (string)
+	iflaMTU       = 4
+	iflaMaster    = 10
 	iflaOperstate = 16 // IFLA_OPERSTATE (1 byte, IF_OPER_* below)
 	iflaLinkInfo  = 18 // IFLA_LINKINFO (nested, holds IFLA_INFO_KIND)
-	iflaInfoKind  = 1  // IFLA_INFO_KIND inside IFLA_LINKINFO (string)
+	iflaMinMTU    = 50
+	iflaMaxMTU    = 51
+	iflaInfoKind  = 1 // IFLA_INFO_KIND inside IFLA_LINKINFO (string)
 
 	ifaAddress = 1 // IFA_ADDRESS (deprecated prefix attr, IPv4)
 	ifaLocal   = 2 // IFA_LOCAL (interface address, IPv4)
@@ -106,6 +88,7 @@ const (
 // Scope values (RT_SCOPE_* in linux/rtnetlink.h) for Addr.Scope.
 const (
 	ScopeUniverse byte = 0
+	ScopeLink     byte = 253
 	ScopeHost     byte = 254
 )
 
@@ -117,16 +100,23 @@ type Link struct {
 	Name      string
 	OperState byte
 	Kind      string
+	Type      uint16
+	Flags     uint32
+	Master    int32
+	MAC       string
+	MTU       int
+	MinMTU    int
+	MaxMTU    int
 }
 
-// Addr is one RTM_GETADDR reply for an AF_INET address: the interface
-// index, the IFA_LOCAL value (IFA_ADDRESS when no IFA_LOCAL exists, e.g.
-// point-to-point), and the fixed ifaddrmsg fields.
+// Addr is one RTM_GETADDR reply with the local IPv4 or IPv6 address,
+// interface index, prefix length, and scope.
 type Addr struct {
 	Index     int32
 	PrefixLen byte
 	Scope     byte
 	IPv4      string
+	IPv6      string
 }
 
 // seqCounter stamps requests so replies (and multipart DONE) can be
@@ -167,11 +157,15 @@ func align4(n int) int { return (n + 3) &^ 3 }
 // confirm it answers pid-0 requests (see test fixtures). Payloads are
 // always 4-aligned, so nlmsg_len needs no trailing padding.
 func buildRequest(msgType uint16, seq uint32, payload []byte) []byte {
+	return buildRequestFlags(msgType, nlmFDump|nlmFRequest, seq, payload)
+}
+
+func buildRequestFlags(msgType, flags uint16, seq uint32, payload []byte) []byte {
 	hdrLen := 16
 	b := make([]byte, align4(hdrLen+len(payload)))
 	binary.LittleEndian.PutUint32(b[0:], uint32(hdrLen+len(payload)))
 	binary.LittleEndian.PutUint16(b[4:], msgType)
-	binary.LittleEndian.PutUint16(b[6:], nlmFDump|nlmFRequest)
+	binary.LittleEndian.PutUint16(b[6:], flags)
 	binary.LittleEndian.PutUint32(b[8:], seq)
 	copy(b[hdrLen:], payload)
 	return b
@@ -257,11 +251,18 @@ func exchange(port uint32, req []byte, seq uint32) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	fd, err := syscall.Socket(afNetlink, sockRaw, int(port))
+	const linuxSockCloexec = 0x80000
+	fd, err := syscall.Socket(afNetlink, sockRaw|linuxSockCloexec, int(port))
 	if err != nil {
 		return nil, fmt.Errorf("netlink: open socket: %w", err)
 	}
 	defer func() { _ = syscall.Close(fd) }()
+	timeout := syscall.NsecToTimeval((3 * time.Second).Nanoseconds())
+	for _, option := range []int{linuxSOReceiveTimeout, linuxSOSendTimeout} {
+		if err := syscall.SetsockoptTimeval(fd, 1, option, &timeout); err != nil {
+			return nil, fmt.Errorf("netlink: set socket timeout: %w", err)
+		}
+	}
 
 	do := func(trap, a1, a2, a3, a4, a5, a6 uintptr) (uintptr, error) {
 		r1, _, errno := syscall.Syscall6(trap, a1, a2, a3, a4, a5, a6)
@@ -302,13 +303,21 @@ func exchange(port uint32, req []byte, seq uint32) ([]byte, error) {
 			}
 			switch m.typ {
 			case nlmsgDone:
+				if m.flags&0x10 != 0 { // NLM_F_DUMP_INTR
+					return nil, fmt.Errorf("netlink: kernel interrupted the dump")
+				}
+				if len(m.payload) >= 4 && binary.LittleEndian.Uint32(m.payload) != 0 {
+					errno, _ := nlmsgErr(m)
+					return nil, fmt.Errorf("netlink: incomplete dump: %w", errno)
+				}
 				done = true
 			case nlmsgError:
 				errno, ack := nlmsgErr(m)
 				if ack {
+					done = true
 					continue
 				}
-				return nil, fmt.Errorf("netlink: kernel error %v", errno)
+				return nil, fmt.Errorf("netlink: kernel error: %w", errno)
 			default:
 				out = append(out, m.raw...)
 				if m.flags&nlmFMulti == 0 {
@@ -372,7 +381,11 @@ func parseLink(payload []byte) (Link, error) {
 	if len(payload) < 16 {
 		return Link{}, fmt.Errorf("netlink: truncated ifinfomsg (%d bytes)", len(payload))
 	}
-	link := Link{Index: int32(binary.LittleEndian.Uint32(payload[4:]))}
+	link := Link{
+		Type:  binary.LittleEndian.Uint16(payload[2:]),
+		Index: int32(binary.LittleEndian.Uint32(payload[4:])),
+		Flags: binary.LittleEndian.Uint32(payload[8:]),
+	}
 	attrs, err := parseAttrs(payload[16:])
 	if err != nil {
 		return Link{}, err
@@ -381,6 +394,23 @@ func parseLink(payload []byte) (Link, error) {
 		switch a.typ {
 		case iflaIfname:
 			link.Name = cstring(a.data)
+		case iflaAddress:
+			link.MAC = net.HardwareAddr(a.data).String()
+		case iflaMTU, iflaMinMTU, iflaMaxMTU, iflaMaster:
+			if len(a.data) != 4 {
+				return Link{}, fmt.Errorf("netlink: malformed link attribute %d", a.typ)
+			}
+			n := binary.LittleEndian.Uint32(a.data)
+			switch a.typ {
+			case iflaMTU:
+				link.MTU = int(n)
+			case iflaMinMTU:
+				link.MinMTU = int(n)
+			case iflaMaxMTU:
+				link.MaxMTU = int(n)
+			case iflaMaster:
+				link.Master = int32(n)
+			}
 		case iflaOperstate:
 			if len(a.data) >= 1 {
 				link.OperState = a.data[0]
@@ -445,33 +475,42 @@ func parseAddr(payload []byte) (Addr, error) {
 	if err != nil {
 		return Addr{}, err
 	}
-	var local, secondary string
-	for _, a := range attrs {
-		if len(a.data) != 4 {
+	var local, peer netip.Addr
+	size := 4
+	if payload[0] == afinet6 {
+		size = 16
+	}
+	for _, attr := range attrs {
+		if attr.typ != ifaLocal && attr.typ != ifaAddress {
 			continue
 		}
-		ip := netip.AddrFrom4([4]byte{a.data[0], a.data[1], a.data[2], a.data[3]}).String()
-		switch a.typ {
-		case ifaLocal:
-			if local == "" {
-				local = ip
-			}
-		case ifaAddress:
-			if secondary == "" {
-				secondary = ip
-			}
+		if len(attr.data) != size {
+			return Addr{}, fmt.Errorf("netlink: invalid address on interface %d", addr.Index)
+		}
+		ip, _ := netip.AddrFromSlice(attr.data)
+		if attr.typ == ifaLocal {
+			local = ip
+		} else {
+			peer = ip
 		}
 	}
-	addr.IPv4 = local
-	if addr.IPv4 == "" {
-		addr.IPv4 = secondary
+	if !local.IsValid() {
+		local = peer
+	}
+	if !local.IsValid() {
+		return Addr{}, fmt.Errorf("netlink: missing address on interface %d", addr.Index)
+	}
+	if payload[0] == afInet {
+		addr.IPv4 = local.String()
+	} else {
+		addr.IPv6 = local.String()
 	}
 	return addr, nil
 }
 
 // parseAddrs extracts every RTM_NEWADDR message from a dump buffer,
-// keeping only AF_INET addresses (the `ip -4` parity filter).
-func parseAddrs(buf []byte) ([]Addr, error) {
+// keeping IPv4 and, if requested, IPv6 addresses.
+func parseAddrs(buf []byte, ipv6 bool) ([]Addr, error) {
 	msgs, err := parseMessages(buf)
 	if err != nil {
 		return nil, err
@@ -480,7 +519,10 @@ func parseAddrs(buf []byte) ([]Addr, error) {
 	for _, m := range msgs {
 		switch m.typ {
 		case rtmNewAddr:
-			if len(m.payload) < 1 || m.payload[0] != afInet {
+			if len(m.payload) < 1 {
+				return nil, fmt.Errorf("netlink: missing address family")
+			}
+			if m.payload[0] != afInet && (!ipv6 || m.payload[0] != afinet6) {
 				continue
 			}
 			addr, err := parseAddr(m.payload)
@@ -514,14 +556,14 @@ func dumpLinks() ([]Link, error) {
 	return links, nil
 }
 
-// dumpAddrs runs one RTM_GETADDR dump (all families, filtered AF_INET).
-func dumpAddrs() ([]Addr, error) {
+// dumpAddrs runs one RTM_GETADDR dump.
+func dumpAddrs(ipv6 bool) ([]Addr, error) {
 	seq := nextSeq()
 	buf, err := exchange(netlinkRoute, buildGetAddrRequest(seq), seq)
 	if err != nil {
 		return nil, fmt.Errorf("netlink: dump addresses: %w", err)
 	}
-	addrs, err := parseAddrs(buf)
+	addrs, err := parseAddrs(buf, ipv6)
 	if err != nil {
 		return nil, fmt.Errorf("netlink: parse addresses: %w", err)
 	}
@@ -545,6 +587,16 @@ func firstIPv4(addrs []Addr, ifindex int32) (string, bool) {
 // address display uses AddressQuery instead.
 func Links() ([]Link, error) {
 	return dumpLinks()
+}
+
+// Addresses lists IPv4 interface addresses with their kernel prefix and scope.
+func Addresses() ([]Addr, error) {
+	return dumpAddrs(false)
+}
+
+// AllAddresses lists IPv4 and IPv6 interface addresses in kernel dump order.
+func AllAddresses() ([]Addr, error) {
+	return dumpAddrs(true)
 }
 
 // AddressQuery returns the bare IPv4 address `ip -4 -o addr show dev
@@ -572,7 +624,7 @@ func AddressQuery(iface string) (string, error) {
 	if ifindex == 0 {
 		return "", fmt.Errorf("netlink: address query %q: no such interface", iface)
 	}
-	addrs, err := dumpAddrs()
+	addrs, err := dumpAddrs(false)
 	if err != nil {
 		return "", fmt.Errorf("netlink: address query %q: %w", iface, err)
 	}

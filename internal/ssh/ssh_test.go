@@ -170,25 +170,6 @@ func TestExecutorCommandErrors(t *testing.T) {
 	}
 }
 
-func TestStageBinaryCommandExact(t *testing.T) {
-	got, err := StageBinaryCommand("/home/spark/.spark-pair-logs/peer.Abc123")
-	if err != nil {
-		t.Fatalf("StageBinaryCommand: %v", err)
-	}
-	want := "set -e; cat > /home/spark/.spark-pair-logs/peer.Abc123/dgx.tmp; chmod 700 /home/spark/.spark-pair-logs/peer.Abc123/dgx.tmp; mv -f /home/spark/.spark-pair-logs/peer.Abc123/dgx.tmp /home/spark/.spark-pair-logs/peer.Abc123/dgx"
-	if got != want {
-		t.Errorf("StageBinaryCommand\ngot:  %q\nwant: %q", got, want)
-	}
-}
-
-func TestStageBinaryCommandErrors(t *testing.T) {
-	for _, dir := range []string{"", "relative/peer.Abc", "/tmp/\nbad", "/tmp/\x00bad"} {
-		if _, err := StageBinaryCommand(dir); err == nil {
-			t.Errorf("StageBinaryCommand(%q) = nil error, want rejection", dir)
-		}
-	}
-}
-
 func TestShellQuote(t *testing.T) {
 	cases := []struct {
 		in, want string

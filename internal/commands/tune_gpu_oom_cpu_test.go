@@ -151,9 +151,9 @@ func oomFake() *fakeRunner {
 		if name == "systemctl" && len(args) == 3 && args[0] == "is-active" && args[1] == "--quiet" {
 			return "", "", 0, nil
 		}
-		if name == "sudo" && len(args) >= 3 && args[0] == "systemctl" {
+		if name == "sudo" && len(args) >= 4 && args[1] == "_service-control" {
 			unit := args[len(args)-1]
-			switch args[1] {
+			switch args[2] {
 			case "stop":
 				if _, ok := active[unit]; ok {
 					active[unit] = "inactive"
@@ -230,19 +230,19 @@ func TestTuneGPUHappy(t *testing.T) {
 	if calls[0].Name != "nvidia-smi" {
 		t.Errorf("call 0 = %s, want pre-query nvidia-smi", calls[0].Name)
 	}
-	assertArgv(t, f, "sudo", 0, "systemctl", "daemon-reload")
-	assertArgv(t, f, "sudo", 1, "systemctl", "enable", "spark-gpu-persistence.service")
-	assertArgv(t, f, "sudo", 2, "systemctl", "restart", "spark-gpu-persistence.service")
+	assertServiceArgv(t, f, 0, "daemon-reload")
+	assertServiceArgv(t, f, 1, "enable", "spark-gpu-persistence.service")
+	assertServiceArgv(t, f, 2, "restart", "spark-gpu-persistence.service")
 	if calls[4].Name != "nvidia-smi" {
 		t.Errorf("call 4 = %s, want post-query nvidia-smi", calls[4].Name)
 	}
 	// Journal order: device inverse, service inverse, file inverse, then the
 	// oracle's disable --now undo.
 	journal := readJournalFile(t, runDir)
-	iDev := strings.Index(journal, "sudo nvidia-smi -i 0 -pm 1")
+	iDev := strings.Index(journal, `"restore_gpu","0","Enabled"`)
 	iSvc := strings.Index(journal, "restore_service")
-	iFile := strings.Index(journal, "_restore-snapshot")
-	iUndo := strings.Index(journal, "disable --now spark-gpu-persistence.service")
+	iFile := strings.Index(journal, "restore_snapshot")
+	iUndo := strings.Index(journal, `"disable_tune_unit","spark-gpu-persistence.service"`)
 	if iDev < 0 || iSvc < 0 || iFile < 0 || iUndo < 0 || iDev >= iSvc || iSvc >= iFile || iFile >= iUndo {
 		t.Errorf("journal order wrong:\n%s", journal)
 	}
@@ -382,7 +382,7 @@ func TestTuneGPUOmittedDevice(t *testing.T) {
 		t.Errorf("stderr = %q", serr)
 	}
 	journal := readJournalFile(t, runDir)
-	for _, want := range []string{"sudo nvidia-smi -i 0 -pm 1", "sudo nvidia-smi -i 1 -pm 0"} {
+	for _, want := range []string{`"restore_gpu","0","Enabled"`, `"restore_gpu","1","Disabled"`} {
 		if !strings.Contains(journal, want) {
 			t.Errorf("journal missing %q:\n%s", want, journal)
 		}
@@ -448,16 +448,16 @@ func TestTuneOOMHappy(t *testing.T) {
 	}
 	// systemd-oomd stop/disable runs before the install (oracle order:
 	// socket then service), then mkdir + earlyoom execs.
-	assertArgv(t, f, "sudo", 0, "systemctl", "stop", "systemd-oomd.socket")
-	assertArgv(t, f, "sudo", 1, "systemctl", "disable", "systemd-oomd.socket")
-	assertArgv(t, f, "sudo", 2, "systemctl", "disable", "--runtime", "systemd-oomd.socket")
-	assertArgv(t, f, "sudo", 3, "systemctl", "stop", "systemd-oomd.service")
-	assertArgv(t, f, "sudo", 4, "systemctl", "disable", "systemd-oomd.service")
-	assertArgv(t, f, "sudo", 5, "systemctl", "disable", "--runtime", "systemd-oomd.service")
+	assertServiceArgv(t, f, 0, "stop", "systemd-oomd.socket")
+	assertServiceArgv(t, f, 1, "disable", "systemd-oomd.socket")
+	assertServiceArgv(t, f, 2, "disable", "--runtime", "systemd-oomd.socket")
+	assertServiceArgv(t, f, 3, "stop", "systemd-oomd.service")
+	assertServiceArgv(t, f, 4, "disable", "systemd-oomd.service")
+	assertServiceArgv(t, f, 5, "disable", "--runtime", "systemd-oomd.service")
 	assertArgv(t, f, "sudo", 6, "mkdir", "-p", tune.EarlyoomDropInDir)
-	assertArgv(t, f, "sudo", 7, "systemctl", "daemon-reload")
-	assertArgv(t, f, "sudo", 8, "systemctl", "enable", "earlyoom")
-	assertArgv(t, f, "sudo", 9, "systemctl", "restart", "earlyoom")
+	assertServiceArgv(t, f, 7, "daemon-reload")
+	assertServiceArgv(t, f, 8, "enable", "earlyoom")
+	assertServiceArgv(t, f, 9, "restart", "earlyoom")
 	// The earlyoom verify ran (index shifts with the policy/oomd queries).
 	foundVerify := false
 	for _, c := range f.callsTo("systemctl") {
@@ -475,9 +475,9 @@ func TestTuneOOMHappy(t *testing.T) {
 		t.Errorf("restore_service lines = %d, want 3", n)
 	}
 	iSvc := strings.Index(journal, "restore_service")
-	iDef := strings.Index(journal, sysctl.EarlyoomDefaultPath)
-	iDir := strings.Index(journal, tune.EarlyoomDropInDir)
-	iOvr := strings.Index(journal, sysctl.EarlyoomOverridePath)
+	iDef := strings.Index(journal, tx.SnapshotName(sysctl.EarlyoomDefaultPath))
+	iDir := strings.Index(journal, tx.SnapshotName(tune.EarlyoomDropInDir))
+	iOvr := strings.Index(journal, tx.SnapshotName(sysctl.EarlyoomOverridePath))
 	if iSvc < 0 || iDef < 0 || iDir < 0 || iOvr < 0 {
 		t.Fatalf("journal missing lines:\n%s", journal)
 	}
@@ -632,17 +632,17 @@ func TestTuneCPUHappy(t *testing.T) {
 	if f.writes[0].Mode != 0o644 || !f.writes[0].Elevated {
 		t.Errorf("write mode = %o elevated = %v, want 644 true", f.writes[0].Mode, f.writes[0].Elevated)
 	}
-	assertArgv(t, f.fakeRunner, "sudo", 0, "systemctl", "daemon-reload")
-	assertArgv(t, f.fakeRunner, "sudo", 1, "systemctl", "enable", "spark-cpu-performance.service")
-	assertArgv(t, f.fakeRunner, "sudo", 2, "systemctl", "restart", "spark-cpu-performance.service")
+	assertServiceArgv(t, f.fakeRunner, 0, "daemon-reload")
+	assertServiceArgv(t, f.fakeRunner, 1, "enable", "spark-cpu-performance.service")
+	assertServiceArgv(t, f.fakeRunner, 2, "restart", "spark-cpu-performance.service")
 	// Journal order: governor inverses, service inverse, file inverse, then
 	// the oracle's disable --now undo.
 	journal := readJournalFile(t, runDir)
 	iGov0 := strings.Index(journal, "restore_governor")
 	iGov1 := strings.Index(journal[strings.Index(journal, "restore_governor")+1:], "restore_governor")
 	iSvc := strings.Index(journal, "restore_service")
-	iFile := strings.Index(journal, "_restore-snapshot")
-	iUndo := strings.Index(journal, "disable --now spark-cpu-performance.service")
+	iFile := strings.Index(journal, "restore_snapshot")
+	iUndo := strings.Index(journal, `"disable_tune_unit","spark-cpu-performance.service"`)
 	if iGov0 < 0 || iSvc < 0 || iFile < 0 || iUndo < 0 || iGov0 >= iSvc || iSvc >= iFile || iFile >= iUndo {
 		t.Errorf("journal order wrong:\n%s", journal)
 	}

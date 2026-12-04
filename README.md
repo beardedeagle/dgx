@@ -12,11 +12,14 @@ go build -o dgx ./cmd/dgx
 ./dgx pair spark-2.local --recommended
 ```
 
+Build on Linux ARM64 with `CGO_ENABLED=1` to include NVML telemetry.
+`dgx doctor` uses the NVIDIA driver library provided by Spark OS.
+
 Run as a regular user with sudo access — privilege escalation happens
 through scoped sudo helpers, never by running the binary as root. Nodes
 need distinct hostnames, the same username on every node, and LAN
-connectivity. Two nodes are cabled into the same physical QSFP port;
-three or more nodes go through a QSFP switch.
+connectivity. Use a QSFP switch, direct-connected links, or an already
+configured fabric.
 
 ## What it sets up
 
@@ -38,6 +41,11 @@ three or more nodes go through a QSFP switch.
 - **Serving** (`setup-vllm`, `vllm-up`, `vllm-down`, `sglang-up`,
   `sglang-down`): builds and distributes serving images, starts
   distributed inference from node 1, stops managed containers cluster-wide.
+  On a fabric that requires subnet-aware routing, the preflight checks
+  which NCCL library PyTorch and the serving backend load on each rank
+  before replacing a running deployment. For an image with an older
+  NCCL runtime, use `test-nccl` to validate a host library for the
+  read-only mount fallback.
 - **Mac access** (`mac`): SSH tunnels to the head node, model launch with
   a live accept/restore handshake, and workload tuning from your Mac.
 - **Utilities**: `grant` (add a client SSH key everywhere), `sync-models`
@@ -61,6 +69,15 @@ the snapshots needed to retry. To finish an interrupted recovery by hand:
 dgx recover <run-id>
 ```
 
+Recovery uses DGX's own transaction records. A resumed run retries any
+unfinished undo operations or accepted peer cleanup.
+
+`dgx harden-sudo` installs two root-owned copies of the DGX executable
+for passwordless network reset and MTU changes. This keeps the
+privileged operations scoped when autotuning across peers. The first
+fstab rewrite saves its preimage under `~/.spark-pair-logs/baseline-fstab/`
+for recovery by `dgx purge`.
+
 ## Environment
 
 | Variable | Purpose | Default |
@@ -69,7 +86,7 @@ dgx recover <run-id>
 | `SPARK_MTU_CANDIDATES` / `SPARK_MTU_TRIALS` | Autotune sweep | `1500 9000` / `2` |
 | `SPARK_VLLM_IMAGE` / `SPARK_SGLANG_IMAGE` | Serving images | see `dgx --help` |
 | `SPARK_STARTUP_TIMEOUT` | Server startup deadline (s) | `900` |
-| `SPARK_DEBUG=1` | Verbose diagnostics | off |
+| `SPARK_DEBUG=1` | Redacted command and subprocess tracing on stderr | off |
 
 ## Development
 
@@ -82,14 +99,30 @@ govulncheck ./...
 gofmt -l .
 ```
 
-Peer SSH goes through the Go ssh SDK (no `ssh` binary), GPU telemetry
-through NVML, and Linux queries through netlink — the binary has no
-external tool dependencies at runtime beyond the host OS tools it
-configures (apt, netplan, docker, systemctl).
+Set `DGX_ORACLE` to the absolute path to `spark-pair-setup.sh` to run the
+Bash comparisons on Linux. The full pairing comparison also requires
+`DGX_EQUIV_PAIRING=1` and a disposable privileged Linux container started
+with `--network none`. Run `go test ./internal/equiv -run TestOraclePairingDiff`
+as root in that container. The fixture uses a `dgx-test` user and group
+(UID and GID 1000), OpenSSH, iproute2, iputils, sudo, Netplan, D-Bus, and Python
+with PyYAML. Both CLIs run as the unprivileged fixture user in two virtual
+nodes with separate management and fabric links.
+
+Pairing uses the Go SSH SDK, Linux netlink, and the kernel's RDMA inventory.
+Existing-fabric registration reads the peer inventory through the staged DGX
+binary. Local host tuning and recovery control systemd over D-Bus, using sudo
+for service mutations. Netplan applies network changes over the system bus. The Netplan CLI validates staged
+configurations in an isolated directory. Serving checks run the NCCL
+probe with the serving image's Python runtime, where PyTorch and the
+inference engine load their libraries. Ray startup also uses the
+image's Ray API to count live nodes. When the current login has a stale
+Docker group, serving can use sudo to start a Docker client as the same
+user with the Docker group.
 
 ## Status
 
-Switched-fabric pairing, all tuning/benchmark/NCCL/serving commands, Mac
-commands, grant/purge, and model sync are implemented and unit-tested.
-Direct-mesh provisioning and existing-fabric registration validate and
-discover peers but stop before applying, pending hardware verification.
+Switched, direct-mesh, and existing-fabric pairing are covered by the
+offline Bash/Go comparison, including rejected votes and commit retries.
+The tuning, benchmark, NCCL, serving, Mac, grant, purge, and model sync
+commands are implemented and unit-tested. Spark hardware verification
+remains pending.

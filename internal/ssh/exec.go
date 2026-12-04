@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	osuser "os/user"
 	"path/filepath"
@@ -61,11 +62,8 @@ func Run(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) 
 // RunWithConfig executes the remote command in cfg over a cached or
 // fresh SDK client and returns the remote command's exit code.
 //
-// The exec string is cfg.RemoteCommand joined with single spaces,
-// exactly as the ssh binary joins its command words before the remote
-// shell runs them, so a doctor "bash -s" probe (["bash", "-s"] with
-// the script on stdin) keeps identical semantics, and a single
-// RunCommand string passed as one element is preserved verbatim.
+// The exec string joins cfg.RemoteCommand with spaces, as OpenSSH does.
+// Callers quote literal arguments before sending a remote command.
 // Stdin/stdout/stderr semantics match Run. A cfg with no remote
 // command is establish-only when multiplexing or background flags are
 // set (dial and return 0, caching the client when ControlMaster or
@@ -139,7 +137,7 @@ func RunWithConfig(cfg Config, stdin io.Reader, stdout, stderr io.Writer) (int, 
 		// (peer restarted, network went, keepalive missed it).
 		// Evict it and retry once on a fresh dial, as an OpenSSH
 		// control master would reconnect.
-		evictCachedClient(effUser, dialHost, port)
+		evictCachedClient(cfg, effUser, dialHost, port)
 		_ = client.Close()
 		fresh, freshCached, freshStop, dialErr := getOrDialClient(cfg, effUser, dialHost, port, auth, hostCB)
 		if dialErr != nil {
@@ -221,6 +219,15 @@ func validateConfig(cfg Config) error {
 	if cfg.Port < 0 || cfg.Port > 65535 {
 		return fmt.Errorf("ssh: run: port %d is out of range", cfg.Port)
 	}
+	if cfg.LocalAddress != "" {
+		ip, err := netip.ParseAddr(cfg.LocalAddress)
+		if err != nil || !ip.Is4() || ip.IsUnspecified() {
+			return fmt.Errorf("ssh: run: invalid local IPv4 address")
+		}
+	}
+	if strings.ContainsAny(cfg.HostKeyAlias, "\x00 \t\n\r,[]*?!\\/") {
+		return fmt.Errorf("ssh: run: invalid host key alias")
+	}
 	for _, s := range []string{cfg.User, cfg.Host, cfg.StrictHostKeyChecking, cfg.ControlSocketPath} {
 		if strings.ContainsRune(s, '\x00') {
 			return fmt.Errorf("ssh: run: argument contains NUL byte")
@@ -252,7 +259,10 @@ func resolveConnection(cfg Config) (user, dialHost string, port int, identityFil
 	dialHost = cfg.Host
 	policy = cfg.StrictHostKeyChecking
 	identityFiles = append([]string(nil), cfg.IdentityFiles...)
-	fileCfg := resolveSSHConfig(cfg.Host)
+	var fileCfg fileConfig
+	if !cfg.IgnoreConfig {
+		fileCfg = resolveSSHConfig(cfg.Host)
+	}
 	// ssh_config HostName is the dial host when the caller passed an
 	// alias (for example sync-spark-1 -> spark-1.local).
 	if fileCfg.HostName != "" {
@@ -282,23 +292,22 @@ func resolveConnection(cfg Config) (user, dialHost string, port int, identityFil
 
 // authMethodsFor builds the auth methods: publickey first (explicit files,
 // then ssh_config identity files, then the default ~/.ssh/id_* files,
-// matching the binary), then — unless BatchMode is set — keyboard-
-// interactive prompting on /dev/tty (the oracle's first-pair password
-// prompt). BatchMode never prompts, and passphrase-protected keys are
-// skipped, never prompted for. ssh-agent is not consulted (a key that
-// lives only in an agent therefore fails closed, unlike the binary).
+// matching the binary) and agent keys, then keyboard-interactive and
+// password authentication on /dev/tty. BatchMode never prompts.
 func authMethodsFor(cfg Config, user, host string, identityFiles []string) ([]ssh.AuthMethod, error) {
 	files := append([]string(nil), identityFiles...)
-	for _, p := range defaultIdentityFiles() {
-		found := false
-		for _, f := range files {
-			if f == p {
-				found = true
-				break
+	if !cfg.IdentitiesOnly {
+		for _, p := range defaultIdentityFiles() {
+			found := false
+			for _, f := range files {
+				if f == p {
+					found = true
+					break
+				}
 			}
-		}
-		if !found {
-			files = append(files, p)
+			if !found {
+				files = append(files, p)
+			}
 		}
 	}
 	var methods []ssh.AuthMethod
@@ -311,10 +320,12 @@ func authMethodsFor(cfg Config, user, host string, identityFiles []string) ([]ss
 		}
 		methods = append(methods, ssh.PublicKeys(signer))
 	}
-	if agentConn := agentDialer(); agentConn != nil {
-		ac := agent.NewClient(agentConn)
-		if signers, err := ac.Signers(); err == nil && len(signers) > 0 {
-			methods = append(methods, ssh.PublicKeysCallback(ac.Signers))
+	if !cfg.IdentitiesOnly {
+		if agentConn := agentDialer(); agentConn != nil {
+			ac := agent.NewClient(agentConn)
+			if signers, err := ac.Signers(); err == nil && len(signers) > 0 {
+				methods = append(methods, ssh.PublicKeysCallback(ac.Signers))
+			}
 		}
 	}
 	if !cfg.BatchMode {
@@ -329,6 +340,9 @@ func authMethodsFor(cfg Config, user, host string, identityFiles []string) ([]ss
 			}
 			return answers, nil
 		}))
+		methods = append(methods, ssh.RetryableAuthMethod(ssh.PasswordCallback(func() (string, error) {
+			return ttyPassword(user, host)
+		}), 3))
 	}
 	if len(methods) == 0 {
 		if lastErr != nil {
@@ -553,17 +567,42 @@ func appendKnownHost(path, address string, key ssh.PublicKey) error {
 // resolved HostName (for example spark-1.local), not the alias.
 func dialClient(cfg Config, user, dialHost string, port int, auth []ssh.AuthMethod, hostCB ssh.HostKeyCallback) (*ssh.Client, error) {
 	addr := net.JoinHostPort(dialHost, strconv.Itoa(port))
-	dialer := net.Dialer{Timeout: cfg.ConnectTimeout}
+	var dialer net.Dialer
+	if cfg.LocalAddress != "" {
+		dialer.LocalAddr = &net.TCPAddr{IP: net.ParseIP(cfg.LocalAddress).To4()}
+	}
+	if cfg.ConnectTimeout > 0 {
+		dialer.Deadline = time.Now().Add(cfg.ConnectTimeout)
+	}
 	nConn, err := dialTCP(dialer, dialHost, port)
 	if err != nil {
 		return nil, fmt.Errorf("ssh: run: dial %s: %w", addr, err)
 	}
+	if !dialer.Deadline.IsZero() {
+		if err := nConn.SetDeadline(dialer.Deadline); err != nil {
+			_ = nConn.Close()
+			return nil, fmt.Errorf("ssh: run: set handshake deadline %s: %w", addr, err)
+		}
+	}
 	clientConfig := &ssh.ClientConfig{
-		User:            user,
-		Auth:            auth,
-		HostKeyCallback: hostCB,
-		Timeout:         cfg.ConnectTimeout,
-		ClientVersion:   "SSH-2.0-dgx",
+		User: user,
+		Auth: auth,
+		HostKeyCallback: func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+			if hostCB == nil {
+				return errors.New("missing host key verification")
+			}
+			if cfg.HostKeyAlias != "" {
+				// OpenSSH looks up the alias without the dial port.
+				hostname = net.JoinHostPort(cfg.HostKeyAlias, "22")
+			}
+			if err := hostCB(hostname, remote, key); err != nil {
+				return err
+			}
+			// ConnectTimeout covers the initial key exchange, not a user
+			// entering a password or a running command.
+			return nConn.SetDeadline(time.Time{})
+		},
+		ClientVersion: "SSH-2.0-dgx",
 		// OpenSSH prefers ed25519 first; the SDK defaults to ecdsa
 		// first, which would negotiate a different host key than the
 		// binary and strictly mismatch (for example a host known
@@ -627,16 +666,20 @@ type cachedClient struct {
 	expires time.Time
 }
 
-// clientCache holds the multiplexed clients keyed by
-// "user@host:port". It is process-global by design (the
-// ControlPersist equivalent) and never holds failed dials.
-var clientCache sync.Map // string -> *cachedClient
+// clientCache is the process-local ControlPersist equivalent.
+var clientCache sync.Map // clientCacheKey -> *cachedClient
 
-// cacheKey is the cache identity for one target: the dial user and
-// the dial host/port (not the alias, so an alias and its HostName
-// share one connection).
-func cacheKey(user, dialHost string, port int) string {
-	return user + "@" + net.JoinHostPort(dialHost, strconv.Itoa(port))
+type clientCacheKey struct {
+	user, destination, localAddress, hostKeyAlias string
+	identitiesOnly, ignoreConfig                  bool
+}
+
+func cacheKey(cfg Config, user, dialHost string, port int) clientCacheKey {
+	return clientCacheKey{
+		user: user, destination: net.JoinHostPort(dialHost, strconv.Itoa(port)),
+		localAddress: cfg.LocalAddress, hostKeyAlias: cfg.HostKeyAlias,
+		identitiesOnly: cfg.IdentitiesOnly, ignoreConfig: cfg.IgnoreConfig,
+	}
 }
 
 // getOrDialClient returns the cached client for the target when
@@ -656,7 +699,7 @@ func getOrDialClient(cfg Config, user, dialHost string, port int, auth []ssh.Aut
 		}
 		return client, false, noop, nil
 	}
-	key := cacheKey(user, dialHost, port)
+	key := cacheKey(cfg, user, dialHost, port)
 	if value, ok := clientCache.Load(key); ok {
 		entry := value.(*cachedClient)
 		if entry.expires.IsZero() || time.Now().Before(entry.expires) {
@@ -707,8 +750,8 @@ func getOrDialClient(cfg Config, user, dialHost string, port int, auth []ssh.Aut
 
 // evictCachedClient removes one entry and stops its keepalive and
 // connection. It backs the dead-cached-client retry.
-func evictCachedClient(user, dialHost string, port int) {
-	key := cacheKey(user, dialHost, port)
+func evictCachedClient(cfg Config, user, dialHost string, port int) {
+	key := cacheKey(cfg, user, dialHost, port)
 	if value, ok := clientCache.LoadAndDelete(key); ok {
 		entry := value.(*cachedClient)
 		entry.stop()

@@ -1,381 +1,486 @@
 package fabric
 
 import (
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 )
 
-// DirectMeshInventory mirrors the mesh_inventory JSON shape (name, control,
-// management, ports, routes) produced over management SSH.
+// DirectMeshPort identifies one RoCE interface and its current IPv4 and MTU.
+type DirectMeshPort struct {
+	Mac       string   `json:"mac"`
+	HCA       string   `json:"hca"`
+	Addresses []string `json:"addresses"`
+	MTU       int      `json:"mtu"`
+	MinMTU    int      `json:"min_mtu"`
+	MaxMTU    int      `json:"max_mtu"`
+}
+
+// DirectMeshInventory holds the authenticated management address, RoCE ports
+// and IPv4 routing table from one participant.
 type DirectMeshInventory struct {
-	Name       string `json:"name"`
-	Control    string `json:"control"`
-	Management string `json:"management"`
-	Ports      map[string]struct {
-		Mac       string   `json:"mac"`
-		HCA       string   `json:"hca"`
-		Addresses []string `json:"addresses"`
-		MTU       int      `json:"mtu"`
-		MinMTU    int      `json:"min_mtu"`
-		MaxMTU    int      `json:"max_mtu"`
-	} `json:"ports"`
-	Routes []map[string]any `json:"routes"`
+	Name       string                    `json:"name"`
+	Control    string                    `json:"control"`
+	Management string                    `json:"management"`
+	Ports      map[string]DirectMeshPort `json:"ports"`
+	Routes     []map[string]any          `json:"routes"`
 }
 
 var reIfaceName = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
+var reMeshPort = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,14}$`)
+var reMeshHCA = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 var reMAC = regexp.MustCompile(`^[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}:[0-9a-f]{2}$`)
 
-// PlanDirectFabric allocates the direct mesh /30s and writes the per-node
-// mesh artifacts for roster/directory/base/mtu. Prior is the parsed prior
-// netplan; takingSync reports retiring a Sync file.
-func PlanDirectFabric(roster, directory, base, mtu string, prior DirectPrior, takingSync bool) error {
-	return planDirectFabric(roster, directory, base, mtu, prior, takingSync)
+type meshEndpoint struct{ host, iface string }
+type meshEdge struct{ left, right meshEndpoint }
+type meshPlanRoute struct {
+	prefix netip.Prefix
+	owner  meshEndpoint
 }
 
-func planDirectFabric(roster, directory, base, mtu string, prior DirectPrior, takingSync bool) error {
-	nodes := make(map[string]struct {
-		rank     int
-		control  string
-		mgmtAddr netip.Addr
-		mgmtNet  netip.Prefix
-	})
-	// ports records per-iface hca and mtu for link MTU selection.
-	type portInfo struct {
-		hca string
-		mtu int
+func compareEndpoints(a, b meshEndpoint) int {
+	if order := strings.Compare(a.host, b.host); order != 0 {
+		return order
 	}
-	ports := make(map[string]map[string]portInfo)
-	observations := make(map[string]map[string][]string)
-	rankOf := make(map[string]int)
-	seenMACs := make(map[string]string)
-	macByEnd := make(map[string]string)
-	var order []string
-	for _, entry := range strings.Fields(roster) {
-		name, rankStr, ok := strings.Cut(entry, "=")
-		if !ok {
-			return fmt.Errorf("fabric: direct plan: invalid roster")
-		}
-		if strings.EqualFold(name, "local") {
-			return fmt.Errorf("fabric: direct plan: local reserved")
-		}
-		rank, err := strconv.Atoi(rankStr)
-		if err != nil {
-			return fmt.Errorf("fabric: direct plan: invalid roster")
-		}
-		rawInv, err := os.ReadFile(filepath.Join(directory, fmt.Sprintf("mesh-inventory-%d", rank)))
-		if err != nil {
-			return err
-		}
-		var inv DirectMeshInventory
-		if err := json.Unmarshal(rawInv, &inv); err != nil {
-			return fmt.Errorf("fabric: direct plan: inventory: %w", err)
-		}
-		rawProbe, err := os.ReadFile(filepath.Join(directory, fmt.Sprintf("mesh-probe-%d", rank)))
-		if err != nil {
-			return err
-		}
-		var probe map[string][]string
-		if err := json.Unmarshal(rawProbe, &probe); err != nil {
-			return fmt.Errorf("fabric: direct plan: probe: %w", err)
-		}
-		if inv.Name != name {
-			return fmt.Errorf("fabric: direct plan: %s: identity mismatch", name)
-		}
-		if !reIfaceName.MatchString(inv.Control) {
-			return fmt.Errorf("fabric: direct plan: %s: invalid control", name)
-		}
-		mgmt, err := netip.ParsePrefix(inv.Management)
-		var mgmtAddr netip.Addr
-		var mgmtNet netip.Prefix
-		if err != nil {
-			addr, err2 := netip.ParseAddr(inv.Management)
-			if err2 != nil {
-				return fmt.Errorf("fabric: direct plan: %s: invalid management", name)
-			}
-			mgmtAddr = addr
-			mgmtNet = netip.PrefixFrom(addr, 24).Masked()
-		} else {
-			mgmtAddr = mgmt.Addr()
-			mgmtNet = mgmt.Masked()
-		}
-		nodes[name] = struct {
-			rank     int
-			control  string
-			mgmtAddr netip.Addr
-			mgmtNet  netip.Prefix
-		}{rank: rank, control: inv.Control, mgmtAddr: mgmtAddr, mgmtNet: mgmtNet}
-		rankOf[name] = rank
-		order = append(order, name)
-		ports[name] = make(map[string]portInfo)
-		observations[name] = make(map[string][]string)
-		for iface, pp := range inv.Ports {
-			mac := strings.ToLower(pp.Mac)
-			if !reMAC.MatchString(mac) {
-				return fmt.Errorf("fabric: direct plan: %s/%s: invalid MAC", name, iface)
-			}
-			if _, dup := seenMACs[mac]; dup {
-				return fmt.Errorf("fabric: direct plan: duplicate MAC")
-			}
-			seenMACs[mac] = name + "/" + iface
-			macByEnd[name+"/"+iface] = mac
-			ports[name][iface] = portInfo{hca: pp.HCA, mtu: pp.MTU}
-			obs := probe[iface]
-			if len(obs) == 0 {
-				return fmt.Errorf("fabric: direct plan: %s/%s: no neighbor", name, iface)
-			}
-			observations[name][iface] = obs
-		}
+	return strings.Compare(a.iface, b.iface)
+}
+
+// PlanDirectFabric validates reciprocal link observations, preserves safe
+// addresses, and writes each participant's direct plan and trust aliases.
+func PlanDirectFabric(roster, directory, base, mtu string, _ DirectPrior, _ bool) error {
+	entries, err := ParseRoster(roster)
+	if err != nil || len(entries) < 2 {
+		return fmt.Errorf("fabric: direct plan: invalid roster: %v", err)
 	}
-	if len(nodes) < 2 {
-		return fmt.Errorf("fabric: direct plan: need two nodes")
-	}
-	var mgmtNet netip.Prefix
-	first := true
-	for _, v := range nodes {
-		if first {
-			mgmtNet = v.mgmtNet
-			first = false
-		} else if v.mgmtNet != mgmtNet {
-			return fmt.Errorf("fabric: direct plan: subnet mismatch")
-		}
-	}
-	var pools []netip.Prefix
-	if base != "" {
-		b, err := netip.ParsePrefix(base + ".0.0/16")
-		if err != nil {
-			return fmt.Errorf("fabric: direct plan: invalid base")
-		}
-		pools = []netip.Prefix{b.Masked()}
-		private := []netip.Prefix{mustPrefix("10.0.0.0/8"), mustPrefix("172.16.0.0/12"), mustPrefix("192.168.0.0/16")}
-		ok := false
-		for _, pn := range private {
-			if pn.Contains(pools[0].Addr()) {
-				ok = true
-				break
-			}
-		}
-		if !ok {
-			return fmt.Errorf("fabric: direct plan: SPARK_BASE must select a private /16")
-		}
-	} else {
-		for s := 200; s <= 250; s++ {
-			p, _ := netip.ParsePrefix(fmt.Sprintf("10.%d.0.0/16", s))
-			pools = append(pools, p.Masked())
-		}
-	}
-	// Build one edge per observed lane (parallel cables stay separate).
-	type edge struct{ left, right string }
-	var edges []edge
-	seenEdge := map[string]bool{}
-	for _, name := range order {
-		for peer := range nodes {
-			if name == peer {
-				continue
-			}
-			for iface := range ports[name] {
-				for _, mac := range observations[name][iface] {
-					if peerEnd, ok := seenMACs[strings.ToLower(mac)]; ok {
-						peerName, _, _ := strings.Cut(peerEnd, "/")
-						if peerName == peer {
-							key := name + "/" + iface + "|" + peerEnd
-							rev := peerEnd + "|" + name + "/" + iface
-							if seenEdge[key] || seenEdge[rev] {
-								continue
-							}
-							seenEdge[key] = true
-							edges = append(edges, edge{left: name + "/" + iface, right: peerEnd})
-						}
-					}
-				}
-			}
-		}
-	}
-	sort.Slice(edges, func(i, j int) bool {
-		if edges[i].left != edges[j].left {
-			return edges[i].left < edges[j].left
-		}
-		return edges[i].right < edges[j].right
-	})
-	// Allocate /30s sequentially: left gets .1, right gets .2.
-	addresses := make(map[string]netip.Addr)
-	applMTU := make(map[string]int)
-	appliedMTU := applMTU
-	allocated := []netip.Prefix{}
-	var occupied []netip.Prefix
-	for _, e := range edges {
-		ln, li, _ := strings.Cut(e.left, "/")
-		rn, ri, _ := strings.Cut(e.right, "/")
-		var target int
-		if mtu != "" {
-			v, err := strconv.Atoi(mtu)
+	nodes := make(map[string]DirectMeshInventory)
+	ports := make(map[meshEndpoint]DirectMeshPort)
+	macs := make(map[string]meshEndpoint)
+	observation := make(map[meshEndpoint][]string)
+	managementIPs := make(map[netip.Addr]bool)
+	var managementNetwork netip.Prefix
+	var routes []meshPlanRoute
+	for _, entry := range entries {
+		var node DirectMeshInventory
+		var seen map[string][]string
+		for _, input := range []struct {
+			kind string
+			dst  any
+		}{
+			{"mesh-inventory-", &node}, {"mesh-probe-", &seen},
+		} {
+			raw, err := os.ReadFile(filepath.Join(directory, input.kind+strconv.Itoa(entry.Node)))
 			if err != nil {
-				return fmt.Errorf("fabric: direct plan: invalid mtu")
+				return err
 			}
-			target = v
-		} else {
-			a := ports[ln][li].mtu
-			b := ports[rn][ri].mtu
-			if a == 0 {
-				a = b
-			}
-			if b == 0 {
-				b = a
-			}
-			target = a
-			if b < target {
-				target = b
-			}
-			if target == 0 {
-				target = 9000
+			if err := json.Unmarshal(raw, input.dst); err != nil {
+				return fmt.Errorf("fabric: direct plan %s: %w", entry.Name, err)
 			}
 		}
-		appliedMTU[e.left] = target
-		appliedMTU[e.right] = target
-		if _, ok := addresses[e.left]; ok {
-			continue
+		if strings.EqualFold(entry.Name, "local") || entry.Name != node.Name || !reIfaceName.MatchString(node.Control) ||
+			len(node.Ports) == 0 || len(seen) != len(node.Ports) || node.Routes == nil {
+			return fmt.Errorf("fabric: direct plan: invalid inventory on %s", entry.Name)
 		}
-		net, err := allocFree30(pools, occupied, allocated)
+		management, err := netip.ParsePrefix(node.Management)
+		if err != nil || !management.Addr().Is4() || managementIPs[management.Addr()] ||
+			managementNetwork.IsValid() && managementNetwork != management.Masked() {
+			return fmt.Errorf("fabric: direct plan: participants need distinct wired IPv4 addresses on one management subnet")
+		}
+		managementNetwork = management.Masked()
+		managementIPs[management.Addr()] = true
+		routes = append(routes, meshPlanRoute{prefix: managementNetwork})
+		for iface, port := range node.Ports {
+			first, _ := strconv.ParseUint(strings.SplitN(port.Mac, ":", 2)[0], 16, 8)
+			if iface == node.Control || !reMeshPort.MatchString(iface) || !reMeshHCA.MatchString(port.HCA) ||
+				!reMAC.MatchString(port.Mac) || port.Mac == "00:00:00:00:00:00" || first&1 != 0 ||
+				len(seen[iface]) == 0 || macs[port.Mac].host != "" {
+				return fmt.Errorf("fabric: direct plan: invalid, duplicate or unobserved port %s/%s", entry.Name, iface)
+			}
+			end := meshEndpoint{entry.Name, iface}
+			macs[port.Mac], ports[end], observation[end] = end, port, seen[iface]
+		}
+		nodeRoutes, err := directPlanRoutes(node)
 		if err != nil {
 			return err
 		}
-		hosts := hostsOf(net)
-		if len(hosts) < 2 {
-			return fmt.Errorf("fabric: direct plan: bad /30")
-		}
-		addresses[e.left] = hosts[0]
-		addresses[e.right] = hosts[1]
-		occupied = append(occupied, net)
-		allocated = append(allocated, net)
+		routes = append(routes, nodeRoutes...)
+		nodes[entry.Name] = node
 	}
-	if err := os.WriteFile(filepath.Join(directory, "mesh-management-subnet"), []byte(mgmtNet.String()+"\n"), 0o600); err != nil {
+	edges, err := directMeshEdges(ports, macs, observation)
+	if err != nil {
 		return err
 	}
-	// Write per-node files
-	for _, name := range order {
-		rank := rankOf[name]
-		hosts := []string{"# spark-pair-begin"}
-		for _, other := range order {
-			hosts = append(hosts, fmt.Sprintf("%s %s-mgmt", nodes[other].mgmtAddr.String(), other))
+	if err := checkMeshConnected(entries, edges); err != nil {
+		return err
+	}
+	pools, err := directAddressPools(base)
+	if err != nil {
+		return err
+	}
+	address, mtus, err := directMeshAddresses(edges, ports, routes, pools, base != "", mtu)
+	if err != nil {
+		return err
+	}
+	return writeDirectPlan(directory, entries, nodes, edges, ports, address, mtus, managementNetwork)
+}
+
+func directPlanRoutes(node DirectMeshInventory) ([]meshPlanRoute, error) {
+	var routes []meshPlanRoute
+	for _, row := range node.Routes {
+		text, ok := row["dst"].(string)
+		if !ok {
+			return nil, fmt.Errorf("fabric: direct plan: %s has an invalid destination route", node.Name)
 		}
-		var config []string
-		var paths []string
-		var hcas []string
-		counts := make(map[string]int)
+		dev, _ := row["dev"].(string)
+		_, mayOwn := node.Ports[dev]
+		if text == "default" || text == "0.0.0.0/0" {
+			if hops, ok := row["nexthops"].([]any); ok {
+				for _, value := range hops {
+					hop, _ := value.(map[string]any)
+					name, _ := hop["dev"].(string)
+					_, fabricPort := node.Ports[name]
+					mayOwn = mayOwn || fabricPort
+				}
+			}
+			if mayOwn {
+				return nil, fmt.Errorf("fabric: direct plan: %s default route uses a fabric port", node.Name)
+			}
+			continue
+		}
+		prefix, err := netip.ParsePrefix(text)
+		if address, addrErr := netip.ParseAddr(text); err != nil && addrErr == nil && address.Is4() {
+			prefix, err = netip.PrefixFrom(address, 32), nil
+		}
+		if err != nil || !prefix.Addr().Is4() {
+			return nil, fmt.Errorf("fabric: direct plan: invalid IPv4 route %q on %s", text, node.Name)
+		}
+		path := meshPlanRoute{prefix: prefix.Masked()}
+		kind, _ := row["type"].(string)
+		_, hasGateway := row["gateway"]
+		_, hasHops := row["nexthops"]
+		if mayOwn && row["protocol"] == "kernel" && !hasGateway && !hasHops &&
+			(kind == "" || kind == "local" || kind == "broadcast" || kind == "unicast") {
+			path.owner = meshEndpoint{node.Name, dev}
+		}
+		routes = append(routes, path)
+	}
+	return routes, nil
+}
+
+func directMeshEdges(ports map[meshEndpoint]DirectMeshPort, macs map[string]meshEndpoint, observations map[meshEndpoint][]string) ([]meshEdge, error) {
+	adjacent := make(map[meshEndpoint]map[meshEndpoint]bool)
+	var ordered []meshEndpoint
+	for end, seen := range observations {
+		ordered = append(ordered, end)
+		adjacent[end] = make(map[meshEndpoint]bool)
+		for _, mac := range seen {
+			peer, known := macs[mac]
+			if !known {
+				return nil, fmt.Errorf("fabric: direct plan: unknown port %s seen on %s/%s", mac, end.host, end.iface)
+			}
+			adjacent[end][peer] = true
+		}
+	}
+	for end, peers := range adjacent {
+		for peer := range peers {
+			if !adjacent[peer][end] {
+				return nil, fmt.Errorf("fabric: direct plan: direct-link observations are not reciprocal")
+			}
+		}
+	}
+	slices.SortFunc(ordered, compareEndpoints)
+	visited := make(map[meshEndpoint]bool)
+	var edges []meshEdge
+	for _, start := range ordered {
+		if visited[start] {
+			continue
+		}
+		segment := make(map[string][]meshEndpoint)
+		pending := []meshEndpoint{start}
+		for len(pending) > 0 {
+			end := pending[len(pending)-1]
+			pending = pending[:len(pending)-1]
+			if visited[end] {
+				continue
+			}
+			visited[end] = true
+			segment[end.host] = append(segment[end.host], end)
+			for peer := range adjacent[end] {
+				pending = append(pending, peer)
+			}
+		}
+		if len(segment) != 2 {
+			return nil, fmt.Errorf("fabric: direct plan: a direct segment must contain two nodes")
+		}
+		var names []string
+		for name := range segment {
+			names = append(names, name)
+		}
+		slices.Sort(names)
+		left, right := segment[names[0]], segment[names[1]]
+		if len(left) != len(right) {
+			return nil, fmt.Errorf("fabric: direct plan: ambiguous port observations within a segment")
+		}
+		for _, a := range left {
+			for _, b := range right {
+				if !adjacent[a][b] {
+					return nil, fmt.Errorf("fabric: direct plan: ambiguous port observations within a segment")
+				}
+			}
+		}
+		laneNet := func(end meshEndpoint) netip.Addr {
+			if addresses := ports[end].Addresses; len(addresses) > 0 {
+				if p, err := netip.ParsePrefix(addresses[0]); err == nil {
+					return p.Masked().Addr()
+				}
+			}
+			return netip.Addr{}
+		}
+		compareLanes := func(a, b meshEndpoint) int {
+			if order := laneNet(a).Compare(laneNet(b)); order != 0 {
+				return order
+			}
+			return strings.Compare(a.iface, b.iface)
+		}
+		slices.SortFunc(left, compareLanes)
+		slices.SortFunc(right, compareLanes)
+		for i := range left {
+			edges = append(edges, meshEdge{left[i], right[i]})
+		}
+	}
+	slices.SortFunc(edges, func(a, b meshEdge) int {
+		if order := compareEndpoints(a.left, b.left); order != 0 {
+			return order
+		}
+		return compareEndpoints(a.right, b.right)
+	})
+	return edges, nil
+}
+
+func checkMeshConnected(entries []RosterEntry, edges []meshEdge) error {
+	visited := map[string]bool{entries[0].Name: true}
+	for changed := true; changed; {
+		changed = false
 		for _, e := range edges {
-			for _, dir := range []struct{ me, peer string }{{e.left, e.right}, {e.right, e.left}} {
-				meName, meIface, _ := strings.Cut(dir.me, "/")
-				if meName != name {
-					continue
-				}
-				peerName, _, _ := strings.Cut(dir.peer, "/")
-				idx := counts[peerName]
-				counts[peerName]++
-				own := addresses[dir.me].String() + "/30"
-				other := addresses[dir.peer].String()
-				hosts = append(hosts, fmt.Sprintf("%s %s-cx%d", other, peerName, idx))
-				config = append(config, fmt.Sprintf("%s\t%s\t%d", meIface, own, appliedMTU[dir.me]))
-				peerMAC := macByEnd[dir.peer]
-				paths = append(paths, fmt.Sprintf("%s\t%s\t%s\t%s\t%s", meIface, own, peerName, other, peerMAC))
-				if pi, ok := ports[name][meIface]; ok {
-					hcas = append(hcas, pi.hca)
-				}
+			if visited[e.left.host] != visited[e.right.host] {
+				visited[e.left.host], visited[e.right.host], changed = true, true, true
 			}
 		}
-		hosts = append(hosts, "# spark-pair-end")
-		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("mesh-hosts-%d", rank)), []byte(strings.Join(hosts, "\n")+"\n"), 0o600); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("mesh-config-%d", rank)), []byte(strings.Join(config, "\n")+"\n"), 0o600); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("mesh-links-%d", rank)), []byte(strings.Join(paths, "\n")+"\n"), 0o600); err != nil {
-			return err
-		}
-		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("mesh-control-%d", rank)), []byte(nodes[name].control+"\n"), 0o600); err != nil {
-			return err
-		}
-		hcaSet := make(map[string]bool)
-		var hcaList []string
-		for _, h := range hcas {
-			if !hcaSet[h] {
-				hcaSet[h] = true
-				hcaList = append(hcaList, h)
-			}
-		}
-		sort.Strings(hcaList)
-		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("mesh-hcas-%d", rank)), []byte(strings.Join(hcaList, ",")+"\n"), 0o600); err != nil {
-			return err
-		}
-		aliases := []string{name + "-mgmt", nodes[name].mgmtAddr.String()}
-		for _, c := range config {
-			parts := strings.Split(c, "\t")
-			if len(parts) >= 2 {
-				aliases = append(aliases, strings.Split(parts[1], "/")[0])
-			}
-		}
-		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("existing-aliases-%d", rank)), []byte(strings.Join(aliases, ",")+"\n"), 0o600); err != nil {
-			return err
-		}
+	}
+	if len(visited) != len(entries) {
+		return fmt.Errorf("fabric: direct plan: the direct fabric is disconnected")
 	}
 	return nil
 }
 
-func mustPrefix(s string) netip.Prefix {
-	p, _ := netip.ParsePrefix(s)
-	return p.Masked()
-}
-
-func hostsOf(prefix netip.Prefix) []netip.Addr {
-	base := prefix.Addr()
-	bits := prefix.Bits()
-	if bits != 30 {
-		return nil
+func directAddressPools(base string) ([]netip.Prefix, error) {
+	if base == "" {
+		var pools []netip.Prefix
+		for second := 200; second <= 250; second++ {
+			pools = append(pools, netip.PrefixFrom(netip.AddrFrom4([4]byte{10, byte(second), 0, 0}), 16))
+		}
+		return pools, nil
 	}
-	n := base.As4()
-	first := uint32(n[0])<<24 | uint32(n[1])<<16 | uint32(n[2])<<8 | uint32(n[3])
-	first += 1
-	second := first + 1
-	a1 := netip.AddrFrom4([4]byte{byte(first >> 24), byte(first >> 16), byte(first >> 8), byte(first)})
-	a2 := netip.AddrFrom4([4]byte{byte(second >> 24), byte(second >> 16), byte(second >> 8), byte(second)})
-	return []netip.Addr{a1, a2}
+	pool, err := netip.ParsePrefix(base + ".0.0/16")
+	if err != nil || !pool.Addr().IsPrivate() {
+		return nil, fmt.Errorf("fabric: direct plan: SPARK_BASE must select a private /16")
+	}
+	return []netip.Prefix{pool}, nil
 }
 
-func allocFree30(pools, occupied, allocated []netip.Prefix) (netip.Prefix, error) {
+func directMeshAddresses(edges []meshEdge, ports map[meshEndpoint]DirectMeshPort, routes []meshPlanRoute, pools []netip.Prefix, explicitPool bool, mtu string) (map[meshEndpoint]netip.Prefix, map[meshEndpoint]int, error) {
+	result := make(map[meshEndpoint]netip.Prefix)
+	mtus := make(map[meshEndpoint]int)
+	var occupied []netip.Prefix
+	for _, route := range routes {
+		occupied = append(occupied, route.prefix)
+	}
+	var allocated []netip.Prefix
+	for _, edge := range edges {
+		a, b := ports[edge.left], ports[edge.right]
+		target := min(a.MTU, b.MTU)
+		if mtu != "" {
+			var err error
+			if target, err = strconv.Atoi(mtu); err != nil {
+				return nil, nil, fmt.Errorf("fabric: direct plan: invalid MTU")
+			}
+		}
+		for _, end := range []meshEndpoint{edge.left, edge.right} {
+			port := ports[end]
+			maximum := port.MaxMTU
+			if maximum == 0 {
+				maximum = 65535
+			}
+			if target < max(68, port.MinMTU) || target > min(65535, maximum) {
+				return nil, nil, fmt.Errorf("fabric: direct plan: %s/%s does not support MTU %d", end.host, end.iface, target)
+			}
+			mtus[end] = target
+		}
+		if len(a.Addresses) == 0 && len(b.Addresses) == 0 {
+			continue
+		}
+		if len(a.Addresses) != 1 || len(b.Addresses) != 1 {
+			return nil, nil, fmt.Errorf("fabric: direct plan: expected one existing address on both ends of %v", edge)
+		}
+		left, e1 := netip.ParsePrefix(a.Addresses[0])
+		right, e2 := netip.ParsePrefix(b.Addresses[0])
+		prefix := left.Masked()
+		if e1 != nil || e2 != nil || !usableMeshAddress(left) || !usableMeshAddress(right) ||
+			prefix != right.Masked() || left.Addr() == right.Addr() ||
+			explicitPool && (prefix.Bits() < pools[0].Bits() || !pools[0].Contains(prefix.Addr())) {
+			return nil, nil, fmt.Errorf("fabric: direct plan: incompatible existing addresses on %v", edge)
+		}
+		for _, route := range routes {
+			if prefix.Overlaps(route.prefix) && ((route.owner != edge.left && route.owner != edge.right) || route.prefix.Bits() < prefix.Bits()) {
+				return nil, nil, fmt.Errorf("fabric: direct plan: existing subnet %s conflicts with route %s", prefix, route.prefix)
+			}
+		}
+		for _, other := range allocated {
+			if prefix.Overlaps(other) {
+				return nil, nil, fmt.Errorf("fabric: direct plan: existing subnet %s conflicts with another rail", prefix)
+			}
+		}
+		result[edge.left], result[edge.right] = left, right
+		allocated = append(allocated, prefix)
+		occupied = append(occupied, prefix)
+	}
+	for _, edge := range edges {
+		if result[edge.left].IsValid() {
+			continue
+		}
+		prefix, err := freeDirectPrefix(pools, occupied)
+		if err != nil {
+			return nil, nil, err
+		}
+		occupied = append(occupied, prefix)
+		result[edge.left] = netip.PrefixFrom(prefix.Addr().Next(), 30)
+		result[edge.right] = netip.PrefixFrom(prefix.Addr().Next().Next(), 30)
+	}
+	return result, mtus, nil
+}
+
+func usableMeshAddress(address netip.Prefix) bool {
+	ip := address.Addr()
+	if !ip.Is4() || address.Bits() < 1 || address.Bits() > 31 || ip.IsLoopback() || ip.IsMulticast() || ip.IsUnspecified() {
+		return false
+	}
+	return address.Bits() == 31 || ip != address.Masked().Addr() && ip != lastIPv4(address.Masked())
+}
+
+func lastIPv4(prefix netip.Prefix) netip.Addr {
+	b := prefix.Addr().As4()
+	mask := uint32(1)<<(32-prefix.Bits()) - 1
+	return meshIPv4(binary.BigEndian.Uint32(b[:]) | mask)
+}
+
+func meshIPv4(n uint32) netip.Addr {
+	var b [4]byte
+	binary.BigEndian.PutUint32(b[:], n)
+	return netip.AddrFrom4(b)
+}
+
+func freeDirectPrefix(pools, occupied []netip.Prefix) (netip.Prefix, error) {
 	for _, pool := range pools {
-		start := pool.Addr()
-		for i := 0; i < 1000; i++ {
-			cand := netip.PrefixFrom(start, 30).Masked()
-			conflict := false
-			for _, o := range occupied {
-				if cand.Overlaps(o) {
-					conflict = true
-					break
+		for start := pool.Addr(); start.IsValid() && pool.Contains(start); {
+			candidate := netip.PrefixFrom(start, 30)
+			var blockedUntil netip.Addr
+			for _, route := range occupied {
+				if route.Overlaps(candidate) {
+					last := lastIPv4(route)
+					if last.Compare(blockedUntil) > 0 {
+						blockedUntil = last
+					}
 				}
 			}
-			for _, a := range allocated {
-				if cand.Overlaps(a) {
-					conflict = true
-					break
-				}
+			if !blockedUntil.IsValid() {
+				return candidate, nil
 			}
-			if !conflict {
-				return cand, nil
-			}
-			v := cand.Addr().As4()
-			val := uint32(v[0])<<24 | uint32(v[1])<<16 | uint32(v[2])<<8 | uint32(v[3])
-			val += 4
-			start = netip.AddrFrom4([4]byte{byte(val >> 24), byte(val >> 16), byte(val >> 8), byte(val)})
-			if !pool.Contains(start) {
+			b := blockedUntil.As4()
+			n := uint64(binary.BigEndian.Uint32(b[:])) + 4
+			if n > uint64(^uint32(0)) {
 				break
 			}
+			start = meshIPv4(uint32(n) &^ 3)
 		}
 	}
 	return netip.Prefix{}, fmt.Errorf("fabric: direct plan: no conflict-free /30 remains")
+}
+
+func writeDirectPlan(directory string, entries []RosterEntry, nodes map[string]DirectMeshInventory, edges []meshEdge, ports map[meshEndpoint]DirectMeshPort, address map[meshEndpoint]netip.Prefix, mtus map[meshEndpoint]int, management netip.Prefix) error {
+	write := func(file string, lines []string) error {
+		return os.WriteFile(filepath.Join(directory, file), []byte(strings.Join(lines, "\n")+"\n"), 0o600)
+	}
+	if err := write("mesh-management-subnet", []string{management.String()}); err != nil {
+		return err
+	}
+	managed := []string{"# spark-pair-begin"}
+	for _, rank := range entries {
+		ip, _ := netip.ParsePrefix(nodes[rank.Name].Management)
+		managed = append(managed, fmt.Sprintf("%s %s-mgmt", ip.Addr(), rank.Name))
+	}
+	var ncclRows []string
+	for _, entry := range entries {
+		name := entry.Name
+		node := nodes[name]
+		var links []meshEdge
+		var ncclCIDRs []string
+		for _, edge := range edges {
+			if edge.right.host == name {
+				edge.left, edge.right = edge.right, edge.left
+			}
+			if edge.left.host == name {
+				links = append(links, edge)
+				ncclCIDRs = append(ncclCIDRs, address[edge.left].String())
+			}
+		}
+		ncclRows = append(ncclRows, strings.Join(ncclCIDRs, " "))
+		slices.SortStableFunc(links, func(a, b meshEdge) int {
+			if order := strings.Compare(a.right.host, b.right.host); order != 0 {
+				return order
+			}
+			return address[a.left].Masked().Addr().Compare(address[b.left].Masked().Addr())
+		})
+		hostRows := slices.Clone(managed)
+		managementIP, _ := netip.ParsePrefix(node.Management)
+		aliases := []string{name + "-mgmt", managementIP.Addr().String()}
+		var config, paths, hcas []string
+		perPeer := make(map[string]int)
+		maxAliases := 0
+		for _, link := range links {
+			left, right := link.left, link.right
+			peerIP := address[right].Addr()
+			index := perPeer[right.host]
+			perPeer[right.host]++
+			maxAliases = max(maxAliases, perPeer[right.host])
+			hostRows = append(hostRows, fmt.Sprintf("%s %s-cx%d", peerIP, right.host, index))
+			config = append(config, fmt.Sprintf("%s\t%s\t%d", left.iface, address[left], mtus[left]))
+			paths = append(paths, fmt.Sprintf("%s\t%s\t%s\t%s\t%s", left.iface, address[left], right.host, peerIP, ports[right].Mac))
+			aliases = append(aliases, address[left].Addr().String())
+			hcas = append(hcas, ports[left].HCA)
+		}
+		for i := range maxAliases {
+			aliases = append(aliases, fmt.Sprintf("%s-cx%d", name, i))
+		}
+		hostRows = append(hostRows, "# spark-pair-end")
+		slices.Sort(hcas)
+		suffix := "-" + strconv.Itoa(entry.Node)
+		for _, file := range []struct {
+			name  string
+			lines []string
+		}{
+			{"mesh-hosts", hostRows}, {"mesh-config", config}, {"mesh-links", paths}, {"mesh-control", []string{node.Control}},
+			{"mesh-hcas", []string{strings.Join(slices.Compact(hcas), ",")}}, {"existing-aliases", []string{strings.Join(aliases, ",")}},
+		} {
+			if err := write(file.name+suffix, file.lines); err != nil {
+				return err
+			}
+		}
+	}
+	return write("nccl-cidrs", ncclRows)
 }

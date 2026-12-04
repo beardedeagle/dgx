@@ -673,3 +673,26 @@ func TestValidateRegisterExistingHosts(t *testing.T) {
 		t.Errorf("managed-only mention must not count as conflict: %v", err)
 	}
 }
+func TestParseDirectPriorSyncYAML(t *testing.T) {
+	const config = `network:
+    version: 2 # Netplan version
+    renderer: NetworkManager
+    ethernets: {"rail0": {dhcp4: no, networkmanager: {uuid: "12345678-abcd-1234-abcd-123456789012"}}}
+`
+	links := []DirectLink{{Iface: "rail0", CIDR: "10.160.0.1/30", MTU: 9000}}
+	prior, err := ParseDirectPrior([]byte(config))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := RenderDirectNetplan(links, prior, true, nil, nil)
+	if err != nil || !strings.Contains(rendered, "uuid: \"12345678-abcd-1234-abcd-123456789012\"") {
+		t.Fatalf("Sync UUID was not preserved: %v\n%s", err, rendered)
+	}
+	prior, err = ParseDirectPrior([]byte(strings.Replace(config, "dhcp4: no", "dhcp4: 'no'", 1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := RenderDirectNetplan(links, prior, true, nil, nil); err == nil {
+		t.Fatal("a quoted DHCP value was treated as a boolean")
+	}
+}

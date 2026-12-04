@@ -3,7 +3,9 @@ package commands
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"os"
+	"strconv"
 	"strings"
 
 	"github.com/beardedeagle/dgx/internal/doctor"
@@ -72,39 +74,32 @@ type peerProbeOut struct {
 	ifaces string
 }
 
-const peerProbeScript = `echo "driver: $(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | head -1)"
-echo "memlock: $(ulimit -l)"
-echo "ifaces: $(ibdev2netdev 2>/dev/null | grep -c 'Up)' || echo 0)"
-`
-
-// peerProbe runs the doctor peer probe over ssh. The original implementation captures ssh
-// stdout only and lets ssh stderr through; only a clean ssh exit counts.
 func peerProbe(target string) peerProbeOut {
-	args := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=8", os.Getenv("USER") + "@" + target, "bash", "-s"}
-	var buf bytes.Buffer
-	code, err := ssh.Run(args, strings.NewReader(peerProbeScript), &buf, nil)
-	if err != nil || code != 0 {
-		return peerProbeOut{ok: false}
+	sshArgs := []string{"-o", "BatchMode=yes", "-o", "ConnectTimeout=8", os.Getenv("USER") + "@" + target}
+	probe := func(argv ...string) (string, bool) {
+		var buf bytes.Buffer
+		code, err := ssh.Run(append(sshArgs, shellJoinWords(append([]string{"env", "LC_ALL=C"}, argv...))), nil, &buf, io.Discard)
+		return strings.TrimSpace(buf.String()), err == nil && code == 0
 	}
-	out := peerProbeOut{ok: true, text: strings.TrimSuffix(buf.String(), "\n")}
-	out.driver = awkField(out.text, "driver:")
-	out.ifaces = awkField(out.text, "ifaces:")
-	return out
-}
-
-// awkField collects the second whitespace field of every line containing
-// needle (the original implementation's awk '/needle/{print $2}'), in order.
-func awkField(text, needle string) string {
-	var values []string
-	for _, line := range strings.Split(text, "\n") {
-		if !strings.Contains(line, needle) {
-			continue
-		}
-		if fields := strings.Fields(line); len(fields) >= 2 {
-			values = append(values, fields[1])
-		} else {
-			values = append(values, "")
-		}
+	memlock, ok := probe("prlimit", "--memlock", "--output", "SOFT", "--noheadings")
+	if !ok {
+		return peerProbeOut{}
 	}
-	return strings.Join(values, "\n")
+	if memlock != "unlimited" {
+		limit, err := strconv.ParseUint(memlock, 10, 64)
+		if err != nil {
+			return peerProbeOut{}
+		}
+		memlock = strconv.FormatUint(limit/1024, 10)
+	}
+	driver, _ := probe("nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader")
+	driver, _, _ = strings.Cut(driver, "\n")
+	interfaces, _ := probe("ibdev2netdev")
+	count := strconv.Itoa(strings.Count(interfaces, "Up)"))
+	return peerProbeOut{
+		ok:     true,
+		text:   fmt.Sprintf("driver: %s\nmemlock: %s\nifaces: %s", driver, memlock, count),
+		driver: driver,
+		ifaces: count,
+	}
 }

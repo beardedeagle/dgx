@@ -108,7 +108,7 @@ func Doctor(stdout, stderr io.Writer) int {
 	}
 	w.Printf("  root mount opts: %s\n", mountOpts)
 
-	if _, code := runLocal("systemctl", "is-active", "--quiet", "fstrim.timer"); code == 0 {
+	if serviceRunning(realRunner{}, "fstrim.timer") {
 		w.Printf("  fstrim.timer: active\n")
 	} else {
 		w.Printf("  fstrim.timer: inactive; enable with: sudo systemctl enable --now fstrim.timer\n")
@@ -144,7 +144,7 @@ func Doctor(stdout, stderr io.Writer) int {
 	} else {
 		w.Printf("  vLLM image: not pulled ('setup-vllm')\n")
 	}
-	if _, code := runLocal("systemctl", "is-active", "--quiet", "earlyoom"); code == 0 {
+	if serviceRunning(realRunner{}, "earlyoom") {
 		w.Printf("  earlyoom: active\n")
 	} else {
 		w.Printf("  earlyoom: not configured ('tune-oom')\n")

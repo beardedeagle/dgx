@@ -29,36 +29,30 @@
 //     same mode as a local decision check (provisional: run pending;
 //     cleanup: run accepted; manual: no run) and documents the thinner
 //     remote argv instead of silently implying the envelope.
-//   - The startup wait probes with a native Go GET /v1/models (model,
-//     API key, root path and mTLS client identity honored); Unix-socket
-//     servers probe from inside the container with the image's curl.
-//     The oracle's in-container Python probe also checks owned-connection,
-//     YAML config and TLS leaf pinning; the Go probe covers the same
-//     observable endpoint and fails closed on unexpected responses.
-//   - NCCL image probing inspects the image's libnccl with native shell
-//     tools (present library, hash, routing symbols); the oracle's torch
-//     loaded-library pinning and ncclGetVersion check are approximated by
-//     the present library and must be verified against live images.
+//   - Startup probes run in the serving head container. The NCCL preflight
+//     runs in a temporary container from the same image on each rank.
 package commands
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
-	"math"
+	"maps"
 	"net"
 	"net/http"
 	"os"
 	osexec "os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -85,68 +79,12 @@ const (
 
 // Ray gateway defaults from ray_gateway_prepare.
 const (
-	defaultCaddyImage = "caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648"
-	mtlsListenDefault = "0.0.0.0:8443"
+	defaultCaddyImage  = "caddy:2.11.4-alpine@sha256:5f5c8640aae01df9654968d946d8f1a56c497f1dd5c5cda4cf95ab7c14d58648"
+	mtlsListenDefault  = "0.0.0.0:8443"
+	gatewayConfigMount = "/dgx-caddy-config"
+	gatewayConfigName  = "caddy.json"
+	gatewayConfigLabel = "io.dgx.gateway-config"
 )
-
-// rayHeadScript and rayWorkerScript are the oracle Ray supervisor/worker
-// bodies verbatim. They run as `bash -c <script> spark-ray <args>` in the
-// serving image, so the pinned bytes are data, not reimplementation.
-const rayHeadScript = `set -euo pipefail
-exec > >(tee /tmp/serve.log) 2>&1
-ip=$1; nodes=$2; timeout=$3; shift 3
-ray start --head --node-ip-address="$ip" --port=6379 --dashboard-host=127.0.0.1 --block &
-ray_pid=$!
-serve_pid=""
-cleanup() { kill "$ray_pid" ${serve_pid:+"$serve_pid"} 2>/dev/null || true; wait 2>/dev/null || true; }
-trap cleanup EXIT
-trap 'exit 143' TERM
-trap 'exit 130' INT
-(
-python3 -c 'import ray
-import sys
-import time
-
-end = time.monotonic() + int(sys.argv[2])
-while time.monotonic() < end:
-    try:
-        if not ray.is_initialized():
-            ray.init(address="127.0.0.1:6379")
-        if sum(bool(n["Alive"]) for n in ray.nodes()) == int(sys.argv[1]):
-            break
-    except Exception:
-        pass
-    time.sleep(1)
-else:
-    sys.exit("Ray cluster startup timed out")' "$nodes" "$timeout"
-exec "$@"
-) &
-serve_pid=$!
-wait -n "$ray_pid" "$serve_pid" || exit $?
-exit 1
-`
-
-const rayWorkerScript = `set -euo pipefail
-exec > >(tee /tmp/serve.log) 2>&1
-python3 -c 'import socket
-import sys
-import time
-
-end = time.monotonic() + int(sys.argv[2])
-while time.monotonic() < end:
-    try:
-        with socket.create_connection((sys.argv[1], 6379), timeout=1):
-            break
-    except OSError:
-        time.sleep(1)
-else:
-    sys.exit("Ray head startup timed out")' "$1" "$3"
-exec ray start --address="$1:6379" --node-ip-address="$2" --block
-`
-
-// logPrefix is the no-Ray rank log redirection the oracle prepends to the
-// bash -c string on every rank: `exec > >(tee /tmp/serve.log) 2>&1; exec `.
-const serveLogPrefix = "exec > >(tee /tmp/serve.log) 2>&1; exec "
 
 // serveEnv is the explicit SPARK_* derivation surface for one serving
 // invocation. The wrappers resolve it from the process environment (and,
@@ -176,6 +114,7 @@ type serveEnv struct {
 	runID          string // SPARK_RUN_ID
 	home           string // $HOME
 	user           string // $USER
+	peerDockerEnv  map[string][]string
 }
 
 // resolveServeEnv reads every serving override from the process environment.
@@ -206,6 +145,7 @@ func resolveServeEnv() serveEnv {
 		runID:          os.Getenv("SPARK_RUN_ID"),
 		home:           os.Getenv("HOME"),
 		user:           os.Getenv("USER"),
+		peerDockerEnv:  make(map[string][]string),
 	}
 }
 
@@ -385,26 +325,15 @@ func publishDigest(home, key, digest string) error {
 	if tr := tx.HeldTx(); tr != nil {
 		// Journal a restore inverse for the prior digest value.
 		prev := stateValue(home, key)
-		inv := fmt.Sprintf("state_set %s %s", serveQuote(key), serveQuote(prev))
-		_ = tr.Journal(inv)
+		if err := tr.Journal("state_set", key, prev); err != nil {
+			return fmt.Errorf("serving: journal prior image digest: %w", err)
+		}
 	}
 	return PublishPairState(home, [][2]string{{key, digest}})
 }
 
-// wrapRayScript delivers a multi-line bash script over a single-line argv so
-// validateExec (no newline in argv) stays intact. The script is base64
-// encoded and replayed through `bash -s -- "$@"` so the ray supervisor's
-// positional parameters ($1..$3) match `bash -c <script> spark-ray ...`.
-func wrapRayScript(script string) string {
-	b64 := base64.StdEncoding.EncodeToString([]byte(script))
-	return "echo '" + b64 + "' | base64 -d | bash -s -- \"$@\""
-}
-
-// serveQuote renders one word for the bash strings the serving bodies pass
-// to `bash -c` and to the sg docker fallback: verbatim when every byte is
-// shell-safe, else one single-quoted word with `'\”` escapes. This is the
-// small local equivalent of the oracle's printf %q for the value classes
-// serving carries (models, flags, container argv).
+// serveQuote keeps an argument literal in the SSH exec request, which
+// carries a string rather than a native remote argument vector.
 func serveQuote(s string) string {
 	if s == "" {
 		return "''"
@@ -425,8 +354,7 @@ func serveQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// shellJoinWords joins argv with serveQuote so a bash -c string carries
-// the exact words (the oracle's extra_q / serve_cmd interpolation).
+// shellJoinWords encodes the command and arguments for an SSH exec request.
 func shellJoinWords(args []string) string {
 	quoted := make([]string, len(args))
 	for i, a := range args {
@@ -435,11 +363,7 @@ func shellJoinWords(args []string) string {
 	return strings.Join(quoted, " ")
 }
 
-// dockerInGroup reports whether the current user is a docker member, which
-// selects the dkr spelling: bare docker in the group, `sg docker -c` below
-// it (the oracle's just-added-membership path). A probe failure is treated
-// as out-of-group so the fallback stays visible rather than silently
-// skipping docker.
+// dockerInGroup checks whether this process already has Docker's group.
 func dockerInGroup(r runner) bool {
 	out, _, code, err := r.localRun("id", []string{"-nG"}, nil, nil)
 	if err != nil || code != 0 {
@@ -453,13 +377,8 @@ func dockerInGroup(r runner) bool {
 	return false
 }
 
-// dkr runs one docker argv through the dkr group/fallback spelling and
-// returns its captured output and exit code.
 func dkr(r runner, args ...string) (stdout, stderr string, code int, err error) {
-	if dockerInGroup(r) {
-		return r.localRun("docker", args, nil, nil)
-	}
-	return r.localRun("sg", []string{"docker", "-c", "docker " + shellJoinWords(args)}, nil, nil)
+	return dkrIO(r, nil, args...)
 }
 
 // dockerImagePresent mirrors `dkr image inspect <image>`: exit zero means
@@ -528,15 +447,10 @@ func newServingTX() (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-// Container ownership labels: new labels write dgx values; the old
-// oracle-written labels are still read (inspect fallback + dual filters)
-// so containers from an oracle-managed cluster stay visible.
 const (
 	dgxOwnerLabel   = "io.dgx.owner"
 	dgxServiceLabel = "io.dgx.service"
 	dgxTXLabel      = "io.dgx.transaction"
-	oldOwnerLabel   = "io.spark-pair.owner"
-	oldServiceLabel = "io.spark-pair.service"
 )
 
 // servingLabels is the SERVING_LABELS for one service/transaction:
@@ -549,9 +463,6 @@ func servingLabels(service, transaction string) []string {
 	}
 }
 
-// dgxOwnerFilters returns the dgx-generation owner+service filters.
-// Docker ANDs every --filter, so two generations with different keys must
-// be queried separately and merged (S2/S3 dual ownership).
 func dgxOwnerFilters(service string) []string {
 	return []string{
 		"--filter", "label=" + dgxOwnerLabel + "=dgx",
@@ -559,64 +470,28 @@ func dgxOwnerFilters(service string) []string {
 	}
 }
 
-// oldOwnerFilters returns the oracle-generation owner+service filters.
-func oldOwnerFilters(service string) []string {
-	return []string{
-		"--filter", "label=" + oldOwnerLabel + "=spark-pair-setup",
-		"--filter", "label=" + oldServiceLabel + "=" + service,
-	}
-}
-
-// ownerServiceFilters is retained for compatibility but no longer used for
-// a single ANDed query; callers list each generation separately and merge.
-//
-//nolint:unused // retained for compatibility
-func ownerServiceFilters(service string) []string {
-	combined := dgxOwnerFilters(service)
-	combined = append(combined, oldOwnerFilters(service)...)
-	return combined
-}
-
-// listManagedIDs lists container IDs for one service across both label
-// generations via two docker ps queries (docker ANDs filters, so a single
-// four-filter query would require both generations on one container).
+// listManagedIDs lists the DGX-owned containers for one service.
 func listManagedIDs(r runner, env serveEnv, target, host, service string) ([]string, bool) {
-	seen := map[string]bool{}
-	var merged []string
-	for _, filters := range [][]string{dgxOwnerFilters(service), oldOwnerFilters(service)} {
-		args := append([]string{"ps", "-a", "--no-trunc"}, filters...)
-		args = append(args, "--format", "{{.ID}}")
-		out, _, code, err := servingDocker(r, env, target, host, args...)
-		if err != nil || code != 0 {
-			return merged, true
-		}
-		for _, id := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
-			if id == "" {
-				continue
-			}
-			if !seen[id] {
-				seen[id] = true
-				merged = append(merged, id)
-			}
-		}
+	args := append([]string{"ps", "-a", "--no-trunc"}, dgxOwnerFilters(service)...)
+	args = append(args, "--format", "{{.ID}}")
+	out, _, code, err := servingDocker(r, env, target, host, args...)
+	if err != nil || code != 0 {
+		return nil, true
 	}
-	return merged, false
+	return strings.Fields(out), false
 }
 
-// buildDockerRun assembles the oracle `docker run` argv for one serving
-// rank. envArgs already carries rank env + extra env + labels in oracle
-// order; hostIP is the VLLM_HOST_IP when the rank needs it (Ray and no-Ray
-// vLLM only); cacheMount is `-v <models>:/root/.cache/huggingface`;
-// entrypoint defaults to bash with a single -c string.
-func buildDockerRun(name string, envArgs []string, hostIP string, cacheMount string, imageID string, bashC string, tail []string) []string {
-	args := []string{"run", "-d", "--name", name, "--privileged", "--gpus", "all", "--network", "host", "--ipc=host",
-		"--ulimit", "nofile=1048576:1048576"}
+// buildDockerRankArgs keeps the same host network, mounts, runtime devices,
+// and per-rank environment settings for every serving backend.
+func buildDockerRankArgs(args []string, name string, envArgs []string, hostIP, cacheMount, imageID, entrypoint string, argv []string) []string {
+	args = append(args, "--name", name, "--privileged", "--gpus", "all", "--network", "host", "--ipc=host",
+		"--ulimit", "nofile=1048576:1048576")
 	args = append(args, envArgs...)
 	if hostIP != "" {
 		args = append(args, "-e", "VLLM_HOST_IP="+hostIP)
 	}
-	args = append(args, "-v", cacheMount, "--entrypoint", "bash", imageID, "-c", bashC)
-	args = append(args, tail...)
+	args = append(args, "-v", cacheMount, "--entrypoint", entrypoint, imageID)
+	args = append(args, argv...)
 	return args
 }
 
@@ -702,14 +577,93 @@ func serveSSH(user, target, remote string) []string {
 	}
 }
 
-// servePeerDocker runs one docker argv on a peer over serveSSH and returns
-// its output. The remote command carries the docker argv verbatim (no
-// _run-command envelope; see the package divergence note). S10: source the
-// peer's fabric env so per-node NCCL settings that the head does not carry
-// are still visible when probing peers.
+// servePeerDocker runs one Docker argv in the peer Docker CLI's context.
 func servePeerDocker(r runner, env serveEnv, target string, args ...string) (string, string, int, error) {
-	remote := "source ~/.spark-fabric.env 2>/dev/null; exec docker " + shellJoinWords(args)
-	return r.localRun("ssh", serveSSH(env.user, target, remote), nil, nil)
+	return servePeerDockerInput(r, env, target, nil, args...)
+}
+
+func servePeerDockerInput(r runner, env serveEnv, target string, input []byte, args ...string) (string, string, int, error) {
+	settings, ok := env.peerDockerEnv[target]
+	if !ok {
+		var err error
+		settings, err = readServingPeerEnvironment(r, env.user, target)
+		if err != nil {
+			return "", "", -1, err
+		}
+		if env.peerDockerEnv != nil {
+			env.peerDockerEnv[target] = settings
+		}
+	}
+	remote := servingPeerDockerCommand(settings, args...)
+	return r.localRun("ssh", serveSSH(env.user, target, remote), nil, input)
+}
+
+func servingPeerDockerCommand(settings []string, args ...string) string {
+	words := append(slices.Clone(settings), "docker")
+	return shellJoinWords(append(words, args...))
+}
+
+func readServingPeerEnvironment(r runner, user, target string) ([]string, error) {
+	read := func(command string) (string, error) {
+		out, _, code, err := r.localRun("ssh", serveSSH(user, target, command), nil, nil)
+		if err != nil || (code != 0 && code != 1) {
+			return "", fmt.Errorf("read serving peer environment on %s (exit %d)", target, code)
+		}
+		if code == 1 {
+			return "", nil
+		}
+		return strings.TrimSuffix(out, "\n"), nil
+	}
+	raw, err := read("cat .spark-fabric.env")
+	if err != nil || raw == "" {
+		return nil, err
+	}
+	const inheritedLibraryPath = "${LD_LIBRARY_PATH:-}"
+	exports := map[string]string{}
+	unsets := map[string]bool{}
+	for i, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if name, ok := strings.CutPrefix(line, "unset "); ok && ncclEnvName.MatchString(name) {
+			unsets[name] = true
+			delete(exports, name)
+			continue
+		}
+		assignment, exported := strings.CutPrefix(line, "export ")
+		name, text, assigned := strings.Cut(assignment, "=")
+		value, valid := ncclRankValue(text)
+		if !exported || !assigned || !valid || !ncclEnvName.MatchString(name) {
+			return nil, fmt.Errorf("invalid serving peer environment on %s at line %d", target, i+1)
+		}
+		if name == "LD_LIBRARY_PATH" && strings.HasPrefix(text, `"`) && strings.Contains(value, inheritedLibraryPath) {
+			previous, found := exports[name]
+			if !found && !unsets[name] {
+				previous, err = read("printenv LD_LIBRARY_PATH")
+				if err != nil {
+					return nil, err
+				}
+			}
+			value = strings.ReplaceAll(value, inheritedLibraryPath, previous)
+		}
+		if strings.ContainsAny(value, "\r\n\x00") {
+			return nil, fmt.Errorf("invalid serving peer environment on %s at line %d", target, i+1)
+		}
+		exports[name] = value
+		delete(unsets, name)
+	}
+	if len(exports) == 0 && len(unsets) == 0 {
+		return nil, nil
+	}
+	args := []string{"env"}
+	for _, name := range slices.Sorted(maps.Keys(unsets)) {
+		args = append(args, "-u", name)
+	}
+	for _, name := range slices.Sorted(maps.Keys(exports)) {
+		args = append(args, name+"="+exports[name])
+	}
+	return args, nil
 }
 
 // transferTarget resolves the ssh destination for a peer, mirroring the
@@ -721,11 +675,6 @@ func transferTarget(h serveHost, peer string) string {
 	}
 	return clusterTransferHost(peer, h.hosts, h.direct)
 }
-
-// servingServeCmd joins one rank's serve argv into the bash -c payload:
-// the oracle interpolates the %q-quoted model, the parallel flags, the
-// fixed backend flags and the trailing user flags into one string.
-func servingServeCmd(serveArgs []string) string { return shellJoinWords(serveArgs) }
 
 // rayGatewayState is the validated shape of one ray_gateway_prepare result:
 // the gateway enablement, the staged Caddy config bytes and bind mount.
@@ -775,16 +724,14 @@ func validateMTLSListen(listen string) error {
 	return nil
 }
 
-// caddyConfigJSON renders the staged Caddy JSON for one gateway identity.
-// The authority (cert DNS/IP), the listen and the reverse proxy to Ray
-// :8265 are pinned as data; the JSON is json.dumps-equivalent (compact,
-// keys in oracle order) via fmt, so tests assert exact bytes.
+// caddyConfigJSON configures the validated listen address to proxy Ray
+// requests over mandatory mutual TLS.
 func caddyConfigJSON(listen string) string {
 	return `{"admin": {"listen": "unix//tmp/caddy-admin.sock", "config": {"persist": false}}, ` +
 		`"apps": {"tls": {"certificates": {"load_files": [{"certificate": "/certs/server.crt", "key": "/certs/server.key", "tags": ["ray"]}]}}, ` +
 		`"http": {"servers": {"ray": {"listen": ["` + listen + `"], "automatic_https": {"disable": true}, "strict_sni_host": false, ` +
 		`"tls_connection_policies": [{"certificate_selection": {"any_tag": ["ray"]}, "client_authentication": {"mode": "require_and_verify", "ca": {"provider": "file", "pem_files": ["/certs/client-ca.crt"]}}}], ` +
-		`"routes": [{"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:8265"}], "flush_interval": -1}]}]}}}}`
+		`"routes": [{"handle": [{"handler": "reverse_proxy", "upstreams": [{"dial": "127.0.0.1:8265"}], "flush_interval": -1}]}]}}}}}`
 }
 
 // rayMountSpec is the staged bind mount for the mTLS directory:
@@ -1034,102 +981,81 @@ func requireProvisional(tr *tx.Tx) error {
 	return nil
 }
 
-// dkrIO is dkr with stdin preserved (docker save/load pipes and the caddy
-// validate config pipe).
+// dkrIO preserves the Docker client's input across the group fallback.
 func dkrIO(r runner, stdin []byte, args ...string) (string, string, int, error) {
-	if dockerInGroup(r) {
-		return r.localRun("docker", args, nil, stdin)
+	name, argv, prefix, err := dockerInvocation(r, args)
+	if err != nil {
+		return "", "", -1, err
 	}
-	return r.localRun("sg", []string{"docker", "-c", "docker " + shellJoinWords(args)}, nil, stdin)
+	if prefix != nil {
+		stdin = append(prefix, stdin...)
+	}
+	return r.localRun(name, argv, nil, stdin)
 }
 
-// streamSaveLoad pipes `docker save` straight into the peer's `docker load`
-// over ssh without buffering the image in memory (S7). Fakes keep the small
-// buffered path for tests.
+// streamSaveLoad streams the local Docker export into the peer Engine API.
+// The peer's Docker CLI opens its own configured daemon connection.
 func streamSaveLoad(r runner, env serveEnv, target, exportRef, peer, image string) error {
+	failed := fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
 	if _, ok := r.(realRunner); !ok {
 		save, _, code, err := dkrIO(r, nil, "save", exportRef)
 		if err != nil || code != 0 {
-			return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
+			return failed
 		}
-		_, serr, code, err := r.localRun("ssh", serveSSH(env.user, target, "docker load"), nil, []byte(save))
+		_, _, code, err = r.localRun("ssh", serveSSH(env.user, target, "docker load"), nil, []byte(save))
 		if err != nil || code != 0 {
-			_ = serr
-			return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
+			return failed
 		}
 		return nil
 	}
-	inGroup := false
-	if out, err := osexec.Command("id", "-nG", env.user).Output(); err == nil {
-		for _, tok := range strings.Fields(string(out)) {
-			if tok == "docker" {
-				inGroup = true
-				break
-			}
-		}
+	ctx := commandContext()
+	name, argv, prefix, err := dockerInvocation(r, []string{"save", exportRef})
+	if err != nil {
+		return failed
 	}
-	var saveCmd *osexec.Cmd
-	if inGroup {
-		saveCmd = osexec.Command("docker", "save", exportRef)
-	} else {
-		saveCmd = osexec.Command("sg", "docker", "-c", "docker "+shellJoinWords([]string{"save", exportRef}))
-	}
+	saveCmd := osexec.CommandContext(ctx, name, argv...)
+	saveCmd.Stdin = bytes.NewReader(prefix)
 	saveStdout, err := saveCmd.StdoutPipe()
 	if err != nil {
-		return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
-	}
-	sshCmd := osexec.Command("ssh", serveSSH(env.user, target, "docker load")...)
-	sshStdin, err := sshCmd.StdinPipe()
-	if err != nil {
-		return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
+		return failed
 	}
 	if err := saveCmd.Start(); err != nil {
-		return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
+		return failed
 	}
-	if err := sshCmd.Start(); err != nil {
+	if err := loadPeerDockerImage(ctx, env.user, target, env.peerDockerEnv[target], saveStdout); err != nil {
 		_ = saveCmd.Process.Kill()
 		_ = saveCmd.Wait()
-		return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
+		return failed
 	}
-	copyErr := make(chan error, 1)
-	go func() {
-		_, err := io.Copy(sshStdin, saveStdout)
-		_ = sshStdin.Close()
-		copyErr <- err
-	}()
-	copyDone := make(chan error, 1)
-	go func() { copyDone <- <-copyErr }()
-	saveDone := make(chan error, 1)
-	go func() { saveDone <- saveCmd.Wait() }()
-	sshDone := make(chan error, 1)
-	go func() { sshDone <- sshCmd.Wait() }()
-	// Either side failing must not hang the other waiting on a drained pipe.
-	select {
-	case err := <-saveDone:
-		if err != nil {
-			_ = sshCmd.Process.Kill()
-			err2 := <-sshDone
-			_ = err2
-			return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
-		}
-		if err := <-sshDone; err != nil {
-			return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
-		}
-	case err := <-sshDone:
-		if err != nil {
-			_ = saveCmd.Process.Kill()
-			err2 := <-saveDone
-			_ = err2
-			return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
-		}
-		if err := <-saveDone; err != nil {
-			return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
-		}
-	}
-	if err := <-copyDone; err != nil {
-		return fmt.Errorf("Image transfer failed: %s/%s", peer, image) //nolint:staticcheck // verbatim oracle diagnostic
+	if err := saveCmd.Wait(); err != nil {
+		return failed
 	}
 	return nil
+}
+
+func loadPeerDockerImage(ctx context.Context, user, target string, settings []string, archive io.Reader) error {
+	runPeer := sshRun
+	sshArgs := serveSSH(user, target, servingPeerDockerCommand(settings, "system", "dial-stdio"))
+	transport := &http.Transport{
+		DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			local, remote := net.Pipe()
+			go func() {
+				// HTTP observes any premature tunnel exit as an interrupted
+				// response. The serving check subsequently verifies the ID.
+				defer func() { _ = remote.Close() }()
+				_, _ = runPeer(sshArgs, remote, remote, io.Discard)
+			}()
+			return local, nil
+		},
+	}
+	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
+	return serving.LoadImage(ctx, client, archive)
 }
 
 // servingImages distributes each image to every peer and verifies image
@@ -1178,23 +1104,6 @@ func servingImages(r runner, h serveHost, env serveEnv, tr *tx.Tx, images ...str
 		}
 	}
 	return lastID, nil
-}
-
-// ncclCustomTransport reports the oracle probe's explicit-transport bypass:
-// SUBNET_ROUTING=0, DISABLE=1, a non-none NET_PLUGIN, or a non-IB NET.
-// These four read live env (the probe reads them in-container per rank);
-// unset reads as the default (none / IB), never custom.
-func ncclCustomTransport() bool {
-	if os.Getenv("NCCL_IB_SUBNET_AWARE_ROUTING") == "0" || os.Getenv("NCCL_IB_DISABLE") == "1" {
-		return true
-	}
-	if plugin := os.Getenv("NCCL_NET_PLUGIN"); plugin != "" && strings.ToLower(plugin) != "none" {
-		return true
-	}
-	if net := os.Getenv("NCCL_NET"); net != "" && strings.ToLower(net) != "ib" {
-		return true
-	}
-	return false
 }
 
 // ncclRouteAssignments mirrors nccl_route_assignments: an empty/off prefix
@@ -1257,31 +1166,21 @@ var ncclPrefixLive = func(r runner, h serveHost) (string, error) {
 // ncclRankCIDRs mirrors nccl_rank_cidrs: for every Up HCA port, the first
 // global IPv4 of the mapped netdev, in ibdev2netdev order.
 func ncclRankCIDRs(r runner) ([]string, error) {
-	portsOut, _, code, err := r.localRun("ibdev2netdev", nil, nil, nil)
-	if err != nil || code != 0 {
-		return nil, fmt.Errorf("serving: NCCL inventory: ibdev2netdev failed")
+	ports, err := ifaceScan()
+	if err != nil {
+		return nil, fmt.Errorf("serving: NCCL inventory: %w", err)
 	}
-	var ports []string
-	for _, line := range strings.Split(portsOut, "\n") {
-		fields := strings.Fields(line)
-		if len(fields) >= 6 && fields[3] == "==>" && fields[5] == "(Up)" {
-			ports = append(ports, fields[4])
-		}
+	devices, err := networkDevices(r, false)
+	if err != nil {
+		return nil, fmt.Errorf("serving: NCCL inventory: %w", err)
 	}
-	if len(ports) == 0 {
-		return nil, fmt.Errorf("serving: NCCL inventory: no up RoCE interfaces reported")
-	}
-	var cidrs []string
-	for _, iface := range ports {
-		out, _, code, err := r.localRun("ip", []string{"-o", "-4", "addr", "show", "dev", iface, "scope", "global"}, nil, nil)
-		if err != nil || code != 0 {
-			return nil, fmt.Errorf("serving: NCCL inventory: ip addr for %s failed", iface)
+	cidrs := make([]string, 0, len(ports.Links))
+	for _, port := range ports.Links {
+		cidr, err := globalIPv4(devices, port.Iface)
+		if err != nil {
+			return nil, fmt.Errorf("serving: NCCL inventory: %w", err)
 		}
-		fields := strings.Fields(out)
-		if len(fields) < 4 {
-			return nil, fmt.Errorf("serving: NCCL inventory: no CIDR for %s", iface)
-		}
-		cidrs = append(cidrs, fields[3])
+		cidrs = append(cidrs, cidr.String())
 	}
 	return cidrs, nil
 }
@@ -1302,7 +1201,7 @@ func ncclPeerRankCIDRs(r runner, h serveHost, peer string) ([]string, error) {
 	}
 	addrOutputs := make(map[string]string, len(ifaces))
 	for _, iface := range ifaces {
-		remote := "ip -o -4 addr show dev " + iface + " scope global"
+		remote := shellJoinWords([]string{"ip", "-o", "-4", "addr", "show", "dev", iface, "scope", "global"})
 		out, _, code, err := r.localRun("ssh", serveSSH(user, target, remote), nil, nil)
 		if err != nil || code != 0 {
 			return nil, fmt.Errorf("serving: NCCL inventory on %s: ip addr for %s failed", peer, iface)
@@ -1339,114 +1238,6 @@ func selectRoutePrefix(rows [][]string) (string, error) {
 	return nccl.SelectRoute(b.String())
 }
 
-// parseNCCLProbe parses one SPARK_NCCL tab line: the probe's contract is
-// `SPARK_NCCL\tcustom` or `SPARK_NCCL\t<mode>\t<version>\t<sha>\t<path>`.
-func parseNCCLProbe(out string) (mode, version, sha, dest string, err error) {
-	parts := strings.Split(strings.TrimSuffix(out, "\n"), "\t")
-	if len(parts) < 2 || parts[0] != "SPARK_NCCL" {
-		return "", "", "", "", fmt.Errorf("serving: NCCL probe: unexpected output %q", strings.TrimSpace(out))
-	}
-	if parts[1] == "custom" {
-		return "custom", "", "", "", nil
-	}
-	if len(parts) != 5 {
-		return "", "", "", "", fmt.Errorf("serving: NCCL probe: malformed output %q", strings.TrimSpace(out))
-	}
-	return parts[1], parts[2], parts[3], parts[4], nil
-}
-
-// ncclProbe inspects one host's image NCCL with native shell tools (no
-// Python): it finds the image's libnccl, hashes it, and checks the
-// routing-capable symbols. Tests replace it with canned tab lines.
-var ncclProbe = func(r runner, host, target string, image, engine string, opts []string) (string, error) {
-	_ = engine
-	script := `if [ "${NCCL_IB_SUBNET_AWARE_ROUTING:-}" = "0" ] || [ "${NCCL_IB_DISABLE:-}" = "1" ]; then echo "SPARK_NCCL	custom"; exit 0; fi; case "${NCCL_NET_PLUGIN:-none}" in none) ;; *) echo "SPARK_NCCL	custom"; exit 0;; esac; case "${NCCL_NET:-IB}" in IB|ib) ;; *) echo "SPARK_NCCL	custom"; exit 0;; esac; lib="$(find / -xdev -name 'libnccl.so*' -type f 2>/dev/null | head -n 1)"; if [ -z "$lib" ]; then echo "no libnccl" >&2; exit 1; fi; sha="$(sha256sum "$lib" | cut -d ' ' -f1)"; if strings "$lib" 2>/dev/null | grep -q NCCL_IB_SUBNET_AWARE_ROUTING && strings "$lib" 2>/dev/null | grep -q NCCL_IB_SUBNET_PREFIX_LEN; then mode=ready; else mode=older; fi; printf 'SPARK_NCCL\t%s\t0\t%s\t%s\n' "$mode" "$sha" "$lib"`
-	_ = host
-	_ = target
-	runArgs := []string{"run", "--rm", "--network", "none", "--gpus", "all"}
-	runArgs = append(runArgs, opts...)
-	runArgs = append(runArgs, "--entrypoint", "sh", image, "-c", script)
-	out, serr, code, err := dkr(r, runArgs...)
-	if err != nil {
-		return "", fmt.Errorf("serving: NCCL probe: %w", err)
-	}
-	if code != 0 {
-		return "", fmt.Errorf("serving: NCCL probe (exit %d): %s", code, strings.TrimRight(serr, "\n"))
-	}
-	for _, line := range strings.Split(out, "\n") {
-		if strings.HasPrefix(line, "SPARK_NCCL") {
-			return line, nil
-		}
-	}
-	return strings.TrimSpace(out), nil
-}
-
-// servingNCClPrepare validates the image NCCL for one engine and returns the
-// routing env to prepend to the rank env, mirroring serving_nccl_prepare's
-// decision order: prefix off skips everything; a custom transport passes;
-// incompatible prefixes fail after the probe; older runtimes need a host
-// build; every host must report a routing-capable runtime with one sha.
-func servingNCClPrepare(r runner, h serveHost, env serveEnv, imageID, engine string) ([]string, error) {
-	prefix, err := ncclPrefixResolve(r, h)
-	if err != nil {
-		return nil, err
-	}
-	if prefix == "off" {
-		return nil, nil
-	}
-	routing, err := ncclRouteAssignments(prefix)
-	if err != nil {
-		return nil, err
-	}
-	var flags []string
-	for _, item := range routing {
-		flags = append(flags, "-e", item)
-	}
-	if stateValue(h.home, "nccl_merge_nics") == "" && len(routing) > 0 {
-		flags = append(flags, "-e", "NCCL_IB_MERGE_NICS=1")
-	}
-	// Probe every host: each must report a routing-capable runtime with
-	// one fingerprint, or the whole image is rejected.
-	hosts := append([]string{"local"}, h.peers...)
-	var fingerprints []string
-	allCustom := true
-	for _, host := range hosts {
-		target := ""
-		if host != "local" {
-			target = transferTarget(h, host)
-		}
-		details, err := ncclProbe(r, host, target, imageID, engine, flags)
-		if err != nil {
-			return nil, err
-		}
-		mode, _, sha, _, err := parseNCCLProbe(details)
-		if err != nil {
-			return nil, err
-		}
-		if mode == "custom" {
-			_, _ = fmt.Fprintf(os.Stderr, "Using the explicitly configured NCCL transport for %s.\n", engine)
-			continue
-		}
-		allCustom = false
-		if mode != "ready" {
-			return nil, fmt.Errorf("serving: image NCCL on %s is %s; run build-nccl for a host build", host, mode)
-		}
-		fingerprints = append(fingerprints, sha)
-	}
-	if allCustom {
-		return flags, nil
-	}
-	for _, fp := range fingerprints[1:] {
-		if fp != fingerprints[0] {
-			return nil, fmt.Errorf("serving: image NCCL fingerprint differs across hosts")
-		}
-	}
-	if prefix == "incompatible" {
-		return nil, fmt.Errorf("The built-in NCCL transport requires a single IPv4 prefix that distinguishes every rail.") //nolint:staticcheck // verbatim oracle diagnostic
-	}
-	return flags, nil
-}
-
 // retainedState is the in-memory form of the oracle's SERVING_* globals:
 // which containers were retained, whether they ran, and which replacements
 // replaced them. The journal inverse (serving_restore) is the rollback
@@ -1473,10 +1264,14 @@ func parseRetainEntry(entry, service string) (string, string) {
 // servingDocker runs one docker argv on one host (local via dkr, peers via
 // ssh) and returns its output.
 func servingDocker(r runner, env serveEnv, target, host string, args ...string) (string, string, int, error) {
+	return servingDockerInput(r, env, target, host, nil, args...)
+}
+
+func servingDockerInput(r runner, env serveEnv, target, host string, input []byte, args ...string) (string, string, int, error) {
 	if host == "local" {
-		return dkr(r, args...)
+		return dkrIO(r, input, args...)
 	}
-	return servePeerDocker(r, env, target, args...)
+	return servePeerDockerInput(r, env, target, input, args...)
 }
 
 // servingID mirrors serving_id: the id of spark-<service>, "" when absent.
@@ -1488,31 +1283,17 @@ func servingID(r runner, env serveEnv, host, target, service string) (string, er
 	return strings.TrimSpace(out), nil
 }
 
-// servingOwned mirrors serving_owned: the labels identify the owner, the
-// service and a 32-hex transaction, optionally pinned to one transaction.
-// Both label generations are accepted (old oracle-written containers stay
-// owned); new containers write the dgx generation.
+// servingOwned checks the DGX owner, service and transaction labels before
+// modifying a container.
 func servingOwned(r runner, env serveEnv, host, target, id, service, wantTX string) error {
-	if servingOwnedWith(r, env, host, target, id, service, wantTX, dgxOwnerLabel, dgxServiceLabel, dgxTXLabel, "dgx") {
-		return nil
-	}
-	if servingOwnedWith(r, env, host, target, id, service, wantTX, oldOwnerLabel, oldServiceLabel, "io.spark-pair.transaction", "spark-pair-setup") {
+	out, _, code, err := servingDocker(r, env, target, host, "inspect", "-f",
+		`{{index .Config.Labels "`+dgxOwnerLabel+`"}} {{index .Config.Labels "`+dgxServiceLabel+`"}} {{index .Config.Labels "`+dgxTXLabel+`"}}`, id)
+	fields := strings.Fields(out)
+	if err == nil && code == 0 && len(fields) == 3 && fields[0] == "dgx" && fields[1] == service &&
+		tx.ValidRunID(fields[2]) && (wantTX == "" || fields[2] == wantTX) {
 		return nil
 	}
 	return fmt.Errorf("Refusing unowned or unexpected container: %s/%s", host, id) //nolint:staticcheck // verbatim oracle diagnostic
-}
-
-// servingOwnedWith checks ownership under one label generation.
-func servingOwnedWith(r runner, env serveEnv, host, target, id, service, wantTX, ownerKey, svcKey, txKey, ownerValue string) bool {
-	out, _, code, err := servingDocker(r, env, target, host, "inspect", "-f",
-		`{{index .Config.Labels "`+ownerKey+`"}} {{index .Config.Labels "`+svcKey+`"}} {{index .Config.Labels "`+txKey+`"}}`, id)
-	if err != nil || code != 0 {
-		return false
-	}
-	fields := strings.Fields(out)
-	return len(fields) == 3 && fields[0] == ownerValue && fields[1] == service &&
-		regexp.MustCompile(`^[a-f0-9]{32}$`).MatchString(fields[2]) &&
-		(wantTX == "" || fields[2] == wantTX)
 }
 
 // servingRetain records and shelves every previous container for one
@@ -1546,20 +1327,13 @@ func servingRetain(r runner, h serveHost, env serveEnv, tr *tx.Tx, service strin
 		if host != "local" {
 			target = transferTarget(h, host)
 		}
-		pending := ""
-		for _, filters := range [][]string{dgxOwnerFilters(svc), oldOwnerFilters(svc)} {
-			pendingArgs := append([]string{"ps", "-a"}, filters...)
-			pendingArgs = append(pendingArgs, "--filter", "name=^/spark-"+svc+`\.previous-`, "--format", "{{.Names}}")
-			out, _, code, err := servingDocker(r, env, target, host, pendingArgs...)
-			if err != nil || code != 0 {
-				return nil, fmt.Errorf("serving: previous-container scan on %s failed", host)
-			}
-			if strings.TrimSpace(out) != "" {
-				pending = strings.TrimSpace(out)
-				break
-			}
+		pendingArgs := append([]string{"ps", "-a"}, dgxOwnerFilters(svc)...)
+		pendingArgs = append(pendingArgs, "--filter", "name=^/spark-"+svc+`\.previous-`, "--format", "{{.Names}}")
+		out, _, code, err := servingDocker(r, env, target, host, pendingArgs...)
+		if err != nil || code != 0 {
+			return nil, fmt.Errorf("serving: previous-container scan on %s failed", host)
 		}
-		if pending != "" {
+		if pending := strings.TrimSpace(out); pending != "" {
 			return nil, fmt.Errorf("Retained containers need recovery/cleanup on %s: %s", host, pending) //nolint:staticcheck // verbatim oracle diagnostic
 		}
 		id, err := servingID(r, env, host, target, svc)
@@ -1572,6 +1346,11 @@ func servingRetain(r runner, h serveHost, env serveEnv, tr *tx.Tx, service strin
 		}
 		if err := servingOwned(r, env, host, target, id, svc, ""); err != nil {
 			return nil, err
+		}
+		if svc == "ray-gateway" {
+			if _, err := gatewayConfigVolume(r, env, target, host, id); err != nil {
+				return nil, err
+			}
 		}
 		status, _, code, err := servingDocker(r, env, target, host, "inspect", "-f", "{{.State.Running}}", id)
 		if err != nil || code != 0 {
@@ -1639,13 +1418,24 @@ func ServingCommit(tr *tx.Tx, stderr io.Writer) int {
 	if tr == nil || tr.RunDir == "" {
 		return 0
 	}
-	raw, err := os.ReadFile(filepath.Join(tr.RunDir, "serving-retained.json"))
+	ret, err := loadRetainedServingState(tr.RunDir)
 	if err != nil {
-		if os.IsNotExist(err) {
-			return 0
-		}
 		_, _ = fmt.Fprintf(stderr, "commands: serving commit: read retained state: %v\n", err)
 		return 1
+	}
+	if ret == nil {
+		return 0
+	}
+	return servingCommitRun(realRunner{}, resolveServeHost(), resolveServeEnv(), ret, stderr)
+}
+
+func loadRetainedServingState(runDir string) (*retainedState, error) {
+	raw, err := os.ReadFile(filepath.Join(runDir, "serving-retained.json"))
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
 	}
 	var saved struct {
 		Service string            `json:"service"`
@@ -1655,17 +1445,45 @@ func ServingCommit(tr *tx.Tx, stderr io.Writer) int {
 		Running map[string]string `json:"running"`
 	}
 	if err := json.Unmarshal(raw, &saved); err != nil {
-		_, _ = fmt.Fprintf(stderr, "commands: serving commit: parse retained state: %v\n", err)
-		return 1
+		return nil, err
 	}
-	ret := &retainedState{
+	return validateRetainedServingState(&retainedState{
 		service: saved.Service,
 		txID:    saved.TXID,
 		hosts:   saved.Hosts,
 		old:     saved.Old,
 		running: saved.Running,
+	})
+}
+
+func validateRetainedServingState(ret *retainedState) (*retainedState, error) {
+	if !tx.ValidRunID(ret.txID) || serving.ValidateEngine(ret.service) != nil {
+		return nil, fmt.Errorf("invalid retained serving transaction or service")
 	}
-	return servingCommitRun(realRunner{}, resolveServeHost(), resolveServeEnv(), ret, stderr)
+	seen := make(map[string]bool, len(ret.hosts))
+	for _, entry := range ret.hosts {
+		host, _ := parseRetainEntry(entry, ret.service)
+		id, exists := ret.old[entry]
+		if seen[entry] || !exists || serving.ValidateHead(host) != nil || strings.Contains(host, "@") ||
+			(host != entry && entry != "local/ray-gateway") {
+			return nil, fmt.Errorf("invalid retained serving host record")
+		}
+		seen[entry] = true
+		if id != "" {
+			status := ret.running[entry]
+			if len(id) != 64 || strings.Trim(id, "0123456789abcdef") != "" || (status != "true" && status != "false") {
+				return nil, fmt.Errorf("invalid retained serving container record")
+			}
+		}
+	}
+	return ret, nil
+}
+
+func retainedServingTarget(h serveHost, host string) string {
+	if host == "local" {
+		return ""
+	}
+	return transferTarget(h, host)
 }
 
 // servingCommitRun is the testable half of ServingCommit: it verifies
@@ -1674,10 +1492,7 @@ func servingCommitRun(r runner, h serveHost, env serveEnv, ret *retainedState, s
 	failed := false
 	for _, entry := range ret.hosts {
 		host, svc := parseRetainEntry(entry, ret.service)
-		target := ""
-		if host != "local" {
-			target = transferTarget(h, host)
-		}
+		target := retainedServingTarget(h, host)
 		old := ret.old[entry]
 		if old == "" {
 			continue
@@ -1709,7 +1524,7 @@ func servingCommitRun(r runner, h serveHost, env serveEnv, ret *retainedState, s
 			failed = true
 			continue
 		}
-		if _, _, code, err := servingDocker(r, env, target, host, "rm", old); err != nil || code != 0 {
+		if err := removeServingContainer(r, env, target, host, svc, old, false); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Retained-container cleanup pending: %s/%s\n", host, old)
 			failed = true
 			continue
@@ -1742,13 +1557,62 @@ func servingRemove(r runner, h serveHost, env serveEnv, host, service string, st
 			failed = true
 			continue
 		}
-		if _, _, code, err := servingDocker(r, env, target, host, "rm", "-f", id); err != nil || code != 0 {
+		if err := removeServingContainer(r, env, target, host, service, id, true); err != nil {
 			failed = true
 			continue
 		}
 		_, _ = fmt.Fprintf(stdout, "  %s: removed %s\n", host, id)
 	}
 	return failed
+}
+
+func gatewayConfigVolume(r runner, env serveEnv, target, host, id string) (bool, error) {
+	format := `{{index .Config.Labels "` + gatewayConfigLabel + `"}}{{println}}{{json .Mounts}}`
+	out, _, code, err := servingDocker(r, env, target, host, "inspect", "-f", format, id)
+	if err != nil || code != 0 {
+		return false, fmt.Errorf("inspect gateway config mount on %s (exit %d)", host, code)
+	}
+	marker, data, ok := strings.Cut(out, "\n")
+	if !ok || marker != "1" {
+		return false, fmt.Errorf("missing managed gateway config marker on %s", host)
+	}
+	var mounts []struct {
+		Type        string
+		Name        string
+		Destination string
+	}
+	if err := json.Unmarshal([]byte(data), &mounts); err != nil {
+		return false, fmt.Errorf("invalid gateway config mount details on %s", host)
+	}
+	for _, mount := range mounts {
+		if mount.Destination == gatewayConfigMount {
+			if mount.Type != "volume" || !validServingDigest(mount.Name) {
+				return false, fmt.Errorf("refusing unexpected gateway config source on %s", host)
+			}
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func removeServingContainer(r runner, env serveEnv, target, host, service, id string, force bool) error {
+	args := []string{"rm"}
+	if force {
+		args = append(args, "-f")
+	}
+	if service == "ray-gateway" {
+		removeVolume, err := gatewayConfigVolume(r, env, target, host, id)
+		if err != nil {
+			return err
+		}
+		if removeVolume {
+			args = append(args, "--volumes")
+		}
+	}
+	if _, _, code, err := servingDocker(r, env, target, host, append(args, id)...); err != nil || code != 0 {
+		return fmt.Errorf("remove serving container on %s (exit %d)", host, code)
+	}
+	return nil
 }
 
 // servingDownExec tears one service down, mirroring serving_down: for vllm
@@ -1837,238 +1701,6 @@ func servingHealth(r runner, h serveHost, env serveEnv, ret *retainedState, cont
 	return !failed
 }
 
-// modelsProbe GETs one /v1/models payload via the host HTTP fallback. The
-// primary readiness check is apiProbe below (S4): it runs the oracle's
-// in-container probe so API keys, served names, root paths, TLS/mTLS, Unix
-// sockets, --config and listener ownership are all honored. modelsProbe
-// remains for the host-side fallback and for tests that stub it.
-var modelsProbe = func(port int, model string) (string, error) {
-	return fetchModels(port, model)
-}
-
-// fetchModels GETs http://127.0.0.1:<port>/v1/models (or a root path from
-// the serving flags, resolved by apiPath) and returns the body. A non-200
-// status is an error carrying the status, so the loop keeps polling.
-func fetchModels(port int, model string) (string, error) {
-	url := fmt.Sprintf("http://127.0.0.1:%d/v1/models", port)
-	client := &http.Client{Timeout: 3 * time.Second}
-	resp, err := client.Get(url)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GET %s: %s", url, resp.Status)
-	}
-	return string(body), nil
-}
-
-// apiProbe runs the native Go API probe (S4): it GETs the loopback
-// endpoint with the served model, host API root, API key and mTLS client
-// identity the server flags describe. Tests stub this variable.
-var apiProbe = func(r runner, containerID, service, remaining, model string, flags []string) (string, error) {
-	return apiProbeExec(r, containerID, service, remaining, model, flags)
-}
-
-// probeFlags are the serving flags the Go probe honors.
-type probeFlags struct {
-	port    int
-	root    string
-	socket  string
-	config  string
-	timeout time.Duration
-}
-
-// parseProbeFlags extracts the port, root, socket and TLS intent from the
-// server flags (last occurrence wins, matching the oracle's extraction).
-func parseProbeFlags(flags []string, remaining string) probeFlags {
-	pf := probeFlags{port: 8000}
-	for i := 0; i < len(flags); i++ {
-		a := flags[i]
-		val := ""
-		key := a
-		if eq := strings.IndexByte(a, '='); eq >= 0 {
-			key, val = a[:eq], a[eq+1:]
-		}
-		switch key {
-		case "--port":
-			if val == "" && i+1 < len(flags) {
-				i++
-				val = flags[i]
-			}
-			if v, err := strconv.Atoi(val); err == nil && v > 0 {
-				pf.port = v
-			}
-		case "--api-root":
-			if val == "" && i+1 < len(flags) {
-				i++
-				val = flags[i]
-			}
-			pf.root = val
-		case "--unix-socket", "--socket":
-			if val == "" && i+1 < len(flags) {
-				i++
-				val = flags[i]
-			}
-			pf.socket = val
-		case "--config":
-			if val == "" && i+1 < len(flags) {
-				i++
-				val = flags[i]
-			}
-			pf.config = val
-		}
-	}
-	if remaining != "" {
-		if d, err := time.ParseDuration(remaining + "s"); err == nil && d > 0 {
-			pf.timeout = d
-		}
-	}
-	if pf.timeout <= 0 {
-		pf.timeout = 3 * time.Second
-	}
-	return pf
-}
-
-// probeAPIKey resolves the server API key: the host environment, then the
-// container environment, then the server config file inside the container.
-func probeAPIKey(r runner, containerID, config string) string {
-	if v := os.Getenv("SPARK_MAC_API_KEY"); v != "" {
-		return v
-	}
-	if v := os.Getenv("VLLM_API_KEY"); v != "" {
-		return v
-	}
-	if v := os.Getenv("OPENAI_API_KEY"); v != "" {
-		return v
-	}
-	if containerID != "" {
-		if out, _, code, err := dkr(r, "inspect", "--format", "{{range .Config.Env}}{{println .}}{{end}}", containerID); err == nil && code == 0 {
-			for _, line := range strings.Split(out, "\n") {
-				for _, prefix := range []string{"VLLM_API_KEY=", "OPENAI_API_KEY="} {
-					if rest, ok := strings.CutPrefix(line, prefix); ok && rest != "" {
-						return rest
-					}
-				}
-			}
-		}
-		if config != "" {
-			if out, _, code, err := dkr(r, "exec", containerID, "cat", config); err == nil && code == 0 {
-				for _, line := range strings.Split(out, "\n") {
-					line = strings.TrimSpace(line)
-					if rest, ok := strings.CutPrefix(line, "api_key"); ok {
-						rest = strings.TrimSpace(rest)
-						rest = strings.TrimPrefix(rest, ":")
-						rest = strings.Trim(strings.TrimSpace(rest), "\"'")
-						if rest != "" {
-							return rest
-						}
-					}
-				}
-			}
-		}
-	}
-	return ""
-}
-
-// apiProbeExec is the real Go probe: a loopback GET with key/TLS/root,
-// falling back to an in-container curl for Unix-socket servers.
-func apiProbeExec(r runner, containerID, service, remaining, model string, flags []string) (string, error) {
-	if containerID == "" {
-		return "", fmt.Errorf("serving: api probe: missing container")
-	}
-	if model == "" {
-		return "", fmt.Errorf("serving: api probe: missing model")
-	}
-	pf := parseProbeFlags(flags, remaining)
-	key := probeAPIKey(r, containerID, pf.config)
-	_ = service
-	if pf.socket != "" {
-		return apiProbeSocket(r, containerID, pf.socket, pf.root, key, model, pf.timeout)
-	}
-	transport := &http.Transport{}
-	if certPath, keyPath := os.Getenv("SPARK_API_CLIENT_CERT"), os.Getenv("SPARK_API_CLIENT_KEY"); certPath != "" || keyPath != "" {
-		if (certPath == "") != (keyPath == "") {
-			return "", fmt.Errorf("serving: api probe: set both SPARK_API_CLIENT_CERT and SPARK_API_CLIENT_KEY")
-		}
-		cert, err := tls.LoadX509KeyPair(certPath, keyPath)
-		if err != nil {
-			return "", err
-		}
-		transport.TLSClientConfig = &tls.Config{Certificates: []tls.Certificate{cert}}
-	}
-	client := &http.Client{Transport: transport, Timeout: pf.timeout}
-	root := strings.TrimSuffix(pf.root, "/")
-	scheme := "http"
-	// Direct TLS is only attempted when client identity is configured;
-	// otherwise the gateway owns the external TLS termination.
-	if os.Getenv("SPARK_API_CLIENT_CERT") != "" {
-		scheme = "https"
-	}
-	target := fmt.Sprintf("%s://127.0.0.1:%d%s/v1/models", scheme, pf.port, root)
-	req, err := http.NewRequest(http.MethodGet, target, nil)
-	if err != nil {
-		return "", err
-	}
-	if key != "" {
-		req.Header.Set("Authorization", "Bearer "+key)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return "", err
-	}
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return "", fmt.Errorf("serving: api probe: endpoint requires authentication")
-	}
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GET %s: %s", target, resp.Status)
-	}
-	if err := serving.ValidateModelsResponse(body, model); err != nil {
-		return "", err
-	}
-	// Listener ownership for TCP inside the container network namespace is
-	// inherent to reaching the loopback endpoint.
-	return string(body), nil
-}
-
-// apiProbeSocket probes a Unix-socket server from inside the container with
-// the image's curl (no Python).
-func apiProbeSocket(r runner, containerID, socket, root, key, model string, timeout time.Duration) (string, error) {
-	root = strings.TrimSuffix(root, "/")
-	cmd := []string{"exec", containerID, "curl", "-s", "--fail", "--max-time", strconv.Itoa(int(timeout.Seconds())), "--unix-socket", socket}
-	if key != "" {
-		cmd = append(cmd, "-H", "Authorization: Bearer "+key)
-	}
-	cmd = append(cmd, "http://localhost"+root+"/v1/models")
-	out, serr, code, err := dkr(r, cmd...)
-	if err != nil {
-		return "", err
-	}
-	if code != 0 {
-		msg := strings.TrimSpace(serr)
-		if msg == "" {
-			msg = strings.TrimSpace(out)
-		}
-		if msg == "" {
-			msg = "endpoint has not returned the expected model"
-		}
-		return "", fmt.Errorf("%s", msg)
-	}
-	if err := serving.ValidateModelsResponse([]byte(out), model); err != nil {
-		return "", err
-	}
-	return out, nil
-}
-
 // servePollInterval is the wait loop's pause between health/probe rounds.
 // Tests shrink it; production matches the oracle's ~1s pace.
 var servePollInterval = time.Second
@@ -2077,60 +1709,40 @@ var servePollInterval = time.Second
 // wait_for_api's contract: 0 ready, 1 timeout/invalid args, 2 failed rank.
 // It checks every rank's Running state, then requires the /v1/models
 // payload to list the model (and, under mTLS, the gateway to answer).
-func waitForAPI(r runner, h serveHost, env serveEnv, ret *retainedState, cont, service string, port int, model string, timeoutSec int, gateway bool, stdout, stderr io.Writer, flags ...string) int {
+func waitForAPI(r runner, h serveHost, env serveEnv, ret *retainedState, backend servingBackend, cont string, port int, model string, timeoutSec int, gateway bool, stdout, stderr io.Writer, flags ...string) int {
 	if timeoutSec <= 0 {
 		_, _ = fmt.Fprintln(stderr, "Invalid SPARK_STARTUP_TIMEOUT (expected 1-2147483647 seconds)")
 		return 1
 	}
-	deadline := time.Now().Add(time.Duration(timeoutSec) * time.Second)
+	ctx, cancel := context.WithTimeout(commandContext(), time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+	r = boundedProbeRunner(r, ctx)
 	reason := ""
-	for {
-		if !servingHealth(r, h, env, ret, cont, service, gateway, stderr) {
+	for ctx.Err() == nil {
+		if !servingHealth(r, h, env, ret, cont, ret.service, gateway, stderr) {
+			if ctx.Err() != nil {
+				break
+			}
 			return 2
 		}
-		// S4: prefer the in-container probe when a container is known.
-		var payload string
-		var err error
-		containerID := ""
-		if ret != nil {
-			containerID = ret.fresh["local"]
-			if containerID == "" {
-				containerID, _ = servingID(r, env, "local", "", service)
-			}
+		containerID := ret.fresh["local"]
+		attempt, stop := context.WithTimeout(ctx, 3*time.Second)
+		err := backend.probe(attempt, r, containerID, model, flags)
+		stop()
+		if err == nil && gateway {
+			err = rayGatewayProbe(ctx)
 		}
-		if containerID != "" {
-			remaining := ""
-			if rem := time.Until(deadline); rem > 0 {
-				remaining = fmt.Sprintf("%.1f", math.Min(3, rem.Seconds()))
-			} else {
-				remaining = "0"
-			}
-			payload, err = apiProbe(r, containerID, service, remaining, model, flags)
-		} else {
-			payload, err = modelsProbe(port, model)
+		if err == nil && ctx.Err() == nil {
+			_, _ = fmt.Fprintf(stdout, "  Expected model %s ready on :%d\n", model, port)
+			return 0
 		}
-		if err == nil {
-			if verr := serving.ValidateModelsResponse([]byte(payload), model); verr == nil {
-				if !gateway {
-					_, _ = fmt.Fprintf(stdout, "  Expected model %s ready on :%d\n", model, port)
-					return 0
-				}
-				if gerr := rayGatewayProbe(); gerr == nil {
-					_, _ = fmt.Fprintf(stdout, "  Expected model %s ready on :%d\n", model, port)
-					return 0
-				} else {
-					reason = gerr.Error()
-				}
-			} else {
-				reason = verr.Error()
-			}
-		} else {
+		if err != nil {
 			reason = err.Error()
 		}
-		if time.Now().After(deadline) {
-			break
+		select {
+		case <-ctx.Done():
+		case <-time.After(servePollInterval):
 		}
-		time.Sleep(servePollInterval)
 	}
 	_, _ = fmt.Fprintf(stderr, "  Startup timed out after %ds; increase SPARK_STARTUP_TIMEOUT for slow model loads.\n", timeoutSec)
 	_, _ = fmt.Fprintf(stderr, "  Last probe: %s\n", reason)
@@ -2138,10 +1750,9 @@ func waitForAPI(r runner, h serveHost, env serveEnv, ret *retainedState, cont, s
 	return 1
 }
 
-// rayGatewayProbe seams the mTLS gateway readiness check: the real check
-// dials the gateway with the client certificate and validates the Ray
-// version payload. Tests replace it with canned answers.
-var rayGatewayProbe = func() error {
+// rayGatewayProbe dials the gateway with the client certificate and
+// validates the Ray version payload within the startup deadline.
+func rayGatewayProbe(ctx context.Context) error {
 	name := os.Getenv("SPARK_RAY_MTLS_NAME")
 	listen := os.Getenv("SPARK_RAY_MTLS_LISTEN")
 	if listen == "" {
@@ -2190,12 +1801,18 @@ var rayGatewayProbe = func() error {
 		}
 		cfg.Certificates = []tls.Certificate{cert}
 	}
-	dialer := &net.Dialer{Timeout: 2 * time.Second}
-	conn, err := tls.DialWithDialer(dialer, "tcp", addr, cfg)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	dialer := tls.Dialer{Config: cfg}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("serving: Ray gateway probe dial: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
+	deadline, _ := ctx.Deadline()
+	if err := conn.SetDeadline(deadline); err != nil {
+		return err
+	}
 	authority := name
 	if strings.Contains(name, ":") && !strings.Contains(name, "]") {
 		authority = "[" + name + "]"
@@ -2223,10 +1840,17 @@ var rayGatewayProbe = func() error {
 // the serving predicate (the readiness subdetail the loop checks).
 func probeRayGatewayVersion(payload []byte) error { return serving.ValidateRayVersion(payload) }
 
-// gatewayRunArgs builds the oracle ray_gateway_start argv for one validated
-// gateway. The Caddy config rides as an env var (staged JSON), so the argv
-// pins the same flags and the entrypoint wraps it into /tmp/caddy.json.
-func gatewayRunArgs(st rayGatewayState, user string, transaction string) []string {
+func startRayGateway(r runner, env serveEnv, st rayGatewayState, transaction string) error {
+	archive, err := servingFileArchive(gatewayConfigName, int64(len(st.caddyJSON)), 0o444, strings.NewReader(st.caddyJSON))
+	if err != nil {
+		return fmt.Errorf("package Ray gateway configuration: %w", err)
+	}
+	return createServingContainer(r, env, "", "local", gatewayCreateArgs(st, env.user, transaction), archive, gatewayConfigMount+"/")
+}
+
+// A daemon-managed volume keeps the validated JSON across Docker restarts.
+// Its default root ownership and the file mode keep Caddy's user read-only.
+func gatewayCreateArgs(st rayGatewayState, user string, transaction string) []string {
 	uid := strconv.Itoa(os.Getuid())
 	if uid == "" || uid == "0" {
 		uid = user
@@ -2234,17 +1858,16 @@ func gatewayRunArgs(st rayGatewayState, user string, transaction string) []strin
 	if uid == "" {
 		uid = "1000"
 	}
-	return []string{"run", "-d", "--name", gatewayCont, "--network", "host",
+	return []string{"create", "--name", gatewayCont, "--network", "host",
 		"--read-only", "--user", uid, "--cap-drop", "ALL", "--cap-add", "NET_BIND_SERVICE",
 		"--security-opt", "no-new-privileges",
 		"--tmpfs", "/tmp", "--tmpfs", "/data", "--tmpfs", "/config",
-		"--mount", st.mount,
+		"--mount", st.mount, "--mount", "type=volume,dst=" + gatewayConfigMount + ",volume-nocopy",
 		"--label", dgxOwnerLabel + "=dgx",
 		"--label", dgxServiceLabel + "=ray-gateway",
 		"--label", dgxTXLabel + "=" + transaction,
-		"-e", "SPARK_RAY_CONFIG=" + st.caddyJSON,
-		"--entrypoint", "sh", st.imageID, "-ec",
-		`umask 077; printf "%s" "$SPARK_RAY_CONFIG" > /tmp/caddy.json; exec caddy run --config /tmp/caddy.json`}
+		"--label", gatewayConfigLabel + "=1",
+		"--entrypoint", "caddy", st.imageID, "run", "--config", gatewayConfigMount + "/" + gatewayConfigName}
 }
 
 // dockerGroupLocal mirrors ensure_docker_group for this host: join the
@@ -2263,19 +1886,13 @@ func dockerGroupLocal(r runner, tr *tx.Tx, user string) error {
 			return fmt.Errorf("serving: docker groupadd (exit %d): %s", code, strings.TrimRight(serr, "\n"))
 		}
 	}
-	if err := tr.Journal("remove_docker_membership " + serveQuote(user)); err != nil {
+	if err := tr.Journal("remove_docker_membership", user); err != nil {
 		return fmt.Errorf("serving: docker group journal: %w", err)
 	}
 	if _, serr, code, err := r.localRun("sudo", []string{"usermod", "-aG", "docker", user}, nil, nil); err != nil || code != 0 {
 		return fmt.Errorf("serving: docker membership (exit %d): %s", code, strings.TrimRight(serr, "\n"))
 	}
 	return nil
-}
-
-// sgDocker runs the setup-vllm docker spellings, which the oracle always
-// drives through `sg docker -c "docker ..."` (the group may be fresh).
-func sgDocker(r runner, args ...string) (string, string, int, error) {
-	return r.localRun("sg", []string{"docker", "-c", "docker " + shellJoinWords(args)}, nil, nil)
 }
 
 // SetupVLLM implements cmd_setup_vllm: build the Ray-derived image from the
@@ -2327,7 +1944,7 @@ func setupVLLM(r runner, env serveEnv, h serveHost, args []string, stdout, stder
 	_ = gateway
 	w.Printf("Preparing a derived image with ray[default]>=2.9,<3 installed at build time.\n")
 	w.Printf("Pulling %s locally (large; tens of GB; override: SPARK_VLLM_IMAGE)\n", image)
-	if _, serr, code, err := sgDocker(r, "pull", image); err != nil || code != 0 {
+	if _, serr, code, err := dkr(r, "pull", image); err != nil || code != 0 {
 		_, _ = fmt.Fprint(stderr, serr)
 		return 1
 	}
@@ -2340,24 +1957,15 @@ func setupVLLM(r runner, env serveEnv, h serveHost, args []string, stdout, stder
 		w.Printf("  (pin exactly with: SPARK_VLLM_IMAGE=%s)\n", digest)
 	}
 	w.Printf("Building %s (FROM %s + ray[default]>=2.9,<3)\n", vllmRayImage, image)
-	df, err := os.CreateTemp("", "dgx-dockerfile-*")
-	if err != nil {
-		_, _ = fmt.Fprintf(stderr, "serving: dockerfile: %v\n", err)
-		return 1
-	}
-	dfPath := df.Name()
-	_, _ = fmt.Fprintf(df, "FROM %s\nRUN pip install --no-cache-dir \"ray[default]>=2.9,<3\"\n", image)
-	_ = df.Close()
-	content, _ := os.ReadFile(dfPath)
-	_ = os.Remove(dfPath)
-	if _, serr, code, err := r.localRun("sg", []string{"docker", "-c", "docker build -t " + vllmRayImage + " -"}, nil, content); err != nil || code != 0 {
+	content := []byte("FROM " + image + "\n" + `RUN ["pip", "install", "--no-cache-dir", "ray[default]>=2.9,<3"]` + "\n")
+	if _, serr, code, err := dkrIO(r, content, "build", "-t", vllmRayImage, "-"); err != nil || code != 0 {
 		_, _ = fmt.Fprint(stderr, serr)
 		return requireFail(stderr, "derived image build failed.")
 	}
 	w.Printf("  %s image built.\n", vllmRayImage)
 	for _, peer := range h.peers {
 		w.Printf("%s: docker group + image distribution\n", peer)
-		if err := peerDockerGroup(r, env, h, peer); err != nil {
+		if err := peerDockerGroup(r, tr, transferTarget(h, peer), stderr); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
@@ -2470,13 +2078,12 @@ func vllmUpRay(r runner, h serveHost, env serveEnv, tr *tx.Tx, req serving.VLLMU
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	extra := serving.SplitExtraEnv(env.vllmExtraRaw)
-	routing, err := servingNCClPrepare(r, h, env, imageID, "vllm")
+	backend := vllmRayBackend
+	ranks, err := backend.preflight(r, h, env, tr, imageID, w.w)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return requireFail(stderr, "Ray image NCCL validation failed.")
 	}
-	extra = append(append([]string(nil), routing...), extra...)
 	gateway, err := rayGatewayPrepare(r, env, tr.RunDir)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -2492,55 +2099,54 @@ func vllmUpRay(r runner, h serveHost, env serveEnv, tr *tx.Tx, req serving.VLLMU
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	serveArgs, err := serving.VLLMRayServeArgs(req.Model, n, h.management, req.UserFlags)
+	head, err := backend.command(servingRankRequest{
+		model: req.Model, headIP: headIP, nodes: n, management: h.management, timeout: timeoutSec, flags: req.UserFlags,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	serveCmd := servingServeCmd(serveArgs)
 	parallelNote := fmt.Sprintf("%s %d", map[bool]string{true: "--pipeline-parallel-size", false: "--tensor-parallel-size"}[h.management], n)
 	if h.management {
 		parallelNote = fmt.Sprintf("--tensor-parallel-size 1 --pipeline-parallel-size %d", n)
 	}
 	w.Printf("Ray head + serving %s (%s across %d nodes)\n", req.Model, parallelNote, n)
-	headEnv, err := servingRankEnv(h, env, h.hostname, extra, ret.labels)
+	headEnv, err := appendServingProbeMount(ranks.withLabels("local", ret.labels))
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
-	headTail := []string{"spark-ray", headIP, strconv.Itoa(n), strconv.Itoa(timeoutSec), "bash", "-c", "exec " + serveCmd}
-	headArgs := buildDockerRun(vllmContainer, headEnv, headIP, cache+":"+vllmCacheMount, imageID, wrapRayScript(rayHeadScript), headTail)
-	_, serr, code, err := servingDocker(r, env, "", "local", headArgs...)
-	if err != nil || code != 0 {
-		_, _ = fmt.Fprint(stderr, serr)
+	if err := startServingRank(r, env, "", "local", vllmContainer, headEnv, headIP,
+		cache+":"+vllmCacheMount, imageID, head); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
-	for _, peer := range h.peers {
+	for i, peer := range h.peers {
 		peerIP := clusterControlIP(peer, h.hosts, h.management)
 		if peerIP == "" {
 			return requireFail(stderr, "missing rendezvous address for "+peer)
 		}
 		w.Printf("Ray worker: %s (%s)\n", peer, peerIP)
-		peerEnv, err := servingRankEnv(h, env, peer, extra, ret.labels)
+		worker, err := backend.command(servingRankRequest{headIP: headIP, peerIP: peerIP, rank: i + 1, timeout: timeoutSec})
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
-		workerTail := []string{"spark-ray-worker", headIP, peerIP, strconv.Itoa(timeoutSec)}
-		workerArgs := buildDockerRun(vllmContainer, peerEnv, peerIP, cache+":"+vllmCacheMount, imageID, wrapRayScript(rayWorkerScript), workerTail)
 		target := transferTarget(h, peer)
-		if _, _, code, err := servingDocker(r, env, target, peer, workerArgs...); err != nil || code != 0 {
+		if err := startServingRank(r, env, target, peer, vllmContainer, ranks.withLabels(peer, ret.labels), peerIP,
+			cache+":"+vllmCacheMount, imageID, worker); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
 			return requireFail(stderr, "ray worker failed to start on "+peer)
 		}
 	}
 	if gateway.enabled {
-		if _, serr, code, err := servingDocker(r, env, "", "local", gatewayRunArgs(gateway, env.user, ret.txID)...); err != nil || code != 0 {
-			_, _ = fmt.Fprint(stderr, serr)
+		if err := startRayGateway(r, env, gateway, ret.txID); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
 			return requireFail(stderr, "Ray gateway failed to start")
 		}
 	}
 	apiPort := apiPortEarly
-	rc := waitForAPI(r, h, env, ret, vllmContainer, "vllm", apiPort, req.Model, timeoutSec, gateway.enabled, w.w, stderr, req.UserFlags...)
+	rc := waitForAPI(r, h, env, ret, backend, vllmContainer, apiPort, req.Model, timeoutSec, gateway.enabled, w.w, stderr, req.UserFlags...)
 	if rc == 2 {
 		return requireFail(stderr, "serving failed to start (container exited); log above.")
 	}
@@ -2575,13 +2181,12 @@ func vllmUpNoRay(r runner, h serveHost, env serveEnv, tr *tx.Tx, req serving.VLL
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return requireFail(stderr, "vLLM image distribution/verification failed.")
 	}
-	extra := serving.SplitExtraEnv(env.vllmExtraRaw)
-	routingNoRay, err := servingNCClPrepare(r, h, env, imageID, "vllm")
+	backend := vllmNativeBackend
+	ranks, err := backend.preflight(r, h, env, tr, imageID, w.w)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return requireFail(stderr, "vLLM image NCCL validation failed.")
 	}
-	extra = append(append([]string(nil), routingNoRay...), extra...)
 	ret, err := servingRetain(r, h, env, tr, "vllm", true, w.w)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -2600,40 +2205,40 @@ func vllmUpNoRay(r runner, h serveHost, env serveEnv, tr *tx.Tx, req serving.VLL
 			return requireFail(stderr, "missing rendezvous address for "+peer)
 		}
 		w.Printf("  rank %d -> %s (headless)\n", rank, peer)
-		serveArgs, err := serving.VLLMNoRayServeArgs(req.Model, n, h.management, headIP, rank, req.UserFlags)
+		worker, err := backend.command(servingRankRequest{
+			model: req.Model, headIP: headIP, nodes: n, rank: rank, management: h.management, flags: req.UserFlags,
+		})
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
-		peerEnv, err := servingRankEnv(h, env, peer, extra, ret.labels)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		runArgs := buildDockerRun(vllmContainer, peerEnv, peerIP, cache+":"+vllmCacheMount, imageID, serveLogPrefix+servingServeCmd(serveArgs), nil)
 		target := transferTarget(h, peer)
-		if _, serr, code, err := servingDocker(r, env, target, peer, runArgs...); err != nil || code != 0 {
-			_, _ = fmt.Fprint(stderr, serr)
+		if err := startServingRank(r, env, target, peer, vllmContainer, ranks.withLabels(peer, ret.labels), peerIP,
+			cache+":"+vllmCacheMount, imageID, worker); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
 			return requireFail(stderr, fmt.Sprintf("failed to launch rank %d on %s", rank, peer))
 		}
 	}
 	w.Printf("Launching head rank 0 (API endpoint)\n")
-	headArgs, err := serving.VLLMNoRayServeArgs(req.Model, n, h.management, headIP, 0, req.UserFlags)
+	head, err := backend.command(servingRankRequest{
+		model: req.Model, headIP: headIP, nodes: n, management: h.management, flags: req.UserFlags,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	headEnv, err := servingRankEnv(h, env, h.hostname, extra, ret.labels)
+	headEnv, err := appendServingProbeMount(ranks.withLabels("local", ret.labels))
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
-	runArgs := buildDockerRun(vllmContainer, headEnv, headIP, cache+":"+vllmCacheMount, imageID, serveLogPrefix+servingServeCmd(headArgs), nil)
-	if _, _, code, err := servingDocker(r, env, "", "local", runArgs...); err != nil || code != 0 {
+	if err := startServingRank(r, env, "", "local", vllmContainer, headEnv, headIP,
+		cache+":"+vllmCacheMount, imageID, head); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	apiPort := apiPortEarly
-	rc := waitForAPI(r, h, env, ret, vllmContainer, "vllm", apiPort, req.Model, timeoutSec, false, w.w, stderr, req.UserFlags...)
+	rc := waitForAPI(r, h, env, ret, backend, vllmContainer, apiPort, req.Model, timeoutSec, false, w.w, stderr, req.UserFlags...)
 	if rc == 2 {
 		return requireFail(stderr, "serving failed to start (container exited); log above.")
 	}
@@ -2735,13 +2340,12 @@ func sglangUp(r runner, env serveEnv, h serveHost, args []string, stdout, stderr
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return requireFail(stderr, "SGLang image distribution/verification failed.")
 	}
-	extra := serving.SplitExtraEnv(env.sglangExtraRaw)
-	routingSGLang, err := servingNCClPrepare(r, h, env, imageID, "sglang")
+	backend := sglangBackend
+	ranks, err := backend.preflight(r, h, env, tr, imageID, stdout)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return requireFail(stderr, "SGLang image NCCL validation failed.")
 	}
-	extra = append(append([]string(nil), routingSGLang...), extra...)
 	ret, err := servingRetain(r, h, env, tr, "sglang", true, w.w)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -2766,40 +2370,40 @@ func sglangUp(r runner, env serveEnv, h serveHost, args []string, stdout, stderr
 	for i, peer := range h.peers {
 		rank := i + 1
 		w.Printf("  rank %d -> %s\n", rank, peer)
-		serveArgs, err := serving.SGLangServeArgs(req.Model, n, h.management, headIP, rank, req.UserFlags)
+		worker, err := backend.command(servingRankRequest{
+			model: req.Model, headIP: headIP, nodes: n, rank: rank, management: h.management, flags: req.UserFlags,
+		})
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
-		peerEnv, err := servingRankEnv(h, env, peer, extra, ret.labels)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		runArgs := buildDockerRun(sglangCont, peerEnv, "", cache+":"+vllmCacheMount, imageID, serveLogPrefix+servingServeCmd(serveArgs), nil)
 		target := transferTarget(h, peer)
-		if _, serr, code, err := servingDocker(r, env, target, peer, runArgs...); err != nil || code != 0 {
-			_, _ = fmt.Fprint(stderr, serr)
+		if err := startServingRank(r, env, target, peer, sglangCont, ranks.withLabels(peer, ret.labels), "",
+			cache+":"+vllmCacheMount, imageID, worker); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
 			return requireFail(stderr, fmt.Sprintf("failed to launch rank %d on %s", rank, peer))
 		}
 	}
 	w.Printf("Launching head rank 0 (API endpoint)\n")
-	headArgs, err := serving.SGLangServeArgs(req.Model, n, h.management, headIP, 0, req.UserFlags)
+	head, err := backend.command(servingRankRequest{
+		model: req.Model, headIP: headIP, nodes: n, management: h.management, flags: req.UserFlags,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	headEnv, err := servingRankEnv(h, env, h.hostname, extra, ret.labels)
+	headEnv, err := appendServingProbeMount(ranks.withLabels("local", ret.labels))
 	if err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
-	runArgs := buildDockerRun(sglangCont, headEnv, "", cache+":"+vllmCacheMount, imageID, serveLogPrefix+servingServeCmd(headArgs), nil)
-	if _, _, code, err := servingDocker(r, env, "", "local", runArgs...); err != nil || code != 0 {
+	if err := startServingRank(r, env, "", "local", sglangCont, headEnv, "",
+		cache+":"+vllmCacheMount, imageID, head); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	apiPort := apiPortEarly
-	rc := waitForAPI(r, h, env, ret, sglangCont, "sglang", apiPort, req.Model, timeoutSec, false, w.w, stderr, req.UserFlags...)
+	rc := waitForAPI(r, h, env, ret, backend, sglangCont, apiPort, req.Model, timeoutSec, false, w.w, stderr, req.UserFlags...)
 	if rc == 2 {
 		return requireFail(stderr, "serving failed to start (container exited); log above.")
 	}
@@ -2898,31 +2502,17 @@ func sglangDown(r runner, env serveEnv, h serveHost, stdout, stderr io.Writer) i
 	return servingDownExec(r, h, env, "sglang", false, stdout, stderr)
 }
 
-// peerDockerGroup mirrors the per-peer `_docker-group` step as ssh checks
-// and sudo adds. S6: check-then-add (groupadd exits 9 when docker exists),
-// journal the undo, and prompt for peer sudo via -t.
-func peerDockerGroup(r runner, env serveEnv, h serveHost, peer string) error {
-	target := transferTarget(h, peer)
-	out, _, code, err := r.localRun("ssh", append([]string{"-t"}, serveSSH(env.user, target, "id -nG")...), nil, nil)
-	if err == nil && code == 0 {
-		for _, tok := range strings.Fields(out) {
-			if tok == "docker" {
-				return nil
-			}
-		}
+// peerDockerGroup runs the journaled membership change on the node
+// that owns it, using that node's transaction and sudo prompt.
+var peerDockerGroup = func(r runner, tr *tx.Tx, target string, stderr io.Writer) error {
+	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, base)
+	if err != nil {
+		return err
 	}
-	if _, _, code, err := r.localRun("ssh", append([]string{"-t"}, serveSSH(env.user, target, "getent group docker")...), nil, nil); err != nil || code != 0 {
-		remote := shellJoinWords([]string{"sudo", "groupadd", "docker"})
-		if _, serr, code, err := r.localRun("ssh", append([]string{"-t"}, serveSSH(env.user, target, remote)...), nil, nil); err != nil || code != 0 {
-			return fmt.Errorf("serving: peer docker group %s (exit %d): %s", peer, code, strings.TrimRight(serr, "\n"))
-		}
-	}
-	// Peer membership is not journaled on the head: the peer owns its
-	// transaction via _docker-group. Journaling here would remove the
-	// head's user on rollback.
-	remote := shellJoinWords([]string{"sudo", "usermod", "-aG", "docker", env.user})
-	if _, serr, code, err := r.localRun("ssh", append([]string{"-t"}, serveSSH(env.user, target, remote)...), nil, nil); err != nil || code != 0 {
-		return fmt.Errorf("serving: peer docker group %s (exit %d): %s", peer, code, strings.TrimRight(serr, "\n"))
+	code, err := peerRunBinaryTTY(target, tr.RunID, base, nil, io.Discard, stderr, dgxPath, "_docker-group")
+	if err != nil || code != 0 {
+		return fmt.Errorf("serving: peer docker group %s (exit %d): %v", target, code, err)
 	}
 	return nil
 }

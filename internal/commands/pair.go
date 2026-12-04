@@ -450,24 +450,12 @@ func ResolveBase(envBase, recorded string) string {
 // Returns: true when valid.
 func ValidateSparkRunID(runID string) bool { return tx.ValidRunID(runID) }
 
-// DetectIdev2Netdev is the pure ibdev2netdev detection surface, mirroring
-// detect_ifaces: it requires the tool (else the install-deps die) and at
-// least one Up interface (else the cable die). Parsing itself is delegated
-// to the fabric package so ordering matches `| sort` under en_US.
-//
-// Args: output is raw ibdev2netdev stdout; toolPresent reports whether the
-// binary exists on PATH.
-//
-// Returns: the Up interfaces and devices in fabric order, or the die text.
-func DetectIdev2Netdev(output string, toolPresent bool) ([]string, []string, error) {
-	if !toolPresent {
-		return nil, nil, errors.New("ibdev2netdev missing; run 'install-deps' on the DGX Spark.") //nolint:staticcheck // verbatim oracle diagnostic
-	}
-	parsed, err := fabric.ParseIdev2Netdev(output)
+func detectRoCEInterfaces() (fabric.ParsedIfaces, error) {
+	parsed, err := ifaceScan()
 	if err != nil {
-		return nil, nil, errors.New("no interfaces Up per ibdev2netdev. Check the QSFP cable, reboot, retry.") //nolint:staticcheck // verbatim oracle diagnostic
+		return fabric.ParsedIfaces{}, fmt.Errorf("detect active RoCE interfaces: %w. Check the QSFP cable, reboot, retry", err)
 	}
-	return parsed.Ifaces, parsed.Devs, nil
+	return parsed, nil
 }
 
 // FabricPeerIndices mirrors fabric_peer_indices with the commands-layer
@@ -505,32 +493,6 @@ func PeerNames(hosts, self string, direct bool) []string {
 	return peerNames(hosts, self, direct)
 }
 
-// NetplanKind selects the canonical netplan path for a pair/self run.
-type NetplanKind string
-
-const (
-	// NetplanSwitched is the per-link /24 path: RenderNetplan YAML installed
-	// at /etc/netplan/40-cx7.yaml and applied with netplan apply.
-	NetplanSwitched NetplanKind = "switched"
-	// NetplanDirect is the mesh path: candidate rendered by the guard and
-	// staged/applied/prepared/committed at /etc/netplan/40-spark-direct.yaml.
-	NetplanDirect NetplanKind = "direct"
-	// NetplanExisting writes no switched/direct file; the fabric owner
-	// retains addresses and MTUs.
-	NetplanExisting NetplanKind = "existing"
-)
-
-// NetplanKindForPair selects the path cmd_pair would take for these flags.
-func NetplanKindForPair(f PairFlags) NetplanKind {
-	if f.Direct {
-		return NetplanDirect
-	}
-	if f.ExistingFabric {
-		return NetplanExisting
-	}
-	return NetplanSwitched
-}
-
 // PlanSwitchedNetplan renders the switched YAML for one node, byte-identical
 // to write_netplan's emitter (node N -> host octet 9+N, interface i ->
 // .100+i; mtu empty renders no mtu lines).
@@ -548,21 +510,6 @@ func PlanSwitchedNetplan(base string, node int, ifaces []string, mtu string) (st
 // default-route set.
 func PlanDirectNetplan(links []fabric.DirectLink, prior fabric.DirectPrior, takingSync bool, devices, defaults map[string]bool) (string, error) {
 	return fabric.RenderDirectNetplan(links, prior, takingSync, devices, defaults)
-}
-
-// MeshGuardSequence returns the canonical guard action sequence for a kind:
-// direct stages on every node before any apply, then applies, prepares and
-// commits; switched installs and applies the single file; existing issues no
-// netplan action.
-func MeshGuardSequence(kind NetplanKind) []string {
-	switch kind {
-	case NetplanDirect:
-		return []string{"stage", "apply", "prepare", "commit"}
-	case NetplanSwitched:
-		return []string{"install", "apply"}
-	default:
-		return nil
-	}
 }
 
 // NodesFromRoster parses a validated roster into node entries.
@@ -1022,18 +969,14 @@ func pair(r runner, args []string, stdout, stderr io.Writer) int {
 		}
 		return 1
 	}
+	var parsed fabric.ParsedIfaces
 	if !flags.Direct {
-		outBytes, _, code, err := r.localRun("ibdev2netdev", nil, nil, nil)
-		if err != nil || code != 0 {
-			return requireFail(stderr, "ibdev2netdev missing; run 'install-deps' on the DGX Spark.")
-		}
-		if _, _, err := DetectIdev2Netdev(outBytes, true); err != nil {
+		parsed, err = detectRoCEInterfaces()
+		if err != nil {
 			return requireFail(stderr, err.Error())
 		}
 	}
-	_ = NetplanKindForPair(flags)
-	_ = MeshGuardSequence(NetplanKindForPair(flags))
-	return pairOrchestrate(r, flags, tr, stdout, stderr)
+	return pairOrchestrate(r, flags, tr, parsed, stdout, stderr)
 }
 
 // Self implements cmd_self: parse, expand, node/roster gates, root,
@@ -1096,29 +1039,16 @@ func self(r runner, args []string, stdout, stderr io.Writer) int {
 		}
 		return 1
 	}
-	outBytes, _, code, err := r.localRun("ibdev2netdev", nil, nil, nil)
-	if err != nil || code != 0 {
-		return requireFail(stderr, "ibdev2netdev missing; run 'install-deps' on the DGX Spark.")
-	}
-	ifaces, devs, err := DetectIdev2Netdev(outBytes, true)
+	parsed, err := detectRoCEInterfaces()
 	if err != nil {
 		return requireFail(stderr, err.Error())
 	}
-	parsed := fabric.ParsedIfaces{Ifaces: ifaces, Devs: devs}
 	return selfOrchestrate(r, flags, node, parsed, tr, stdout, stderr)
 }
 
-// RollbackLocal implements self --rollback and the local half of pair
-// --rollback: a manual mesh-netplan/hosts removal with the published layout
-// cleared. It runs under the manual lock with no transaction, like the
-// oracle's manual_mutation rollback_local, so it never leaves a pending run
-// for recover to undo. Direct ownership removes the mesh guard netplan, the
-// hosts block, the ownership store, and the layout; the existing layout keeps
-// the owner's addresses with an explanatory line. Other layouts remove the
-// switched netplan via the reset helper or a direct sudo rm. The RoCE IPv4
-// restore runs first; direct steps stop on the first failure.
+// RollbackLocal implements self --rollback under the manual mutation lock.
+// It removes DGX-managed fabric configuration and returns the CLI exit status.
 func RollbackLocal(r runner, stdout, stderr io.Writer) int {
-	printer := &printer{w: stdout}
 	if !requireNotRoot() || r.isRoot() {
 		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
 	}
@@ -1127,6 +1057,12 @@ func RollbackLocal(r runner, stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer unlockInstallDeps(held)
+	return rollbackLocalLocked(r, stdout, stderr)
+}
+
+// rollbackLocalLocked leaves lock ownership with the calling command.
+func rollbackLocalLocked(r runner, stdout, stderr io.Writer) int {
+	printer := &printer{w: stdout}
 	if err := roceRestoreDirect(r, stdout, stderr); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -1141,19 +1077,11 @@ func RollbackLocal(r runner, stdout, stderr io.Writer) int {
 		return requireFail(stderr, "unable to verify direct fabric ownership on "+hostname)
 	}
 	if ownership == "direct" {
-		// Inverse of apply: hosts block and ownership store first, the
-		// netplan apply last so removal never races the live config.
-		if err := removeHostsBlockDirect(r); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		if err := clearOwnershipStore(r); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
 		if err := meshNetplanRemoveDirect(r); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
+			return requireFail(stderr, err.Error())
+		}
+		if err := removeHostsBlockDirect(r); err != nil {
+			return requireFail(stderr, err.Error())
 		}
 		if err := PublishPairState(os.Getenv("HOME"), [][2]string{{"fabric_layout", ""}}); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
@@ -1168,7 +1096,7 @@ func RollbackLocal(r runner, stdout, stderr io.Writer) int {
 		printer.Printf("Existing fabric addresses and MTU are managed outside spark-pair-setup.\n")
 	} else {
 		// Switched layout: reset helper when executable, else direct removal.
-		helper := "/usr/local/sbin/spark-net-reset"
+		helper := "/usr/local/sbin/dgx-net-reset"
 		if isExecutablePath(r, helper) {
 			if _, _, code, err := r.localRun("sudo", []string{"-n", helper}, nil, nil); err == nil && code == 0 {
 				printer.Printf("Reset network config via %s (no password needed).\n", helper)
@@ -1185,10 +1113,8 @@ func RollbackLocal(r runner, stdout, stderr io.Writer) int {
 				}
 				failed = true
 			}
-			if _, serr, code, err := r.localRun("sudo", []string{"netplan", "apply"}, nil, nil); err != nil || code != 0 {
-				if serr != "" {
-					_, _ = fmt.Fprint(stderr, serr)
-				}
+			if err := applyNetplan(r); err != nil {
+				_, _ = fmt.Fprintln(stderr, err)
 				failed = true
 			}
 			if !failed {
@@ -1215,8 +1141,9 @@ func RollbackLocal(r runner, stdout, stderr io.Writer) int {
 // RollbackPair implements pair --rollback: local first for switched,
 // peers first for direct, mirroring rollback_pair. Direct comes from the
 // recorded layout or the flag. Each peer is rolled back via peer
-// self --rollback with a PTY for sudo prompting; failures are reported
-// per node and the command exits non-zero.
+// self --rollback with a PTY for sudo prompting. It retires the staged
+// executable once the remote exit is known and returns non-zero on failure.
+// The coordinator holds its mutation lock through local and peer cleanup.
 func RollbackPair(r runner, flags PairFlags, stdout, stderr io.Writer) int {
 	w := &printer{w: stdout}
 	if !requireNotRoot() || r.isRoot() {
@@ -1230,33 +1157,27 @@ func RollbackPair(r runner, flags PairFlags, stdout, stderr io.Writer) int {
 	isDirect := flags.Direct || fabric.DirectFabric(fabricLayout())
 	plan := PairRollbackPlan(flags.Positional, isDirect)
 	var failedNodes []string
+	cleanupFailed := false
 	if !plan.Direct {
-		if code := rollbackLocalDirect(r, stdout, stderr); code != 0 {
+		if code := rollbackLocalLocked(r, stdout, stderr); code != 0 {
 			failedNodes = append(failedNodes, "local")
 		}
 	}
 	for _, peer := range flags.Positional {
 		w.Printf("Rolling back peer (%s)...\n", peer)
-		// Stage the current binary on the peer for rollback; failure
-		// is per-peer and collected.
-		dgxPath, _, err := stagePeerBinary(peer)
-		if err != nil {
+		rollbackErr, cleanupErr := rollbackPairPeer(peer, stdout, stderr)
+		if rollbackErr != nil {
 			_, _ = fmt.Fprintf(stderr, "Warning: rollback failed on %s; run 'self --rollback' there manually.\n", peer)
 			failedNodes = append(failedNodes, peer)
-			continue
 		}
-		// Peer rollback is a manual mutation with no coordinator run:
-		// invoke the staged binary directly without env placeholders.
-		remote := shellJoinWords([]string{dgxPath, "self", "--rollback"})
-		code, runErr := sshPeerTTY(peer, true, remote, nil, stdout, stderr)
-		if runErr != nil || code != 0 {
-			_, _ = fmt.Fprintf(stderr, "Warning: rollback failed on %s; run 'self --rollback' there manually.\n", peer)
-			failedNodes = append(failedNodes, peer)
+		if cleanupErr != nil {
+			_, _ = fmt.Fprintf(stderr, "peer cleanup on %s: %v\n", peer, cleanupErr)
+			cleanupFailed = true
 		}
 	}
 	if plan.Direct {
 		if len(failedNodes) == 0 {
-			if code := rollbackLocalDirect(r, stdout, stderr); code != 0 {
+			if code := rollbackLocalLocked(r, stdout, stderr); code != 0 {
 				failedNodes = append(failedNodes, "local")
 			}
 		} else {
@@ -1268,28 +1189,33 @@ func RollbackPair(r runner, flags PairFlags, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintf(stderr, "Rollback incomplete on: %s. Run 'self --rollback' on each affected node.\n", strings.Join(failedNodes, " "))
 		return 1
 	}
+	if cleanupFailed {
+		return 1
+	}
 	return 0
 }
 
-func rollbackLocalDirect(r runner, stdout io.Writer, stderr io.Writer) int {
-	// Lightweight local rollback without arming a new transaction when
-	// RollbackPair already owns the pair transaction context; arm here
-	// for self --rollback parity and journal the netplan/hosts removal.
-	printer := &printer{w: stdout}
-	_ = printer
-	return RollbackLocal(r, stdout, stderr)
+func rollbackPairPeer(peer string, stdout, stderr io.Writer) (rollbackErr, cleanupErr error) {
+	dgxPath, err := stagePeerBinary(peer)
+	if err != nil {
+		return err, nil
+	}
+	// The manual path has no transaction or recovery record using this stage.
+	remote := shellJoinWords([]string{dgxPath, "self", "--rollback"})
+	code, err := sshPeerTTY(peer, true, remote, nil, stdout, stderr)
+	if err != nil {
+		// The peer may still be running the staged binary, including
+		// reexecuting it to remove the direct mesh configuration.
+		return err, fmt.Errorf("rollback completion is unknown; staged executable retained at %s", dgxPath)
+	}
+	if code != 0 {
+		rollbackErr = fmt.Errorf("rollback peer %s exited with status %d", peer, code)
+	}
+	return rollbackErr, removePeerStage(peer, dgxPath, stderr)
 }
 
-// meshNetplanRemoveDirect removes the direct-mesh netplan file and reapplies
-// netplan, without a transaction (manual rollback path).
 func meshNetplanRemoveDirect(r runner) error {
-	if _, serr, code, err := r.localRun("sudo", []string{"rm", "-f", directNetplan}, nil, nil); err != nil || code != 0 {
-		return fmt.Errorf("commands: rollback: remove %s (exit %d): %s", directNetplan, code, trimmedErr(serr))
-	}
-	if _, serr, code, err := r.localRun("sudo", []string{"netplan", "apply"}, nil, nil); err != nil || code != 0 {
-		return fmt.Errorf("commands: rollback: netplan apply (exit %d): %s", code, trimmedErr(serr))
-	}
-	return nil
+	return meshGuardCall(r, nil, "remove", "")
 }
 
 // removeHostsBlockDirect strips the managed hosts block without a
@@ -1308,17 +1234,6 @@ func removeHostsBlockDirect(r runner) error {
 		return err
 	}
 	return r.writeTarget(hostsPathFile, []byte(RenderHostsRemove(string(raw))), mode, true)
-}
-
-// clearOwnershipStore removes the root-owned mesh store so a fresh self can
-// proceed after a direct rollback. The mesh guard is not yet ported, so the
-// store is removed directly; Sync-file and timer cleanup stays with the
-// future guard work.
-func clearOwnershipStore(r runner) error {
-	if _, serr, code, err := r.localRun("sudo", []string{"rm", "-rf", "--", meshStoreDir}, nil, nil); err != nil || code != 0 {
-		return fmt.Errorf("commands: rollback: clear ownership %s (exit %d): %s", meshStoreDir, code, trimmedErr(serr))
-	}
-	return nil
 }
 
 // isExecutablePath reports whether path is an executable regular file.

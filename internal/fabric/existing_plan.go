@@ -13,6 +13,8 @@ import (
 	"strings"
 )
 
+var reExistingHCAName = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
+
 type ipNIC2 struct {
 	Ifname   string `json:"ifname"`
 	AddrInfo []struct {
@@ -22,21 +24,24 @@ type ipNIC2 struct {
 	} `json:"addr_info"`
 }
 
-// PlanExistingFabric validates the existing-fabric inventories for roster
-// in directory, writes the per-node hosts/aliases and NCCL data, and
-// returns the control interface name.
+// PlanExistingFabric validates the roster's inventories in directory, writes
+// per-node hosts, trust aliases, and NCCL CIDRs, and returns the control
+// interface name. Trust aliases and NCCL CIDRs follow each node's inventory
+// order. The plan fails if an active RoCE subnet has no peer.
 func PlanExistingFabric(directory, roster string) (string, error) {
 	type node struct {
-		name       string
-		rank       int
-		control    string
-		controlIP  netip.Addr
-		controlNet netip.Prefix
-		hcas       map[string]string
-		fabric     map[netip.Prefix]netip.Addr
+		name        string
+		rank        int
+		control     string
+		controlIP   netip.Addr
+		controlNet  netip.Prefix
+		hcas        map[string]string
+		fabric      map[netip.Prefix]netip.Addr
+		fabricOrder []netip.Prefix
 	}
 	var nodes []node
 	seenAddr := make(map[netip.Addr]bool)
+	subnetNodes := make(map[netip.Prefix]int)
 	var coordinator netip.Addr
 	var first node
 	for i, entry := range strings.Fields(roster) {
@@ -86,8 +91,15 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 		if !sc.Scan() {
 			return "", fmt.Errorf("fabric: existing plan: %s: missing hcas", name)
 		}
-		hcas := make(map[string]string)
 		hcaTokens := strings.Fields(sc.Text())
+		if len(hcaTokens) == 0 {
+			return "", fmt.Errorf("fabric: existing plan: %s: invalid RoCE inventory", name)
+		}
+		hcas := make(map[string]string, len(hcaTokens))
+		ifaceSeen := make(map[string]bool, len(hcaTokens))
+		orderedIfaces := make([]string, 0, len(hcaTokens))
+		// Malformed HCA entries and duplicate HCAs take precedence over interface and name errors.
+		var duplicateIface, invalidName bool
 		for _, tok := range hcaTokens {
 			hca, iface, ok := strings.Cut(tok, "=")
 			if !ok {
@@ -97,22 +109,16 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 				return "", fmt.Errorf("fabric: existing plan: %s: duplicate hca", name)
 			}
 			hcas[hca] = iface
-		}
-		ifaceSeen := make(map[string]bool)
-		for _, tok := range hcaTokens {
-			_, iface, _ := strings.Cut(tok, "=")
-			if ifaceSeen[iface] {
-				return "", fmt.Errorf("fabric: existing plan: %s: duplicate interface", name)
-			}
+			duplicateIface = duplicateIface || ifaceSeen[iface]
 			ifaceSeen[iface] = true
+			orderedIfaces = append(orderedIfaces, iface)
+			invalidName = invalidName || !reExistingHCAName.MatchString(hca) || !reIfaceName.MatchString(iface)
 		}
-		if len(hcas) == 0 {
-			return "", fmt.Errorf("fabric: existing plan: %s: invalid RoCE inventory", name)
+		if duplicateIface {
+			return "", fmt.Errorf("fabric: existing plan: %s: duplicate interface", name)
 		}
-		for hca, iface := range hcas {
-			if !regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`).MatchString(hca) || !reIfaceName.MatchString(iface) {
-				return "", fmt.Errorf("fabric: existing plan: %s: invalid name", name)
-			}
+		if invalidName {
+			return "", fmt.Errorf("fabric: existing plan: %s: invalid name", name)
 		}
 		var jsonBuf bytes.Buffer
 		for sc.Scan() {
@@ -161,7 +167,8 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 			}
 		}
 		fabricMap := make(map[netip.Prefix]netip.Addr)
-		for _, iface := range hcas {
+		fabricOrder := make([]netip.Prefix, 0, len(orderedIfaces))
+		for _, iface := range orderedIfaces {
 			addrs := interfaces[iface]
 			if len(addrs) != 1 {
 				return "", fmt.Errorf("fabric: existing plan: %s: ambiguous fabric", name)
@@ -174,6 +181,8 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 				return "", fmt.Errorf("fabric: existing plan: %s: overlapping fabric", name)
 			}
 			fabricMap[p] = addrs[0].addr
+			fabricOrder = append(fabricOrder, p)
+			subnetNodes[p]++
 		}
 		for _, addr := range append([]netip.Addr{mgmt}, func() []netip.Addr {
 			var v []netip.Addr
@@ -187,7 +196,10 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 			}
 			seenAddr[addr] = true
 		}
-		nd := node{name: name, rank: rank, control: controlIface, controlIP: mgmt, controlNet: controlPref, hcas: hcas, fabric: fabricMap}
+		nd := node{
+			name: name, rank: rank, control: controlIface, controlIP: mgmt, controlNet: controlPref,
+			hcas: hcas, fabric: fabricMap, fabricOrder: fabricOrder,
+		}
 		nodes = append(nodes, nd)
 		if i == 0 {
 			first = nd
@@ -224,6 +236,16 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 	}
 	var ncclLines []string
 	for _, nd := range nodes {
+		aliases := []string{nd.name + "-mgmt", nd.controlIP.String()}
+		cidrs := make([]string, 0, len(nd.fabricOrder))
+		for _, subnet := range nd.fabricOrder {
+			if subnetNodes[subnet] < 2 {
+				return "", fmt.Errorf("fabric: existing plan: %s: an active RoCE subnet has no cluster peer: %s", nd.name, subnet)
+			}
+			ip := nd.fabric[subnet]
+			aliases = append(aliases, ip.String())
+			cidrs = append(cidrs, netip.PrefixFrom(ip, subnet.Bits()).String())
+		}
 		var hosts []string
 		hosts = append(hosts, "# spark-pair-begin")
 		for _, peer := range nodes {
@@ -244,16 +266,6 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 		hosts = append(hosts, "# spark-pair-end")
 		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("existing-hosts-%d", nd.rank)), []byte(strings.Join(hosts, "\n")+"\n"), 0o600); err != nil {
 			return "", err
-		}
-		var aliases []string
-		aliases = append(aliases, nd.name+"-mgmt", nd.controlIP.String())
-		var fabricIPs []netip.Addr
-		for _, ip := range nd.fabric {
-			fabricIPs = append(fabricIPs, ip)
-		}
-		sort.Slice(fabricIPs, func(a, b int) bool { return fabricIPs[a].Compare(fabricIPs[b]) < 0 })
-		for _, ip := range fabricIPs {
-			aliases = append(aliases, ip.String())
 		}
 		maxLanes := 0
 		for _, peer := range nodes {
@@ -276,11 +288,6 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 		if err := os.WriteFile(filepath.Join(directory, fmt.Sprintf("existing-aliases-%d", nd.rank)), []byte(strings.Join(aliases, ",")+"\n"), 0o600); err != nil {
 			return "", err
 		}
-		var cidrs []string
-		for sn, ip := range nd.fabric {
-			cidrs = append(cidrs, fmt.Sprintf("%s/%d", ip.String(), sn.Bits()))
-		}
-		sort.Strings(cidrs)
 		ncclLines = append(ncclLines, strings.Join(cidrs, " "))
 	}
 	if err := os.WriteFile(filepath.Join(directory, "nccl-cidrs"), []byte(strings.Join(ncclLines, "\n")+"\n"), 0o600); err != nil {

@@ -88,12 +88,12 @@ func tuneSysctl(r runner, stdout, stderr io.Writer) int {
 		}
 		values = append(values, tune.LiveValue{Key: lk.Key, Value: value})
 	}
-	liveInverse, err := tune.LiveSysctlInverse(values)
+	liveArgs, err := tune.LiveSysctlArgs(values)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	if err := tr.Journal(liveInverse); err != nil {
+	if err := tr.Journal("restore_sysctls", liveArgs...); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
@@ -159,7 +159,7 @@ func tuneSysctl(r runner, stdout, stderr io.Writer) int {
 //   - tune-fstab (tune.FstabPlan): read the existing fstab bytes plus live
 //     root mount options (elevated findmnt), build the plan, and handle
 //     NoOp (already-tuned prints, no writes) and the conditional
-//     fstab.spark-bak snapshot (existing backup only when rewriting),
+//     first-tune fstab baseline (when rewriting),
 //     staged findmnt --verify before publishing, then `mount -o
 //     remount,... /` with the journaled remount inverse first.
 //   - roce-ipv4-only (tune.RoCEPlan): rows come from the fabric plan (the

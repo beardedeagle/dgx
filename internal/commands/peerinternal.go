@@ -61,7 +61,12 @@ var ifaceScan = netlink.ScanSys
 // sshRun executes one ssh invocation with args (and BaseArgs head) through
 // the SDK. Tests replace it with a canned hostname answer.
 var sshRun = func(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
-	return sshkit.Run(args, stdin, stdout, stderr)
+	finish := traceExternal("ssh")
+	code, err := sshkit.Run(args, stdin, stdout, stderr)
+	if finish != nil {
+		finish(code)
+	}
+	return code, err
 }
 
 // coordinatorInHosts mirrors cmd_prepare_peer's awk existence test: some
@@ -83,8 +88,8 @@ func coordinatorInHosts(hosts, address, name string) bool {
 
 // resolvePeerCoordinator selects RUN_COORDINATOR for prepare-peer: the
 // first SSH_CONNECTION field wins unless it is empty, the alias is a -mgmt
-// name equal to the coordinator argument, or the alias is not recorded
-// against that address in hosts; otherwise the coordinator argument wins.
+// name equal to the coordinator argument, or the address is already
+// recorded as the fabric alias in hosts.
 func resolvePeerCoordinator(coordinatorArg, alias, sshConnection, hosts string) string {
 	cp := ""
 	if f := strings.Fields(sshConnection); len(f) > 0 {
@@ -96,7 +101,7 @@ func resolvePeerCoordinator(coordinatorArg, alias, sshConnection, hosts string) 
 	if strings.HasSuffix(alias, "-mgmt") && alias == coordinatorArg {
 		return coordinatorArg
 	}
-	if !coordinatorInHosts(hosts, cp, alias) {
+	if coordinatorInHosts(hosts, cp, alias) {
 		return coordinatorArg
 	}
 	return cp
@@ -188,16 +193,9 @@ func prepareCommit(stdout, stderr io.Writer) int {
 	if tr.Decision != tx.DecisionPending {
 		return 1
 	}
-	if _, err := os.Stat(filepath.Join(tr.RunDir, "mesh-netplan")); err == nil {
-		live, err := os.ReadFile(directNetplan)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, "mesh prepare: missing direct netplan")
-			return 1
-		}
-		if _, err := fabric.ParseDirectPrior(live); err != nil {
-			_, _ = fmt.Fprintln(stderr, "mesh prepare: direct netplan is not owned")
-			return 1
-		}
+	if err := meshGuardPhase(realRunner{}, tr, "prepare"); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
 	}
 	if err := atomic.Publish(filepath.Join(tr.RunDir, "prepared"), []byte(tr.RunID+"\n"), ""); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -227,12 +225,18 @@ func commitLocal(stdout, stderr io.Writer) int {
 		return 1
 	}
 	defer tr.Release()
-	if _, err := os.Stat(tr.RunDir); err != nil && tr.Decision != tx.DecisionAccepted {
-		return 1
-	}
-	if err := tr.Accept(); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
-		return 1
+	if !tr.Finalized {
+		if err := tr.Accept(); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
+		}
+		if err := meshGuardPhase(realRunner{}, tr, "commit"); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if MtuSweepCommit(tr, stderr) != 0 {
+			return 1
+		}
 	}
 	if err := tr.CleanupAccepted(); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -444,7 +448,6 @@ var (
 	reExistingAlias = regexp.MustCompile(`^([a-zA-Z0-9][a-zA-Z0-9.-]*-mgmt)(\ [a-zA-Z0-9][a-zA-Z0-9.-]*-mgmt)*$`)
 	reHostsIPv4     = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$`)
 	reHostsName     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9.-]*-(mgmt|cx[0-9]+)$`)
-	reFabricIPv4    = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$`)
 )
 
 // existingHostsConflict mirrors register_existing_local's awk: planned
@@ -570,7 +573,10 @@ func registerExisting(r runner, args []string, hostsFn func() string, stdout, st
 	w := &printer{w: stdout}
 	w.Printf("Detected %d Up interface(s): %s\n", len(parsed.Ifaces), strings.Join(parsed.Ifaces, " "))
 	home := os.Getenv("HOME")
-	if err := ensureSharedKey(r, home, stdout); err != nil {
+	if _, err := snapshotDirAware(r, tr, filepath.Join(home, ".ssh"), false); err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	if err := ensureSharedKey(r, tr, home, stdout); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
@@ -615,11 +621,9 @@ func registerExisting(r runner, args []string, hostsFn func() string, stdout, st
 	return 0
 }
 
-// ensureSharedKey mirrors ensure_shared_key's key generation subset: the
-// ssh dir is 0700, the ed25519 key is generated when missing, and the
-// public line validates with ValidatePublicKeyLine. The oracle's
-// authorized_keys grant and config scoping are not replicated here.
-func ensureSharedKey(r runner, home string, stdout io.Writer) error {
+// ensureSharedKey journals both key paths before generation so a failed pair
+// can restore or remove its key material.
+func ensureSharedKey(r runner, tr *tx.Tx, home string, stdout io.Writer) error {
 	sshDir := filepath.Join(home, ".ssh")
 	priv, pub := SharedKeyPaths(home)
 	if err := os.MkdirAll(sshDir, 0o700); err != nil {
@@ -629,6 +633,11 @@ func ensureSharedKey(r runner, home string, stdout io.Writer) error {
 		return fmt.Errorf("commands: chmod %s: %w", sshDir, err)
 	}
 	if !r.fileExists(priv) {
+		for _, path := range []string{priv, pub} {
+			if _, err := snapshotAndJournal(r, tr, path, false); err != nil {
+				return err
+			}
+		}
 		if stdout != nil {
 			_, _ = fmt.Fprintf(stdout, "Generating shared SSH key...\n")
 		}
@@ -890,7 +899,7 @@ func dockerGroup(r runner, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	if err := tr.Journal("remove_docker_membership " + serveQuote(user)); err != nil {
+	if err := tr.Journal("remove_docker_membership", user); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
@@ -1169,21 +1178,21 @@ func writeFabricEnv(r runner, tr *tx.Tx, parsed fabric.ParsedIfaces, node, hosts
 		"export SPARK_NODE_NAME=\"" + nodeName + "\"",
 		"export SPARK_NODE_INDEX=" + node,
 	}
+	var devices []networkDevice
+	if management {
+		devices, err = networkDevices(r, false)
+		if err != nil {
+			return fmt.Errorf("commands: fabric-env: %w", err)
+		}
+	}
 	for i, iface := range ifaces {
 		var fabricIP string
 		if management {
-			out, _, code, err := r.localRun("ip", []string{"-o", "-4", "addr", "show", "dev", iface, "scope", "global"}, nil, nil)
-			if err != nil || code != 0 {
-				return fmt.Errorf("commands: fabric-env: ip addr for %s failed", iface)
+			cidr, err := globalIPv4(devices, iface)
+			if err != nil {
+				return fmt.Errorf("commands: fabric-env: %w", err)
 			}
-			fields := strings.Fields(out)
-			if len(fields) < 4 {
-				return fmt.Errorf("commands: fabric-env: no address for %s", iface)
-			}
-			fabricIP = strings.Split(fields[3], "/")[0]
-			if !reFabricIPv4.MatchString(fabricIP) {
-				return fmt.Errorf("commands: fabric-env: invalid fabric address for %s", iface)
-			}
+			fabricIP = cidr.Addr().String()
 		} else {
 			fabricIP = fmt.Sprintf("%s.%d.%d", base, 100+i, 9+nodeNum)
 		}

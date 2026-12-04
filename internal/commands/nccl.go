@@ -22,9 +22,11 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math/big"
@@ -38,6 +40,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/beardedeagle/dgx/internal/atomic"
 	"github.com/beardedeagle/dgx/internal/fabric"
 	"github.com/beardedeagle/dgx/internal/nccl"
 	"github.com/beardedeagle/dgx/internal/state"
@@ -959,10 +962,9 @@ func PlanSelectRoute(rankText string) (string, error) {
 	return nccl.SelectRoute(rankText)
 }
 
-// MPIBindings mirrors nccl_mpi_bindings: the subnet-or-interface and the
-// rank command prefix. A direct fabric reads the stored management
-// subnet and wraps ranks in the fabric.env-sourcing bash form; any other
-// layout uses the control interface and plain env.
+// MPIBindings returns the subnet or interface for the MPI control plane
+// and the default rank command. Direct trials install a Go rank command
+// after the participating peers have been prepared.
 //
 // Args: direct reports the direct fabric; managementSubnet is
 // management_subnet; controlIface is cluster_control_iface.
@@ -974,10 +976,7 @@ func MPIBindings(direct bool, managementSubnet, controlIface string) (string, []
 		if managementSubnet == "" {
 			return "", nil, fmt.Errorf("nccl: mpi bindings: missing management subnet")
 		}
-		// shellcheck disable=SC2016 -- wrapper text mirrors the oracle.
-		return managementSubnet, []string{"bash", "-ec",
-			`merge=$NCCL_IB_MERGE_NICS; source "$HOME/.spark-fabric.env"; export NCCL_IB_MERGE_NICS="$merge"; exec env "$@"`,
-			"spark-nccl"}, nil
+		return managementSubnet, []string{"env"}, nil
 	}
 	if controlIface == "" {
 		return "", nil, fmt.Errorf("nccl: mpi bindings: missing control interface")
@@ -1184,6 +1183,101 @@ func loadFabricEnvForNCCL(home string) {
 		}
 		_ = os.Setenv(key, value)
 	}
+}
+
+var ncclEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+
+func ncclRankEnvironment(raw string, inherited []string) (map[string]string, error) {
+	env := make(map[string]string, len(inherited))
+	for _, entry := range inherited {
+		if key, value, ok := strings.Cut(entry, "="); ok {
+			env[key] = value
+		}
+	}
+	merge := env["NCCL_IB_MERGE_NICS"]
+	for n, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if name, ok := strings.CutPrefix(line, "unset "); ok && ncclEnvName.MatchString(name) {
+			delete(env, name)
+			continue
+		}
+		assignment, exported := strings.CutPrefix(line, "export ")
+		name, text, defined := strings.Cut(assignment, "=")
+		value, ok := ncclRankValue(text)
+		if !exported || !defined || !ok || !ncclEnvName.MatchString(name) {
+			return nil, fmt.Errorf("invalid fabric environment assignment on line %d", n+1)
+		}
+		// The generated library setting prepends its path to the
+		// library search path inherited by this rank.
+		if name == "LD_LIBRARY_PATH" && strings.HasPrefix(text, "\"") {
+			value = strings.ReplaceAll(value, "${LD_LIBRARY_PATH:-}", env[name])
+		}
+		env[name] = value
+	}
+	env["NCCL_IB_MERGE_NICS"] = merge
+	return env, nil
+}
+
+func ncclRankValue(text string) (string, bool) {
+	var value, tail string
+	if len(text) > 0 && (text[0] == '"' || text[0] == '\'') {
+		var closed bool
+		value, tail, closed = strings.Cut(text[1:], text[:1])
+		if !closed {
+			return "", false
+		}
+	} else if at := strings.IndexAny(text, " \t"); at >= 0 {
+		value, tail = text[:at], text[at:]
+	} else {
+		value = text
+	}
+	tail = strings.TrimSpace(tail)
+	return value, !strings.ContainsAny(value, "\r\x00") && (tail == "" || strings.HasPrefix(tail, "#"))
+}
+
+// NCCLRank loads this node's generated fabric environment and replaces
+// the rank process with all_reduce_perf using the selected trial settings.
+func NCCLRank(args []string, stderr io.Writer) int {
+	if len(args) < 5 || args[0] != "-u" || args[1] != "NCCL_PROTO" || args[2] != "-u" || args[3] != "NCCL_ALGO" {
+		return requireFail(stderr, "invalid NCCL rank invocation")
+	}
+	raw, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".spark-fabric.env"))
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	env, err := ncclRankEnvironment(string(raw), os.Environ())
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	delete(env, "NCCL_PROTO")
+	delete(env, "NCCL_ALGO")
+	argv := args[4:]
+	for len(argv) > 0 && !filepath.IsAbs(argv[0]) {
+		name, value, ok := strings.Cut(argv[0], "=")
+		if !ok {
+			break
+		}
+		if !ncclEnvName.MatchString(name) || strings.ContainsRune(value, 0) {
+			return requireFail(stderr, "invalid NCCL trial environment")
+		}
+		env[name] = value
+		argv = argv[1:]
+	}
+	if len(argv) == 0 || !filepath.IsAbs(argv[0]) || filepath.Clean(argv[0]) != argv[0] ||
+		filepath.Base(argv[0]) != "all_reduce_perf" {
+		return requireFail(stderr, "NCCL rank requires an all_reduce_perf path")
+	}
+	environment := make([]string, 0, len(env))
+	for name, value := range env {
+		environment = append(environment, name+"="+value)
+	}
+	if err := syscall.Exec(argv[0], argv, environment); err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	return 0
 }
 
 // TrialEnv renders the trial environment from the lib dir, inherited path,
@@ -1804,13 +1898,12 @@ func buildNCCL(r runner, args []string, stdout, stderr io.Writer) int {
 	w.Printf("Chained test-nccl plan ready.\n")
 	// Chain to test-nccl for this candidate when dispatch has armed; the
 	// current transaction is released so the chained call arms its own.
-	if held := tx.HeldTx(); held != nil && held.RunID == tr.RunID {
-		if err := held.Accept(); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		held.Release()
+	if CommitRun(tr, stderr) != 0 {
+		return 1
 	}
+	tr.Release()
+	peerStaged = make(map[string]string)
+	peerPrepared = make(map[string]bool)
 	return benchNCCL(r, "test-nccl", []string{"--candidate-build", staged}, stdout, stderr)
 }
 
@@ -1845,24 +1938,19 @@ func stageBuild(r runner, tr *tx.Tx, home, ncclRef, testsRef string, stdout, std
 	}
 	store := filepath.Join(home, ".local", "share", "spark-pair-nccl")
 	root := filepath.Join(store, "builds", tr.RunID)
-	if info, err := os.Lstat(root); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return "", fmt.Errorf("nccl: stage: unsafe staging path: %s", root)
-		}
+	if _, err := os.Lstat(root); !os.IsNotExist(err) {
+		return "", fmt.Errorf("nccl: stage: unsafe or occupied staging path: %s", root)
 	}
-	// Journal the discard before touching the stage so a crash before
-	// the write still rolls back the previous stage bytes.
-	if err := tr.Journal("rm -rf -- " + filepath.Join(home, ".local/share/spark-pair-nccl/builds", tr.RunID)); err != nil {
+	if err := tr.Journal("nccl_discard_stage", tr.RunID); err != nil {
 		return "", fmt.Errorf("nccl: stage: journal: %w", err)
 	}
 	if err := os.MkdirAll(filepath.Join(store, "builds"), 0o700); err != nil {
 		return "", fmt.Errorf("nccl: stage: mkdir builds: %w", err)
 	}
-	_ = os.RemoveAll(root)
 	if err := os.Mkdir(root, 0o700); err != nil {
 		return "", fmt.Errorf("nccl: stage: mkdir %s: %w", root, err)
 	}
-	if err := os.WriteFile(filepath.Join(root, ".spark-owner"), []byte("dgx-nccl-v1 "+tr.RunID+"\n"), 0o600); err != nil {
+	if err := atomic.Publish(filepath.Join(root, ".spark-owner"), []byte(nccl.BuildOwnerPrefix+tr.RunID+"\n"), ""); err != nil {
 		return "", fmt.Errorf("nccl: stage: owner: %w", err)
 	}
 	ncclSource, testsSource, _, err := SelectBuildPaths(tr.RunID, home)
@@ -1898,37 +1986,46 @@ func stageBuild(r runner, tr *tx.Tx, home, ncclRef, testsRef string, stdout, std
 	if err != nil {
 		return "", err
 	}
-	_ = digest
 	ledger, lerr := ledgerFromPath(statePath())
 	if lerr != nil {
 		return "", lerr
 	}
-	activeID, _ := ReadActiveBuildID(ledger)
+	activeID, err := ReadActiveBuildID(ledger)
+	if err != nil {
+		return "", err
+	}
 	// Reuse an identical existing build when identity matches.
-	identity, _ := buildIdentity(ledger, tr.RunID)
-	for _, existing := range []string{activeID} {
-		if existing == "" || existing == "legacy" {
+	identity, err := buildIdentity(home, tr.RunID)
+	if err != nil {
+		return "", err
+	}
+	staged := tr.RunID
+	candidate, _ := ledger.Get("nccl_candidate_build")
+	for _, existing := range []string{activeID, candidate} {
+		if !ncclBuildIDPattern.MatchString(existing) {
 			continue
 		}
-		existingID := existing
-		if stored, _ := ledger.Get("nccl_candidate_build"); stored != "" {
-			existingID = stored
+		prior, err := buildIdentity(home, existing)
+		if err != nil || prior != identity {
+			continue
 		}
-		if ei, eerr := buildIdentity(ledger, existingID); eerr == nil && identity != "" && ei == identity {
-			_ = os.RemoveAll(root)
-			return existingID, nil
+		if _, err := verifyNCCLArtifacts(r, home, existing, ledger, true); err != nil {
+			continue
 		}
+		if err := ncclDiscardStage(tr.RunID); err != nil {
+			return "", err
+		}
+		staged = existing
+		w.Printf("Reusing identical verified NCCL build %s\n", existing)
+		break
 	}
-	if cand, _ := ledger.Get("nccl_candidate_build"); cand != "" {
-		if ci, eerr := buildIdentity(ledger, cand); eerr == nil && identity != "" && ci == identity {
-			_ = os.RemoveAll(root)
-			return cand, nil
-		}
-	}
-	updates := CandidateStateUpdates(activeID, tr.RunID, digest, ncclRef, testsRef)
+	updates := CandidateStateUpdates(activeID, staged, digest, ncclRef, testsRef)
 	// Peers must verify the staged build before the candidate is
 	// published locally; a peer failure leaves the previous selection.
-	if err := stageToPeers(r, tr, home, tr.RunID, updates, stdout, stderr); err != nil {
+	if err := stageToPeers(r, tr, home, staged, updates, stdout, stderr); err != nil {
+		return "", err
+	}
+	if _, err := snapshotDirAware(r, tr, statePath(), false); err != nil {
 		return "", err
 	}
 	for _, u := range updates {
@@ -1939,7 +2036,7 @@ func stageBuild(r runner, tr *tx.Tx, home, ncclRef, testsRef string, stdout, std
 	if err := ledger.Publish(""); err != nil {
 		return "", fmt.Errorf("nccl: stage: publish state: %w", err)
 	}
-	return tr.RunID, nil
+	return staged, nil
 }
 
 // sealBuild writes the build manifest and returns the fingerprint.
@@ -1950,7 +2047,7 @@ func stageBuild(r runner, tr *tx.Tx, home, ncclRef, testsRef string, stdout, std
 //
 // Returns: the fingerprint, or an error.
 func sealBuild(r runner, id, root, ncclSource, testsSource, ncclRef, testsRef string) (string, error) {
-	libPath := filepath.Join(ncclSource, "build", "lib", "libnccl.so.2")
+	libPath := filepath.Join(ncclSource, "build", "lib", "libnccl.so")
 	if _, err := os.Stat(libPath); err != nil {
 		return "", fmt.Errorf("nccl: seal: missing library %s: %w", libPath, err)
 	}
@@ -1998,27 +2095,25 @@ func sealBuild(r runner, id, root, ncclSource, testsSource, ncclRef, testsRef st
 	if err != nil {
 		return "", fmt.Errorf("nccl: seal: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(root, ".spark-manifest"), raw, 0o644); err != nil {
+	if err := atomic.Publish(filepath.Join(root, ".spark-manifest"), raw, ""); err != nil {
 		return "", fmt.Errorf("nccl: seal: manifest: %w", err)
 	}
 	// Verify the newly sealed build before publishing.
-	manifestBytes, _ := os.ReadFile(filepath.Join(root, ".spark-manifest"))
-	ledger, _ := ledgerFromPath(statePath())
-	in, _ := BuildVerifyInput(id, ledger, os.Getenv("HOME"), "", manifestBytes)
-	in.ExpectedDigest = ""
-	in.ManifestBytes = manifestBytes
-	if _, verr := nccl.VerifyBuild(in); verr != nil {
+	ledger, err := ledgerFromPath(statePath())
+	if err != nil {
+		return "", err
+	}
+	if _, verr := verifyNCCLArtifacts(r, os.Getenv("HOME"), id, ledger, true); verr != nil {
 		return "", fmt.Errorf("nccl: seal: verify: %w", verr)
 	}
 	return fingerprint, nil
 }
 
 // buildIdentity renders the reuse identity for one build.
-func buildIdentity(ledger *state.Ledger, id string) (string, error) {
+func buildIdentity(home, id string) (string, error) {
 	if id == "" || id == "legacy" {
 		return "", fmt.Errorf("nccl: identity: legacy")
 	}
-	home := os.Getenv("HOME")
 	_, _, root, err := SelectBuildPaths(id, home)
 	if err != nil {
 		return "", err
@@ -2049,7 +2144,10 @@ func treeDigest(root string) (string, error) {
 		}
 		var kind string
 		if info.Mode()&os.ModeSymlink != 0 {
-			target, _ := os.Readlink(path)
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
 			kind = "link:" + target
 		} else if info.Mode().IsRegular() {
 			kind = "file:" + strconv.FormatInt(info.Size(), 10)
@@ -2070,6 +2168,58 @@ func treeDigest(root string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func verifyNCCLArtifacts(r runner, home, id string, ledger *state.Ledger, inventory bool) (nccl.VerifyResult, error) {
+	_, _, root, err := SelectBuildPaths(id, home)
+	if err != nil {
+		return nccl.VerifyResult{}, err
+	}
+	var raw []byte
+	if root != "" {
+		path := filepath.Join(root, ".spark-manifest")
+		info, err := os.Lstat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			return nccl.VerifyResult{}, fmt.Errorf("missing or unsafe NCCL build manifest for %s", id)
+		}
+		raw, err = os.ReadFile(path)
+		if err != nil {
+			return nccl.VerifyResult{}, err
+		}
+	}
+	in, err := BuildVerifyInput(id, ledger, home, "", raw)
+	if err != nil {
+		return nccl.VerifyResult{}, err
+	}
+	in.ProbeLoader = func(binary, libDir string) (string, error) {
+		path := libDir
+		if inherited := os.Getenv("LD_LIBRARY_PATH"); inherited != "" {
+			path += ":" + inherited
+		}
+		out, stderr, code, err := r.localRun("ldd", []string{binary}, map[string]string{"LC_ALL": "C", "LD_LIBRARY_PATH": path}, nil)
+		if err != nil || code != 0 {
+			return "", fmt.Errorf("NCCL loader check for %s (exit %d): %s %v", binary, code, trimmedErr(stderr), err)
+		}
+		return out, nil
+	}
+	result, err := nccl.VerifyBuild(in)
+	if err != nil {
+		return nccl.VerifyResult{}, err
+	}
+	if inventory && root != "" {
+		manifest, err := nccl.ParseManifest(raw)
+		if err != nil {
+			return nccl.VerifyResult{}, err
+		}
+		actual, err := treeDigest(root)
+		if err != nil {
+			return nccl.VerifyResult{}, err
+		}
+		if actual != manifest.Tree {
+			return nccl.VerifyResult{}, fmt.Errorf("NCCL build inventory changed: %s", root)
+		}
+	}
+	return result, nil
+}
+
 // stageToPeers replicates the staged build and candidate state to peers.
 // It shards through the runner seam so unit tests can assert the argv.
 //
@@ -2086,11 +2236,22 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 	if len(peers) == 0 {
 		return nil
 	}
-	_, _, root, _ := SelectBuildPaths(id, home)
-	active, _ := ledgerFromPath(statePath())
-	activeID, _ := ReadActiveBuildID(active)
-	// Local digest for inventory comparison.
-	localDigest, _ := ncclInventoryDigest(id)
+	_, _, root, err := SelectBuildPaths(id, home)
+	if err != nil {
+		return err
+	}
+	active, err := ledgerFromPath(statePath())
+	if err != nil {
+		return err
+	}
+	activeID, err := ReadActiveBuildID(active)
+	if err != nil {
+		return err
+	}
+	local, err := verifyNCCLArtifacts(r, home, id, active, true)
+	if err != nil {
+		return err
+	}
 	for _, peer := range peers {
 		target := clusterTransferHost(peer, hosts, direct)
 		dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
@@ -2104,17 +2265,19 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 			if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, io.Discard, stderr, dgxPath, "_run-command", "provisional", "nccl_reserve_stage", id); rerr != nil || code != 0 {
 				return fmt.Errorf("nccl: reserve stage on %s (exit %d): %w", peer, code, rerr)
 			}
-			if err := copyBuildToPeer(target, root, stderr); err != nil {
+			if err := copyBuildToPeer(tr, target, dgxPath, root, stderr); err != nil {
 				return err
 			}
-			// Ensure MPI is present on the peer.
-			cmd := "command -v mpirun >/dev/null"
-			cmdCode, _ := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, io.Discard, stderr, dgxPath, "_run-command", "provisional", "bash", "-c", cmd)
-			if cmdCode != 0 {
-				install := "sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq libopenmpi-dev openmpi-bin"
-				if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, stdout, stderr, dgxPath, "_run-command", "provisional", "bash", "-c", install); rerr != nil || code != 0 {
-					return fmt.Errorf("nccl: provision MPI on %s (exit %d): %w", peer, code, rerr)
-				}
+		}
+		// Verify MPI for reused artifacts as well as freshly staged copies.
+		base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+		code, err := peerRunBinary(target, tr.RunID, base, nil, io.Discard, stderr, dgxPath, "_run-command", "provisional", "nccl_mpi", "check")
+		if err != nil || code != 0 && code != 1 {
+			return fmt.Errorf("nccl: check MPI on %s (exit %d): %v", peer, code, err)
+		}
+		if code == 1 {
+			if code, rerr := peerRunBinaryTTY(target, tr.RunID, base, nil, stdout, stderr, dgxPath, "_run-command", "provisional", "nccl_mpi", "install"); rerr != nil || code != 0 {
+				return fmt.Errorf("nccl: provision MPI on %s (exit %d): %v", peer, code, rerr)
 			}
 		}
 		// Inventory fingerprint must match the head.
@@ -2122,7 +2285,7 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 		if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, &invOut, stderr, dgxPath, "_run-command", "provisional", "nccl_artifact", "inventory", id); rerr != nil || code != 0 {
 			return fmt.Errorf("nccl: inventory on %s (exit %d): %w", peer, code, rerr)
 		}
-		if strings.TrimSpace(invOut.String()) != localDigest {
+		if strings.TrimSpace(invOut.String()) != local.Fingerprint {
 			_, _ = fmt.Fprintf(stderr, "NCCL build fingerprint mismatch on %s.\n", peer)
 			return fmt.Errorf("nccl: fingerprint mismatch on %s", peer)
 		}
@@ -2150,22 +2313,88 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 	return nil
 }
 
+func ncclPeerMPI(r runner, args []string, stdout, stderr io.Writer) int {
+	if len(args) != 1 {
+		return requireFail(stderr, "nccl_mpi requires check or install")
+	}
+	switch args[0] {
+	case "check":
+		if r.lookPath("mpirun") {
+			return 0
+		}
+		return 1
+	case "install":
+		for _, argv := range [][]string{
+			{"apt-get", "update", "-qq"},
+			{"DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "-qq", "libopenmpi-dev", "openmpi-bin"},
+		} {
+			out, detail, code, err := r.localRun("sudo", argv, nil, nil)
+			_, _ = fmt.Fprint(stdout, out)
+			_, _ = fmt.Fprint(stderr, detail)
+			if err != nil || code != 0 {
+				return requireFail(stderr, fmt.Sprintf("NCCL MPI setup (exit %d): %v", code, err))
+			}
+		}
+		return 0
+	default:
+		return requireFail(stderr, "nccl_mpi requires check or install")
+	}
+}
+
 // copyBuildToPeer copies one sealed build root to a peer via tar over the
 // peer SSH seam, excluding the stage owner record (already reserved).
-func copyBuildToPeer(target, root string, stderr io.Writer) error {
-	// Local tar to memory, then peer extract (bounded builds).
-	tarCmd := exec.Command("tar", "--exclude", ".spark-owner", "-cf", "-", "-C", root, ".")
-	var buf, serrBuf bytes.Buffer
-	tarCmd.Stdout = &buf
-	tarCmd.Stderr = &serrBuf
-	if err := tarCmd.Run(); err != nil {
-		_, _ = fmt.Fprintf(stderr, "nccl: tar build %s: %v: %s\n", root, err, serrBuf.String())
+func copyBuildToPeer(tr *tx.Tx, target, dgxPath, root string, stderr io.Writer) error {
+	file := exec.CommandContext(commandContext(), "tar", "--exclude=./.spark-owner", "-cf", "-", "-C", root, ".")
+	var archiveErrors bytes.Buffer
+	file.Stderr = &archiveErrors
+	stream, err := file.StdoutPipe()
+	if err != nil {
 		return err
 	}
-	extract := "mkdir -p -- " + serveQuote(root) + " && tar -xf - -C " + serveQuote(root)
-	code, err := sshPeer(target, extract, bytes.NewReader(buf.Bytes()), nil, stderr)
+	if err := file.Start(); err != nil {
+		_ = stream.Close()
+		return err
+	}
+	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	code, err := peerRunBinary(target, tr.RunID, base, stream, io.Discard, stderr, dgxPath,
+		"_run-command", "provisional", "nccl_receive_build", tr.RunID)
+	_ = stream.Close()
+	archiveErr := file.Wait()
 	if err != nil || code != 0 {
 		return fmt.Errorf("nccl: copy build to %s (exit %d): %v", target, code, err)
+	}
+	if archiveErr != nil {
+		return fmt.Errorf("nccl: archive build %s: %w: %s", root, archiveErr, trimmedErr(archiveErrors.String()))
+	}
+	return nil
+}
+
+func receiveNCCLBuild(ctx context.Context, tr *tx.Tx, id string, stdin io.Reader, stdout, stderr io.Writer) error {
+	if tr == nil || tr.Decision != tx.DecisionPending || id != tr.RunID {
+		return fmt.Errorf("NCCL archive requires the pending stage transaction")
+	}
+	_, _, root, err := SelectBuildPaths(id, os.Getenv("HOME"))
+	if err != nil {
+		return err
+	}
+	if resolved, err := filepath.EvalSymlinks(root); err != nil || resolved != root {
+		return fmt.Errorf("unsafe NCCL staging directory: %s", root)
+	}
+	marker := filepath.Join(root, ".spark-owner")
+	if !ownedRegular(marker) {
+		return fmt.Errorf("unsafe NCCL stage owner marker: %s", marker)
+	}
+	data, err := os.ReadFile(marker)
+	if err != nil {
+		return err
+	}
+	if string(data) != nccl.BuildOwnerPrefix+id+"\n" {
+		return fmt.Errorf("NCCL archive stage owner mismatch: %s", root)
+	}
+	cmd := exec.CommandContext(ctx, "tar", "--exclude=./.spark-owner", "-xf", "-", "-C", root)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdin, stdout, stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("extract NCCL build in %s: %w", root, err)
 	}
 	return nil
 }
@@ -2197,6 +2426,7 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 	if benchBuild != "" && !ncclBuildIDPattern.MatchString(benchBuild) {
 		return requireFail(stderr, "invalid staged NCCL build ID")
 	}
+	flags.CandidateBuild = benchBuild
 	layout := fabricLayout()
 	management := managementFabric(layout)
 	storedPrefix, _ := ledger.Get("nccl_route_prefix")
@@ -2262,7 +2492,21 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 	}
 	_ = name
 	// Seed phase at validation sweep.
-	activeID, _ := ReadActiveBuildID(ledger)
+	activeID, err := ReadActiveBuildID(ledger)
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	candidate, _ := ledger.Get("nccl_candidate_build")
+	if benchBuild != "" && benchBuild != activeID && benchBuild != candidate {
+		return requireFail(stderr, "build "+benchBuild+" is not the staged candidate")
+	}
+	verified, _ := ledger.Get("nccl_verified_build")
+	storedMerge, _ := ledger.Get("nccl_merge_nics")
+	hasBaseline := verified != "" || storedMerge != "" || activeID != "legacy"
+	seedID := activeID
+	if benchBuild != "" && !hasBaseline {
+		seedID = benchBuild
+	}
 	merge := "0"
 	if v, _ := ledger.Get("nccl_merge_nics"); v == "retained" {
 		merge = "1"
@@ -2285,30 +2529,14 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 			algo = "default"
 		}
 	}
-	hosts, iface, rankCmd := ncclHostsIface(r, route)
-	_ = hosts
-	_ = iface
-	_ = rankCmd
 	// Seed active.
 	seedCfg := flags
 	seedCfg.StartSize, seedCfg.EndSize, seedCfg.From, seedCfg.To = flags.SeedStartSize, flags.SeedEndSize, flags.SeedFrom, flags.SeedTo
-	seedOutcome, seedMedian, seedWinner := runBenchPhase(r, tr, ledger, home, flags, "seed", "active", activeID, activeID, merge, proto, algo, route, detailPath, stdout, stderr, seedCfg)
+	seedOutcome, _, _ := runBenchPhase(r, tr, ledger, home, flags, "seed", "active", activeID, seedID, merge, proto, algo, route, detailPath, stdout, stderr, seedCfg)
 	if seedOutcome == OutcomeFailed || seedOutcome == OutcomeKnownFailure {
-		hasBaseline := false
-		if _, herr := os.Stat(filepath.Join(logDir, fmt.Sprintf(".nccl-work-%s-hasbaseline", tr.RunID))); herr == nil {
-			hasBaseline = true
-		}
-		// Approximate has-baseline from ledger.
-		if verified, _ := ledger.Get("nccl_verified_build"); verified != "" {
-			hasBaseline = true
-		}
 		if SeedAlternateNeeded(seedOutcome, hasBaseline) {
 			w.Printf("Initial configuration failed. Validating the other merge mode independently.\n")
-			altMerge := "0"
-			if merge == "0" {
-				altMerge = "1"
-			}
-			outcome, _, _ := runBenchPhase(r, tr, ledger, home, flags, "seed", "alternate", activeID, activeID, altMerge, proto, algo, route, detailPath, stdout, stderr, seedCfg)
+			outcome, _, _ := runBenchPhase(r, tr, ledger, home, flags, "seed", "alternate", activeID, seedID, merge, proto, algo, route, detailPath, stdout, stderr, seedCfg)
 			if outcome == OutcomePassed {
 				// Known-failure promoted to passed: succeed.
 				return 0
@@ -2321,8 +2549,16 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 		_, _ = fmt.Fprintln(stderr, "Validation failed. Inspect the captured MPI or correctness diagnostic.")
 		return 1
 	}
-	_ = seedMedian
-	_ = seedWinner
+	readIncumbent := func() {
+		activeID, _ = ReadActiveBuildID(ledger)
+		proto, _ = ledger.Get("nccl_proto")
+		algo, _ = ledger.Get("nccl_algo")
+		merge = "0"
+		if verdict, _ := ledger.Get("nccl_merge_nics"); verdict == "retained" {
+			merge = "1"
+		}
+	}
+	readIncumbent()
 	// Compare staged build for test-nccl.
 	if benchBuild != "" && benchBuild != activeID {
 		cfg := flags
@@ -2335,7 +2571,10 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 		if strings.Contains(outcome, "failed") {
 			return 1
 		}
-		_ = benchBuild
+		readIncumbent()
+		if activeID != benchBuild {
+			return 0
+		}
 	}
 	// Candidate sweep.
 	if command == "test-nccl" {
@@ -2420,206 +2659,266 @@ func cleanNCCL(r runner, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	candidateID, _ := ledger.Get("nccl_candidate_build")
-	// Local validation mirroring nccl_clean_local: selections, candidate
-	// shape, active verify, legacy preservation, and terminal logs.
-	if candidateID != "" && !ncclBuildIDPattern.MatchString(candidateID) {
-		return 1
-	}
-	if activeID != "legacy" && activeID != "" {
-		if _, serr := BuildVerifyInput(activeID, ledger, home, "", nil); serr != nil && activeID != "legacy" {
-			// Verify needs built artifacts; missing artifacts fail closed only
-			// when a digest is recorded. For unit tests with no artifacts, skip.
-			if digest, _ := ledger.Get("nccl_active_digest"); digest != "" {
-				// Try manifest-based verify only when a manifest exists.
-				if root := filepath.Join(home, ".local/share/spark-pair-nccl/builds", activeID); root != "" {
-					if _, statErr := os.Stat(filepath.Join(root, ".spark-manifest")); statErr == nil {
-						if _, verr := nccl.VerifyBuild(nccl.VerifyInput{BuildID: activeID, NCCLSource: filepath.Join(root, "nccl"), NCCLTestsSource: filepath.Join(root, "nccl-tests")}); verr != nil {
-							return 1
-						}
-					}
-				}
-			}
-		}
-	}
-	if activeID == "legacy" && candidateID != "" {
-		verified, _ := ledger.Get("nccl_verified_build")
-		mergeNics, _ := ledger.Get("nccl_merge_nics")
-		verifyOK := false
-		if verified == "legacy" {
-			// Legacy artifacts verify when the build dir exists or no digest.
-			verifyOK = true
-			if _, statErr := os.Stat(filepath.Join(home, "src/nccl")); statErr != nil {
-				verifyOK = true
-			}
-		}
-		// Use the storage state to decide verifyOK; for unit tests treat
-		// legacy as verified when no manifest check can fail.
-		if msg := LegacyPreservationGuard(activeID, candidateID, verified, mergeNics, verifyOK); msg != "" {
-			_, _ = fmt.Fprintln(stderr, msg)
-			return 1
-		}
-	}
 	logDir := tx.LogDirFor(home)
-	// Preview refuses when an NCCL experiment is running or a transaction is active.
-	if flags.DryRun {
-		if info, err := os.Lstat(filepath.Join(logDir, "nccl-work.lock")); err == nil {
-			if info.Mode()&os.ModeSymlink != 0 {
-				return 1
-			}
-			f, err := os.OpenFile(filepath.Join(logDir, "nccl-work.lock"), os.O_RDONLY, 0)
-			if err == nil {
-				if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-					_ = f.Close()
-					_, _ = fmt.Fprintln(stderr, "An NCCL experiment is running.")
-					return 1
-				}
-				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-				_ = f.Close()
-			}
-		}
-		if info, err := os.Lstat(filepath.Join(logDir, "mutation.lock")); err == nil && info.Mode()&os.ModeSymlink == 0 {
-			f, err := os.OpenFile(filepath.Join(logDir, "mutation.lock"), os.O_RDONLY, 0)
-			if err == nil {
-				if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH|syscall.LOCK_NB); err != nil {
-					_ = f.Close()
-					_, _ = fmt.Fprintln(stderr, "Another mutating invocation is running.")
-					return 1
-				}
-				_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
-				_ = f.Close()
-			}
-		}
-		if _, err := os.Stat(filepath.Join(logDir, "active")); err == nil {
-			_, _ = fmt.Fprintln(stderr, "A transaction is active or awaiting recovery.")
-			return 1
-		}
+	hosts := hostsFile()
+	hostname, err := os.Hostname()
+	if err != nil {
+		return requireFail(stderr, err.Error())
 	}
-	// Ensure work lock exists for prune.
-	var workFile *os.File
-	if !flags.DryRun {
-		_ = os.MkdirAll(logDir, 0o700)
-		wf, werr := acquireNCCLWorkLock(logDir)
-		if werr != nil {
-			_, _ = fmt.Fprintln(stderr, werr.Error())
-			return 1
-		}
-		workFile = wf
-		defer releaseNCCLWorkLock(workFile)
-		// Prune arms the mutation transaction.
-		tr, aerr := tx.Arm(logDir, os.Getenv("SPARK_RUN_ID"))
-		if aerr != nil {
-			_, _ = fmt.Fprintln(stderr, aerr.Error())
-			return 1
-		}
-		defer func() {
-			// Leave the transaction held for the dispatch tail; tests release.
-			_ = tr
-		}()
+	direct := fabric.DirectFabric(fabricLayout())
+	var targets []string
+	for _, peer := range peerNames(hosts, hostname, direct) {
+		targets = append(targets, clusterTransferHost(peer, hosts, direct))
 	}
 	w := &printer{w: stdout}
-	action := "prune"
 	if flags.DryRun {
-		action = "preview"
 		w.Printf("Preview: active %s\n", activeID)
-	} else {
-		w.Printf("Pruning inactive NCCL builds (active %s)\n", activeID)
+		err := ncclCleanPreview(r, home, activeID, candidateID, stdout, stderr)
+		for i := 0; err == nil && i < len(targets); i++ {
+			w.Printf("Preview on %s\n", targets[i])
+			err = ncclPreviewPeer(targets[i], activeID, candidateID, stdout, stderr)
+		}
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return 1
+		}
+		return 0
 	}
-	// Prune builds and logs.
-	if err := ncclCleanLocal(r, home, logDir, activeID, candidateID, action, stdout, stderr); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
+
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	work, err := acquireNCCLWorkLock(logDir)
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	defer releaseNCCLWorkLock(work)
+	tr, err := tx.Arm(logDir, os.Getenv("SPARK_RUN_ID"))
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	for _, target := range targets {
+		if _, err := peerPrepareReal(r, tr, target, tr.RunID, base); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+	}
+	w.Printf("Pruning inactive NCCL builds (active %s)\n", activeID)
+	if err := ncclCleanLocal(r, tr, home, activeID, candidateID, stdout, stderr); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
-	if !flags.DryRun {
-		if held := tx.HeldTx(); held != nil {
-			_ = held.Accept()
-			// Finalize to accepted done like oracle transaction_cleanup.
-			_ = os.WriteFile(filepath.Join(held.LogDir, "decision-"+held.RunID), []byte(held.RunID+" accepted done\n"), 0o600)
-			_ = os.RemoveAll(filepath.Join(held.LogDir, "accepted-"+held.RunID))
-			held.Release()
+	for _, target := range targets {
+		w.Printf("Pruning on %s\n", target)
+		code, err := peerRunBinary(target, tr.RunID, base, nil, stdout, stderr, peerStaged[target],
+			"_run-command", "provisional", "nccl_clean_local", "prune", activeID, candidateID)
+		if err != nil || code != 0 {
+			_, _ = fmt.Fprintf(stderr, "NCCL cleanup on %s (exit %d): %v\n", target, code, err)
+			return 1
 		}
 	}
 	return 0
 }
 
-// ncclCleanLocal prunes inactive builds and terminal logs in one local pass.
-//
-// Args: r is the host seam; home is $HOME; logDir is the log directory;
-// activeID and candidateID are the stored selections; action is "prune"
-// or "preview"; stdout and stderr receive output.
-//
-// Returns: an error naming the refusal.
-func ncclCleanLocal(r runner, home, logDir, activeID, candidateID, action string, stdout, stderr io.Writer) error {
-	// Refuse when a non-terminal transaction exists.
-	if err := refuseNonTerminalRuns(logDir, ""); err != nil {
+func ncclPreviewPeer(target, activeID, candidateID string, stdout, stderr io.Writer) (previewErr error) {
+	exe, err := os.Executable()
+	if err != nil {
 		return err
 	}
-	logs, err := ncclCleanLogNames(home, logDir, "")
+	binary, err := os.ReadFile(exe)
+	if err != nil {
+		return err
+	}
+	peer := peerStageRemote{target: target}
+	uid, err := peer.uid()
+	if err != nil {
+		return err
+	}
+	rawDir, err := peer.run(nil, "mktemp", "-d", "/tmp/spark-nccl-preview.XXXXXXXX")
+	if err != nil {
+		return err
+	}
+	dir := strings.TrimSuffix(rawDir, "\n")
+	if !ncclPreviewDirectory.MatchString(dir) {
+		return fmt.Errorf("unsafe NCCL preview directory on %s: %q", target, dir)
+	}
+	info, err := peer.stat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.ownedDir(uid, 0o077) {
+		return fmt.Errorf("unsafe NCCL preview directory on %s: %q", target, dir)
+	}
+	staged := filepath.Join(dir, "dgx")
+	defer func() {
+		cleanup := peerStageRemote{target: target, recovery: true}
+		if _, err := cleanup.run(nil, "rm", "-f", "--", staged, staged+".tmp"); err != nil {
+			previewErr = errors.Join(previewErr, err)
+			return
+		}
+		previewErr = errors.Join(previewErr, cleanup.rmdir(dir))
+	}()
+	if err := peer.upload(staged, binary, uid); err != nil {
+		return err
+	}
+	remote := shellJoinWords([]string{staged, "_run-command", "preview", "nccl_clean_local", "preview", activeID, candidateID})
+	code, err := sshPeer(target, remote, nil, stdout, stderr)
+	if err != nil || code != 0 {
+		return fmt.Errorf("NCCL cleanup preview on %s (exit %d): %v", target, code, err)
+	}
+	return nil
+}
+
+var ncclPreviewDirectory = regexp.MustCompile(`^/tmp/spark-nccl-preview\.[a-zA-Z0-9]{8}$`)
+
+func ncclCleanPreview(r runner, home, activeID, candidateID string, stdout, stderr io.Writer) error {
+	logDir := tx.LogDirFor(home)
+	if info, err := os.Lstat(logDir); err == nil {
+		if !info.IsDir() {
+			return fmt.Errorf("unsafe NCCL log directory: %s", logDir)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	for _, lock := range []struct {
+		name, message string
+		mode          int
+	}{
+		{"nccl-work.lock", "an NCCL experiment is running", syscall.LOCK_EX},
+		{"mutation.lock", "another mutating invocation is running", syscall.LOCK_SH},
+	} {
+		path := filepath.Join(logDir, lock.name)
+		fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("open %s: %w", path, err)
+		}
+		file := os.NewFile(uintptr(fd), path)
+		defer func() { _ = file.Close() }()
+		info, err := file.Stat()
+		if err != nil || !info.Mode().IsRegular() {
+			return fmt.Errorf("unsafe NCCL lock: %s", path)
+		}
+		if err := syscall.Flock(fd, lock.mode|syscall.LOCK_NB); err != nil {
+			return fmt.Errorf("%s: %w", lock.message, err)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(logDir, "active")); !os.IsNotExist(err) {
+		if err != nil {
+			return err
+		}
+		return fmt.Errorf("a transaction is active or awaiting recovery")
+	}
+	return ncclCleanLocal(r, nil, home, activeID, candidateID, stdout, stderr)
+}
+
+func ncclCleanLocal(r runner, tr *tx.Tx, home, activeID, candidateID string, stdout, stderr io.Writer) error {
+	if tr != nil && (tr.Decision != tx.DecisionPending || tr.IsAborted()) {
+		return fmt.Errorf("NCCL prune requires a pending transaction")
+	}
+	logDir := tx.LogDirFor(home)
+	statePath := filepath.Join(home, ".spark-pair-state")
+	ledger, err := ledgerFromPath(statePath)
+	if err != nil {
+		return err
+	}
+	active, err := ReadActiveBuildID(ledger)
+	if err != nil {
+		return err
+	}
+	candidate, err := ledger.Get("nccl_candidate_build")
+	if err != nil {
+		return err
+	}
+	if active != activeID || candidate != candidateID {
+		return fmt.Errorf("NCCL selections differ across nodes; cleanup refused")
+	}
+	if candidate != "" && !ncclBuildIDPattern.MatchString(candidate) {
+		return fmt.Errorf("invalid staged NCCL build ID: %s", candidate)
+	}
+	if active != "legacy" || ExpectedDigestFor(active, ledger) != "" {
+		if _, err := verifyNCCLArtifacts(r, home, active, ledger, false); err != nil {
+			return err
+		}
+	}
+	if active == "legacy" && candidate != "" {
+		verified, _ := ledger.Get("nccl_verified_build")
+		merge, _ := ledger.Get("nccl_merge_nics")
+		_, verifyErr := verifyNCCLArtifacts(r, home, "legacy", ledger, false)
+		if message := LegacyPreservationGuard(active, candidate, verified, merge, verifyErr == nil); message != "" {
+			return errors.New(message)
+		}
+	}
+
+	current := ""
+	action := "preview"
+	if tr != nil {
+		current = tr.RunID
+		action = "prune"
+	}
+	if err := refuseNonTerminalRuns(logDir, current); err != nil {
+		return err
+	}
+	logs, err := ncclCleanLogNames(home, logDir, current)
 	if err != nil {
 		return err
 	}
 	root := filepath.Join(home, ".local/share/spark-pair-nccl/builds")
-	if info, err := os.Lstat(root); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("nccl: clean: unsafe builds root: %s", root)
+	if info, err := os.Lstat(root); err == nil {
+		if resolved, err := filepath.EvalSymlinks(root); err != nil || resolved != root || !info.IsDir() {
+			return fmt.Errorf("unsafe NCCL builds directory: %s", root)
+		}
+	} else if !os.IsNotExist(err) {
+		return err
 	}
-	removed := false
 	entries, err := os.ReadDir(root)
 	if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("nccl: clean: read builds: %w", err)
+		return err
 	}
+	removedCandidate := false
+	var builds []string
 	for _, e := range entries {
 		id := e.Name()
-		if !ncclBuildIDPattern.MatchString(id) || id == activeID {
+		if !ncclBuildIDPattern.MatchString(id) || id == active || !e.IsDir() {
 			continue
 		}
-		dir := filepath.Join(root, id)
-		info, err := os.Lstat(dir)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if _, err := verifyNCCLArtifacts(r, home, id, ledger, true); err != nil {
+			_, _ = fmt.Fprintf(stderr, "Keeping unrecognized or modified build %s: %v\n", filepath.Join(root, id), err)
 			continue
 		}
-		if _, err := os.Stat(filepath.Join(dir, ".spark-manifest")); err != nil {
-			_, _ = fmt.Fprintln(stderr, "Keeping unrecognized or modified build "+dir)
-			continue
-		}
-		w := &printer{w: stdout}
-		w.Printf("%s build %s\n", action, dir)
-		if action == "prune" {
-			if err := ncclCleanMove("quarantine", "build/"+id, home, logDir, tx.HeldTx()); err != nil {
-				return err
-			}
-		}
-		if id == candidateID {
-			removed = true
-		}
+		builds = append(builds, id)
+		removedCandidate = removedCandidate || id == candidate
 	}
-	if candidateID != "" && candidateID != activeID && !removed {
-		// Keep the candidate state when its directory is missing or modified.
-		// Only a true prune of the candidate clears it.
-		if action == "prune" {
-			if _, err := os.Stat(filepath.Join(root, candidateID)); os.IsNotExist(err) {
-				// Candidate directory already absent: keep state.
-				_, _ = fmt.Fprintln(stderr, "Staged candidate is missing or modified; preserving its state.")
-				// Do not error here; the oracle preserves state and
-				// continues. For the test harness the build was present
-				// and pruned, so this branch is not hit normally.
+	if candidate != "" && candidate != active && !removedCandidate {
+		return fmt.Errorf("staged candidate is missing or modified; preserving its state")
+	}
+	w := &printer{w: stdout}
+	for _, id := range builds {
+		w.Printf("%s build %s\n", action, filepath.Join(root, id))
+		if tr != nil {
+			if err := ncclCleanMove("quarantine", "build/"+id, home, logDir, tr); err != nil {
+				return err
 			}
 		}
 	}
 	for _, key := range logs {
-		w := &printer{w: stdout}
 		w.Printf("%s %s\n", action, key)
-		if action == "prune" {
-			if err := ncclCleanMove("quarantine", key, home, logDir, tx.HeldTx()); err != nil {
+		if tr != nil {
+			if err := ncclCleanMove("quarantine", key, home, logDir, tr); err != nil {
 				return err
 			}
 		}
 	}
-	if removed && action == "prune" {
-		ledger, err := ledgerFromPath(statePath())
-		if err != nil {
+	if removedCandidate && tr != nil {
+		if _, err := snapshotAndJournal(r, tr, statePath, false); err != nil {
 			return err
 		}
-		for _, k := range []string{"nccl_candidate_build", "nccl_candidate_digest", "nccl_candidate_ref", "nccl_candidate_tests_ref"} {
-			_ = ledger.Set(k, "")
+		for _, key := range []string{"nccl_candidate_build", "nccl_candidate_digest", "nccl_candidate_ref", "nccl_candidate_tests_ref"} {
+			if err := ledger.Set(key, ""); err != nil {
+				return err
+			}
 		}
 		return ledger.Publish("")
 	}
@@ -2649,7 +2948,11 @@ func refuseNonTerminalRuns(logDir, current string) error {
 		if !ncclBuildIDPattern.MatchString(run) || run == current {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join(logDir, name))
+		path := filepath.Join(logDir, name)
+		if !ownedRegular(path) {
+			return fmt.Errorf("unsafe NCCL decision record: %s", path)
+		}
+		raw, err := os.ReadFile(path)
 		if err != nil {
 			return err
 		}
@@ -2696,8 +2999,7 @@ func ncclCleanLogNames(home, logDir, current string) ([]string, error) {
 			buf := make([]byte, 8192)
 			n, _ := f.Read(buf)
 			_ = f.Close()
-			first := string(buf[:n])
-			first = strings.TrimSuffix(first, "\n")
+			first, _, _ := strings.Cut(string(buf[:n]), "\n")
 			if first != "spark-pair-nccl-detail-v1 "+run {
 				continue
 			}
@@ -2785,7 +3087,11 @@ func completeRun(logDir, run, current string) bool {
 	if run == "" || run == current || !ncclBuildIDPattern.MatchString(run) {
 		return false
 	}
-	raw, err := os.ReadFile(filepath.Join(logDir, "decision-"+run))
+	path := filepath.Join(logDir, "decision-"+run)
+	if !ownedRegular(path) {
+		return false
+	}
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		return false
 	}
@@ -2803,7 +3109,9 @@ func checkLogDir(dir string) error {
 		}
 		return err
 	}
-	if info.Mode()&os.ModeSymlink != 0 {
+	resolved, err := filepath.EvalSymlinks(dir)
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if err != nil || resolved != dir || !info.IsDir() || !ok || st.Uid != uint32(os.Getuid()) {
 		return fmt.Errorf("Unsafe NCCL log directory: %s", dir) //nolint:staticcheck // verbatim oracle diagnostic
 	}
 	return nil
@@ -2819,7 +3127,7 @@ func ownedRegular(path string) bool {
 		return false
 	}
 	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		if stat.Uid != uint32(os.Getuid()) {
+		if stat.Uid != uint32(os.Getuid()) || stat.Nlink != 1 {
 			return false
 		}
 	}
@@ -2856,39 +3164,56 @@ func ncclCleanMove(action, key, home, logDir string, tr *tx.Tx) error {
 		return fmt.Errorf("nccl: clean: no transaction for quarantine")
 	}
 	saved := filepath.Join(tr.RunDir, "nccl-trash", strings.ReplaceAll(key, "/", "."))
-	if _, err := os.Lstat(filepath.Join(tr.RunDir, "nccl-trash")); err == nil {
-		if info, _ := os.Lstat(filepath.Join(tr.RunDir, "nccl-trash")); info.Mode()&os.ModeSymlink != 0 {
+	trash := filepath.Dir(saved)
+	if info, err := os.Lstat(trash); err == nil {
+		if !info.IsDir() {
 			return fmt.Errorf("nccl: clean: unsafe trash dir")
 		}
-	}
-	if info, err := os.Lstat(filepath.Dir(src)); err != nil {
+	} else if !os.IsNotExist(err) {
 		return err
-	} else if info.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("nccl: clean: unsafe parent")
 	}
+	parent := filepath.Dir(src)
 	if action == "restore" {
-		if _, err := os.Stat(saved); os.IsNotExist(err) {
+		src, saved = saved, src
+		if _, err := os.Lstat(src); os.IsNotExist(err) {
 			return nil
 		}
-		if _, err := os.Stat(src); err == nil {
-			return fmt.Errorf("nccl: clean: restore target exists")
-		}
-		return os.Rename(saved, src)
+	} else if action != "quarantine" {
+		return fmt.Errorf("nccl: clean: invalid action")
 	}
-	if _, err := os.Stat(src); os.IsNotExist(err) || true {
-		if _, err := os.Stat(saved); err == nil {
-			return fmt.Errorf("nccl: clean: quarantine target exists")
-		}
-		if _, err := os.Stat(src); os.IsNotExist(err) {
-			return fmt.Errorf("nccl: clean: quarantine source missing")
-		}
-		if err := os.MkdirAll(filepath.Dir(saved), 0o700); err != nil {
+	if resolved, err := filepath.EvalSymlinks(parent); err != nil || resolved != parent {
+		return fmt.Errorf("nccl: clean: unsafe parent")
+	}
+	if info, err := os.Lstat(src); err != nil {
+		return err
+	} else if !info.IsDir() && !info.Mode().IsRegular() {
+		return fmt.Errorf("nccl: clean: unsafe source %s", src)
+	}
+	if _, err := os.Lstat(saved); !os.IsNotExist(err) {
+		return fmt.Errorf("nccl: clean: destination exists or cannot be inspected: %s", saved)
+	}
+	if action == "quarantine" {
+		if err := os.MkdirAll(trash, 0o700); err != nil {
 			return err
 		}
-		_ = tr.Journal("nccl_clean_move restore " + key)
-		return os.Rename(src, saved)
+		if err := tr.Journal("nccl_clean_move", "restore", key); err != nil {
+			return err
+		}
 	}
-	return fmt.Errorf("nccl: clean: invalid action")
+	if err := os.Rename(src, saved); err != nil {
+		return err
+	}
+	for _, path := range []string{parent, trash, tr.RunDir} {
+		dir, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		err = errors.Join(dir.Sync(), dir.Close())
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // acquireNCCLWorkLock creates and flocks $LOG_DIR/nccl-work.lock.
@@ -2899,21 +3224,25 @@ func ncclCleanMove(action, key, home, logDir string, tr *tx.Tx) error {
 // Returns: the held file, or an error.
 func acquireNCCLWorkLock(logDir string) (*os.File, error) {
 	path := filepath.Join(logDir, "nccl-work.lock")
-	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("unsafe NCCL work lock")
+	if info, err := os.Lstat(logDir); err != nil {
+		return nil, err
+	} else if !info.IsDir() {
+		return nil, fmt.Errorf("unsafe NCCL log directory: %s", logDir)
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	fd, err := syscall.Open(path, syscall.O_CREAT|syscall.O_APPEND|syscall.O_WRONLY|syscall.O_NOFOLLOW|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0o600)
 	if err != nil {
 		return nil, err
 	}
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			_ = f.Close()
-			return nil, fmt.Errorf("unsafe NCCL work lock")
-		}
-		if info.Mode().Perm()&0o077 != 0 {
-			_ = os.Chmod(path, 0o600)
-		}
+	f := os.NewFile(uintptr(fd), path)
+	if !ownedRegular(path) {
+		_ = f.Close()
+		return nil, fmt.Errorf("unsafe NCCL work lock")
+	}
+	opened, openErr := f.Stat()
+	current, statErr := os.Lstat(path)
+	if openErr != nil || statErr != nil || !os.SameFile(opened, current) {
+		_ = f.Close()
+		return nil, fmt.Errorf("NCCL work lock changed while opening it")
 	}
 
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
@@ -3014,40 +3343,137 @@ func isFakeRunner(r runner) bool {
 	return ok && f.IsFake()
 }
 
-// ncclHostsIface derives the MPI hosts, interface, and rank command.
-//
-// Args: r is the host seam; route is the route assignments.
-//
-// Returns: hosts, iface, rankCmd.
-func ncclHostsIface(r runner, route []nccl.EnvAssignment) (string, string, []string) {
-	hosts := hostsFile()
-	hostname, _ := os.Hostname()
-	direct := fabric.DirectFabric(fabricLayout())
-	peers := peerNames(hosts, hostname, direct)
-	if isFakeRunner(r) && len(peers) == 0 {
-		peers = []string{"spark-2"}
+type ncclTrialFleet struct {
+	hosts   string
+	ranks   int
+	control string
+	rankCmd []string
+	targets []string
+	direct  bool
+}
+
+func ncclHostsIface(r runner) (ncclTrialFleet, error) {
+	var fleet ncclTrialFleet
+	hostData := hostsFile()
+	hostname, err := os.Hostname()
+	if err != nil {
+		return fleet, err
+	}
+	layout := fabricLayout()
+	direct := fabric.DirectFabric(layout)
+	peers := peerNames(hostData, hostname, direct)
+	names := append([]string{clusterControlHost(hostname, layout)}, peers...)
+	for i, peer := range peers {
+		names[i+1] = clusterControlHost(peer, layout)
+		target := stateGet("mtu_lan_" + peer)
+		if target == "" {
+			target = clusterTransferHost(peer, hostData, direct)
+		}
+		fleet.targets = append(fleet.targets, target)
 	}
 	if len(peers) == 0 {
-		// Single-host trial still needs a rank count; allow one host.
-		return clusterControlHost(hostname, fabricLayout()), "cx0", []string{"env"}
+		if !isFakeRunner(r) {
+			return fleet, fmt.Errorf("no pair peers found in /etc/hosts; run 'pair' first")
+		}
+		names = append(names, "spark-2-cx0")
 	}
-	var b strings.Builder
-	b.WriteString(clusterControlHost(hostname, fabricLayout()))
-	for _, p := range peers {
-		b.WriteString("," + clusterControlHost(p, fabricLayout()))
+	iface, managementSubnet := "", ""
+	switch {
+	case direct:
+		managementSubnet = stateGet("management_subnet")
+	case layout == "existing":
+		iface = stateGet("management_iface")
+	default:
+		links, err := ifaceScan()
+		if err != nil {
+			return fleet, fmt.Errorf("read active RoCE interfaces: %w", err)
+		}
+		if len(links.Ifaces) == 0 {
+			return fleet, fmt.Errorf("no active RoCE interfaces")
+		}
+		iface = links.Ifaces[0]
 	}
-	mgmtSubnet := ""
-	if direct {
-		s, _ := state.Load(statePath())
-		mgmtSubnet, _ = s.Get("management_subnet")
+	fleet.hosts, fleet.ranks = strings.Join(names, ","), len(names)
+	fleet.direct = direct
+	fleet.control, fleet.rankCmd, err = MPIBindings(direct, managementSubnet, iface)
+	return fleet, err
+}
+
+func ncclRankLink(tr *tx.Tx) (string, error) {
+	if tr == nil || tr.Decision != tx.DecisionPending || tr.RunDir == "" {
+		return "", fmt.Errorf("NCCL rank staging requires a pending run")
 	}
-	iface, rankCmd, _ := MPIBindings(direct, mgmtSubnet, clusterControlIface(serveHost{ifaces: []string{"cx0"}, layout: fabricLayout(), hostname: hostname, hosts: hosts, direct: direct}, ""))
-	_ = iface
-	if direct {
-		_, cmd, _ := MPIBindings(true, mgmtSubnet, "")
-		return b.String(), mgmtSubnet, cmd
+	self, err := os.Executable()
+	if err != nil {
+		return "", err
 	}
-	return b.String(), "cx0", rankCmd
+	rankPath := filepath.Join(tr.RunDir, "nccl-rank")
+	if err := os.Symlink(self, rankPath); err != nil {
+		if !os.IsExist(err) {
+			return "", err
+		}
+		current, err := os.Readlink(rankPath)
+		if err != nil || current != self {
+			return "", fmt.Errorf("unsafe NCCL rank launcher %q", rankPath)
+		}
+	}
+	return rankPath, nil
+}
+
+func ncclStageRank(tr *tx.Tx, args []string, stdout, stderr io.Writer) int {
+	if len(args) != 0 {
+		return requireFail(stderr, "nccl_rank_stage takes no arguments")
+	}
+	rankPath, err := ncclRankLink(tr)
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	_, _ = fmt.Fprintln(stdout, rankPath)
+	return 0
+}
+
+func ncclRankCommand(tr *tx.Tx, targets []string, stderr io.Writer) ([]string, error) {
+	rankPath, err := ncclRankLink(tr)
+	if err != nil {
+		return nil, err
+	}
+	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	for _, target := range targets {
+		var output bytes.Buffer
+		code, err := peerRunBinary(target, tr.RunID, base, nil, &output, stderr, peerStaged[target],
+			"_run-command", "provisional", "nccl_rank_stage")
+		if err != nil || code != 0 {
+			return nil, fmt.Errorf("stage NCCL rank on %s (exit %d): %v", target, code, err)
+		}
+		if strings.TrimSuffix(output.String(), "\n") != rankPath {
+			return nil, fmt.Errorf("NCCL rank path differs on %s", target)
+		}
+	}
+	return []string{rankPath, "_nccl-rank"}, nil
+}
+
+func verifyNCCLTrialBuild(r runner, tr *tx.Tx, home, id string, ledger *state.Ledger, targets []string, stderr io.Writer) (string, error) {
+	local, err := verifyNCCLArtifacts(r, home, id, ledger, false)
+	if err != nil {
+		return "", err
+	}
+	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	for _, target := range targets {
+		dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, base)
+		if err != nil {
+			return "", err
+		}
+		var output bytes.Buffer
+		code, err := peerRunBinary(target, tr.RunID, base, nil, &output, stderr, dgxPath,
+			"_run-command", "provisional", "nccl_artifact", "inventory", id)
+		if err != nil || code != 0 {
+			return "", fmt.Errorf("NCCL build %s on %s (exit %d): %v", id, target, code, err)
+		}
+		if strings.TrimSpace(output.String()) != local.Fingerprint {
+			return "", fmt.Errorf("NCCL build fingerprint mismatch on %s", target)
+		}
+	}
+	return local.Fingerprint, nil
 }
 
 // runBenchPhase measures one seed or compare phase and publishes when promoted.
@@ -3086,41 +3512,49 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 		_, _ = fmt.Fprintln(stderr, "unknown NCCL configuration: "+pick)
 		return OutcomeFailed, "", ""
 	}
-	// Legacy guard when a staged build is compared.
-	if buildID == "legacy" && flags.CandidateBuild != "" {
-		saved, _ := ledger.Get("nccl_verified_digest")
-		// Fingerprint is the stage digest; use the stored candidate when present.
-		digest := saved
-		if digest == "" {
-			digest = "0"
-		}
-		if msg := LegacyGuardError(buildID, flags.CandidateBuild, saved, digest); msg != "" {
-			_, _ = fmt.Fprintln(stderr, msg)
+	// Source the fabric environment before selecting the MPI interfaces.
+	loadFabricEnvForNCCL(home)
+	fleet, err := ncclHostsIface(r)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return OutcomeFailed, "", ""
+	}
+	digest, err := verifyNCCLTrialBuild(r, tr, home, buildID, ledger, fleet.targets, stderr)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return OutcomeFailed, "", ""
+	}
+	if fleet.direct {
+		fleet.rankCmd, err = ncclRankCommand(tr, fleet.targets, stderr)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
 			return OutcomeFailed, "", ""
 		}
 	}
-	// Source the fabric env so the -x NCCL_* passthrough carries real
-	// values, like the oracle sourcing before every mpirun.
-	loadFabricEnvForNCCL(home)
-	// Ensure the executable exists via the selected build.
+	activeDigest := digest
+	if role == "compare" && activeID != buildID {
+		activeDigest, err = verifyNCCLTrialBuild(r, tr, home, activeID, ledger, fleet.targets, stderr)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return OutcomeActiveFailed, "", ""
+		}
+	}
+	if msg := LegacyGuardError(buildID, flags.CandidateBuild, VerifiedDigest(ledger), digest); msg != "" {
+		_, _ = fmt.Fprintln(stderr, msg)
+		return OutcomeFailed, "", ""
+	}
+	if role == "compare" {
+		if msg := LegacyGuardError(activeID, flags.CandidateBuild, VerifiedDigest(ledger), activeDigest); msg != "" {
+			_, _ = fmt.Fprintln(stderr, msg)
+			return OutcomeActiveFailed, "", ""
+		}
+	}
 	ncclSource, testsSource, _, _ := SelectBuildPaths(buildID, home)
 	executable := filepath.Join(testsSource, "build", "all_reduce_perf")
 	libDir := filepath.Join(ncclSource, "build", "lib")
-	// Active build artifacts for compare trials (the candidate lib/exe must
-	// not be reused for the active role).
 	activeSource, activeTests, _, _ := SelectBuildPaths(activeID, home)
 	activeExecutable := filepath.Join(activeTests, "build", "all_reduce_perf")
 	activeLibDir := filepath.Join(activeSource, "build", "lib")
-	if _, err := os.Stat(executable); os.IsNotExist(err) {
-		if isFakeRunner(r) {
-			_ = os.MkdirAll(filepath.Dir(executable), 0o755)
-			_ = os.WriteFile(executable, []byte("dummy-perf\n"), 0o755)
-		} else {
-			_, _ = fmt.Fprintln(stderr, "Missing selected all_reduce_perf: "+executable)
-			return OutcomeFailed, "", ""
-		}
-	}
-	hosts, iface, rankCmd := ncclHostsIface(r, route)
 	includeGID := os.Getenv("NCCL_IB_GID_INDEX") != ""
 	debug := os.Getenv("NCCL_DEBUG")
 	if debug == "" {
@@ -3141,7 +3575,7 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 	for i := 0; i < trials; i++ {
 		if role == "compare" {
 			// Active measured first for each pair.
-			outcome, score := runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")), Iface: iface, Merge: merge, Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: activeExecutable, LibDir: activeLibDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score := runTrial(r, TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: merge, Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route, Executable: activeExecutable, LibDir: activeLibDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, buildID, cm, cp, ca, outcome, "", "")
 				_ = appendNCCLDetail(detailPath, tr.RunID, pick)
@@ -3150,7 +3584,7 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 			ascores = append(ascores, score)
 			candBuild := buildID
 			_ = pick
-			outcome, score = runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")), Iface: iface, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score = runTrial(r, TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, candBuild, cm, cp, ca, outcome, strings.Join(cscores, " "), "")
 				// Candidate failed: stop the batch.
@@ -3160,7 +3594,7 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 			cscores = append(cscores, score)
 			_ = candBuild
 		} else {
-			outcome, score := runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")), Iface: iface, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score := runTrial(r, TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, buildID, cm, cp, ca, outcome, strings.Join(cscores, " "), "")
 				return OutcomeFailed, "", ""
@@ -3173,23 +3607,14 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 		if err != nil {
 			return OutcomeFailed, "", ""
 		}
-		digest, _ := ledger.Get("nccl_active_digest")
-		if buildID == "legacy" {
-			digest, _ = ledger.Get("nccl_verified_digest")
-			if digest == "" {
-				h := sha256.Sum256([]byte(buildID + cm + cp + ca))
-				digest = hex.EncodeToString(h[:])
+		if buildID != activeID {
+			if err := activateBuild(r, tr, ledger, home, buildID, digest); err != nil {
+				_, _ = fmt.Fprintln(stderr, err)
+				return OutcomeFailed, "", ""
 			}
 		}
-		// Seed publishes the baseline directly.
-		var updates []StateUpdate
-		if buildID == activeID || buildID == "legacy" {
-			updates = VerifiedUpdates(buildID, digest, cm, cp, ca)
-			updates = append(updates, BusbwUpdate(winner, cm, true, "")...)
-			// For test-nccl, busbw is recorded; for tune, sweep is separate.
-		} else {
-			updates = VerifiedUpdates(buildID, digest, cm, cp, ca)
-		}
+		updates := VerifiedUpdates(buildID, digest, cm, cp, ca)
+		updates = append(updates, BusbwUpdate(winner, cm, true, "")...)
 		for _, u := range updates {
 			if err := ledger.Set(u.Key, u.Value); err != nil {
 				return OutcomeFailed, "", ""
@@ -3229,13 +3654,13 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 		// Run a second fresh batch.
 		ascores, cscores = nil, nil
 		for i := 0; i < flags.Trials; i++ {
-			outcome, score := runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")), Iface: iface, Merge: merge, Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: activeExecutable, LibDir: activeLibDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score := runTrial(r, TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: merge, Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route, Executable: activeExecutable, LibDir: activeLibDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, activeID, merge, proto, algo, outcome, "", "")
 				return OutcomeActiveFailed, median, winner
 			}
 			ascores = append(ascores, score)
-			outcome, score = runTrial(r, TrialInput{Hosts: hosts, RankCount: len(strings.Split(hosts, ",")), Iface: iface, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score = runTrial(r, TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, buildID, cm, cp, ca, outcome, strings.Join(cscores, " "), "")
 				return OutcomeFailed, median, winner
@@ -3275,7 +3700,7 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 				updates = append(updates, BusbwUpdate(winner, cm, true, median)...)
 			}
 			if floatVal(winner) < 15 {
-				w.Printf("  Warning: measured bandwidth is below 15 GB/s. Inspect the fabric with: bash %s doctor\n", "dgx")
+				w.Printf("  Warning: measured bandwidth is below 15 GB/s. Inspect the fabric with: dgx doctor\n")
 			} else {
 				w.Printf("  Measured bandwidth is at least 15 GB/s.\n")
 			}
@@ -3285,27 +3710,9 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 	}
 	if change == 1 {
 		if buildID != activeID {
-			if err := activateBuild(r, tr, ledger, home, buildID, stdout, stderr); err != nil {
+			if err := activateBuild(r, tr, ledger, home, buildID, digest); err != nil {
+				_, _ = fmt.Fprintln(stderr, err)
 				return OutcomeFailed, "", ""
-			}
-		}
-		digest, _ := ledger.Get("nccl_active_digest")
-		if buildID != "legacy" {
-			// Use the sealed fingerprint.
-			if m, err := os.ReadFile(filepath.Join(home, ".local/share/spark-pair-nccl/builds", buildID, ".spark-manifest")); err == nil {
-				if parsed, _ := nccl.ParseManifest(m); parsed.Digest != "" {
-					digest = parsed.Digest
-				}
-			}
-			if digest == "" {
-				h := sha256.Sum256([]byte(buildID + cm + cp + ca))
-				digest = hex.EncodeToString(h[:])
-			}
-		} else {
-			// Legacy digest is the verified digest observed.
-			digest, _ = ledger.Get("nccl_verified_digest")
-			if digest == "" {
-				digest, _ = ledger.Get("nccl_active_digest")
 			}
 		}
 		updates = append(updates, VerifiedUpdates(buildID, digest, cm, cp, ca)...)
@@ -3456,22 +3863,28 @@ func recordExperiment(tr *tx.Tx, build, merge, proto, algo, outcome, samples, qu
 }
 
 // activateBuild publishes the activation state for a promoted build.
-func activateBuild(r runner, tr *tx.Tx, ledger *state.Ledger, home, buildID string, stdout, stderr io.Writer) error {
-	digest := ""
-	refs := []string{}
-	if buildID != "legacy" {
-		root := filepath.Join(home, ".local/share/spark-pair-nccl/builds", buildID)
-		if raw, err := os.ReadFile(filepath.Join(root, ".spark-manifest")); err == nil {
-			if m, err := nccl.ParseManifest(raw); err == nil {
-				digest, refs = m.Digest, m.Refs
-			}
-		}
-	} else {
-		digest, _ = ledger.Get("nccl_verified_digest")
+func activateBuild(r runner, tr *tx.Tx, ledger *state.Ledger, home, buildID, digest string) error {
+	if !regexp.MustCompile(`^[a-f0-9]{64}$`).MatchString(digest) {
+		return fmt.Errorf("missing verified NCCL build fingerprint")
 	}
-	if digest == "" {
-		h := sha256.Sum256([]byte(buildID))
-		digest = hex.EncodeToString(h[:])
+	var refs []string
+	if buildID != "legacy" {
+		_, _, root, err := SelectBuildPaths(buildID, home)
+		if err != nil {
+			return err
+		}
+		raw, err := os.ReadFile(filepath.Join(root, ".spark-manifest"))
+		if err != nil {
+			return err
+		}
+		manifest, err := nccl.ParseManifest(raw)
+		if err != nil {
+			return err
+		}
+		if manifest.ID != buildID || manifest.Digest != digest {
+			return fmt.Errorf("NCCL manifest changed before activation")
+		}
+		refs = manifest.Refs
 	}
 	updates := ActivateUpdates(buildID, digest, refs)
 	for _, u := range updates {

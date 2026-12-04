@@ -106,7 +106,7 @@ Environment overrides:
   SPARK_RAY_CLIENT_KEY       Gateway-check private key path; required with mTLS.
   SPARK_RAY_CADDY_IMAGE      Optional ARM64 image override; default Caddy 2.11.4
                              Alpine, pinned by digest. See README for reload.
-  SPARK_DEBUG=1              Enable shell tracing.
+  SPARK_DEBUG=1              Enable redacted execution tracing.
 
 State is recorded in ~/.spark-pair-state. Transaction logs and recovery
 snapshots are under ~/.spark-pair-logs/. Failed transactions attempt to

@@ -101,161 +101,65 @@ func releaseAll() {
 	}
 }
 
-// TestLoadJournalReadsOracleDoubleQuoted pins C5: a journal line written
-// with the shell's journal_cmd (each arg %q-quoted, then the whole string
-// %q-quoted again into backslash form) must decode back to the command.
-func TestLoadJournalReadsOracleDoubleQuoted(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "journal")
-	line := `RB_STACK+=( rm\ -f\ --\ /tmp/x/victim\\\ file\  )`
-	if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+func TestRollbackResumesAfterFailedRestore(t *testing.T) {
+	tr, logDir := armTx(t)
+	path := filepath.Join(t.TempDir(), "configuration")
+	const original = "before"
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	got, err := loadJournal(path)
-	if err != nil {
-		t.Fatalf("loadJournal: %v", err)
-	}
-	if len(got) != 1 {
-		t.Fatalf("inverses = %v, want 1", got)
-	}
-	if !strings.Contains(got[0], "/tmp/x/victim\\ file") {
-		t.Errorf("decoded = %q, want backslash-decoded rm command", got[0])
-	}
-}
-
-func TestTranslateInverse(t *testing.T) {
-	// Bare function names rewrite to "<self> _undo <fn> <args>"; commands
-	// keep their verbatim form.
-	plain := translateInverse("sudo systemctl daemon-reload")
-	if plain != "sudo systemctl daemon-reload" {
-		t.Errorf("plain = %q, want verbatim", plain)
-	}
-	got := translateInverse("restore_service 'ollama.service' 'enabled' 'active'")
-	if !strings.HasPrefix(got, "'"+"\x00") && !strings.Contains(got, " _undo ") {
-		t.Errorf("translated = %q, want _undo rewrite", got)
-	}
-	if !strings.Contains(got, "restore_service") || !strings.Contains(got, "'ollama.service'") {
-		t.Errorf("translated = %q, want name + args carried", got)
-	}
-	bare := translateInverse("serving_restore")
-	if !strings.Contains(bare, " _undo ") || !strings.Contains(bare, "serving_restore") {
-		t.Errorf("bare = %q, want rewrite", bare)
-	}
-}
-
-func TestTranslateInverseFileSnapshotShim(t *testing.T) {
-	oracle := "file_snapshot restore '/tmp/run/file-abc' '/etc/foo' root"
-	got := translateInverse(oracle)
-	if !strings.Contains(got, "file_snapshot()") || !strings.Contains(got, "_restore-snapshot") || !strings.Contains(got, "dirname") {
-		t.Errorf("translated = %q, want shim + restore", got)
-	}
-	if !strings.Contains(got, oracle) {
-		t.Errorf("translated = %q, want original inverse preserved", got)
-	}
-}
-
-func TestTranslateInverseSnapshotSelfRewrite(t *testing.T) {
-	self, err := os.Executable()
-	if err != nil {
-		t.Skip("no executable")
-	}
-	plain := "/home/u/old/dgx _restore-snapshot '/tmp/run' '/etc/foo'"
-	got := translateInverse(plain)
-	if strings.Contains(got, "/home/u/old/dgx") || !strings.Contains(got, self) || !strings.Contains(got, "_restore-snapshot") {
-		t.Errorf("rewritten = %q, want current self", got)
-	}
-	sudoInv := "sudo /home/u/old/dgx _restore-snapshot '/tmp/run' '/etc/foo'"
-	gotSudo := translateInverse(sudoInv)
-	if !strings.HasPrefix(gotSudo, "sudo ") || strings.Contains(gotSudo, "/home/u/old/dgx") || !strings.Contains(gotSudo, self) {
-		t.Errorf("rewritten sudo = %q, want current self behind sudo", gotSudo)
-	}
-	// Non-snapshot commands stay verbatim even behind sudo.
-	other := "sudo systemctl daemon-reload"
-	if got := translateInverse(other); got != other {
-		t.Errorf("other = %q, want verbatim", got)
-	}
-}
-
-func TestJournalAppendsAndReplays(t *testing.T) {
-	logDir := testLogDir(t)
-	tx, err := Arm(logDir, "")
-	if err != nil {
-		t.Fatalf("Arm: %v", err)
-	}
-	defer tx.Release()
-
-	target := filepath.Join(t.TempDir(), "delete-me")
-	if err := os.MkdirAll(target, 0o700); err != nil {
+	if err := tr.Capture(path, false); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(target, "file"), []byte("x"), 0o600); err != nil {
+	missing := SnapshotName(path + ".missing")
+	if err := tr.JournalRestore(missing); err != nil {
 		t.Fatal(err)
 	}
-	inverse := "rm -rf -- " + target
-	if err := tx.Journal(inverse); err != nil {
-		t.Fatalf("Journal: %v", err)
+	if err := tr.JournalRestore(path); err != nil {
+		t.Fatal(err)
 	}
-
-	// The journal file must contain the original implementation-format line.
-	raw, err := os.ReadFile(filepath.Join(tx.RunDir, "journal"))
-	if err != nil {
-		t.Fatalf("read journal: %v", err)
+	if err := os.WriteFile(path, []byte("changed"), 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "rm -rf --") {
-		t.Errorf("journal content = %q, want it to contain the inverse", raw)
-	}
-	if !strings.HasSuffix(string(raw), "\n") {
-		t.Errorf("journal must end with a newline")
-	}
-
-	// The context file must exist (journal_cmd saves it first).
-	if _, err := os.Stat(filepath.Join(tx.RunDir, "context")); err != nil {
-		t.Errorf("context file missing: %v", err)
-	}
-}
-
-func TestRollbackReplaysInversesInReverseOrder(t *testing.T) {
-	logDir := testLogDir(t)
-	tmp := t.TempDir()
-	tx, err := Arm(logDir, "")
-	if err != nil {
-		t.Fatalf("Arm: %v", err)
-	}
-	defer tx.Release()
-
-	f1 := filepath.Join(tmp, "f1")
-	f2 := filepath.Join(tmp, "f2")
-	for _, f := range []string{f1, f2} {
-		if err := os.WriteFile(f, []byte("x"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := tx.Journal("rm -f -- " + f1); err != nil {
-		t.Fatalf("Journal f1: %v", err)
-	}
-	if err := tx.Journal("rm -f -- " + f2); err != nil {
-		t.Fatalf("Journal f2: %v", err)
-	}
-
 	logPath := filepath.Join(logDir, "recovery.log")
-	if err := tx.Rollback(logPath, nil); err != nil {
-		t.Fatalf("Rollback: %v", err)
+	if err := tr.Rollback(logPath, &bytes.Buffer{}); err == nil {
+		t.Fatal("rollback accepted a missing snapshot")
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != original {
+		t.Fatalf("rollback order: read %q, %v", got, err)
 	}
 
-	for _, f := range []string{f1, f2} {
-		if _, err := os.Stat(f); !os.IsNotExist(err) {
-			t.Errorf("%s still exists after rollback", f)
-		}
+	// Make the failed entry recoverable and remove the already-used
+	// snapshot. Recovery must resume from the durable progress marker.
+	if err := tr.Capture(path+".missing", false); err != nil {
+		t.Fatal(err)
 	}
-	// rolled-back marker and undone markers exist.
-	if _, err := os.Stat(filepath.Join(tx.RunDir, "rolled-back")); err != nil {
-		t.Errorf("rolled-back marker missing: %v", err)
+	if err := os.RemoveAll(snapDir(tr, path)); err != nil {
+		t.Fatal(err)
 	}
-	decision, _, err := DecisionRecord(logDir, tx.RunID)
+	runID := tr.RunID
+	tr.Release()
+	reloaded, err := Load(logDir, runID)
 	if err != nil {
-		t.Fatalf("DecisionRecord: %v", err)
+		t.Fatal(err)
 	}
-	if decision != DecisionAbort {
-		t.Errorf("decision = %q, want abort", decision)
+	defer reloaded.Release()
+	if err := reloaded.Rollback(logPath, &bytes.Buffer{}); err != nil {
+		t.Fatalf("resume rollback: %v", err)
+	}
+}
+
+func TestLoadRejectsTruncatedJournal(t *testing.T) {
+	tr, logDir := armTx(t)
+	if err := os.WriteFile(filepath.Join(tr.RunDir, "journal"), []byte(`[["restore_snapshot",`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runID := tr.RunID
+	tr.Release()
+	if reloaded, err := Load(logDir, runID); err == nil {
+		reloaded.Release()
+		t.Fatal("loaded an incomplete journal")
 	}
 }
 
@@ -267,7 +171,7 @@ func TestRollbackFailureRetainsSnapshots(t *testing.T) {
 	}
 	defer tx.Release()
 
-	if err := tx.Journal("exit 5"); err != nil {
+	if err := tx.JournalRestore(SnapshotName("/missing")); err != nil {
 		t.Fatalf("Journal: %v", err)
 	}
 
@@ -297,7 +201,7 @@ func TestAcceptPublishesAndRecords(t *testing.T) {
 	}
 	defer tx.Release()
 
-	if err := tx.Journal("true"); err != nil {
+	if err := tx.JournalRestore(SnapshotName("/missing")); err != nil {
 		t.Fatalf("Journal: %v", err)
 	}
 	originalDir := tx.RunDir
@@ -337,7 +241,7 @@ func TestLoadRoundTrip(t *testing.T) {
 		t.Fatalf("Arm: %v", err)
 	}
 	jid := tr.RunID
-	if err := tr.Journal("true"); err != nil {
+	if err := tr.JournalRestore(SnapshotName("/missing")); err != nil {
 		t.Fatalf("Journal: %v", err)
 	}
 	tr.Release()
@@ -350,28 +254,8 @@ func TestLoadRoundTrip(t *testing.T) {
 	if loaded.RunID != jid {
 		t.Errorf("RunID = %q, want %q", loaded.RunID, jid)
 	}
-	if len(loaded.undoList()) != 1 {
-		t.Errorf("inverses = %v, want 1", loaded.undoList())
-	}
-}
-
-func TestRollbackFreshShellContextDeclared(t *testing.T) {
-	logDir := testLogDir(t)
-	tx, err := Arm(logDir, "")
-	if err != nil {
-		t.Fatalf("Arm: %v", err)
-	}
-	defer tx.Release()
-
-	// Journal inverses that read the declared RUN_DIR and LOG_DIR context.
-	if err := tx.Journal(`test -n "$RUN_DIR"`); err != nil {
-		t.Fatalf("Journal: %v", err)
-	}
-	if err := tx.Journal(`test -n "$LOG_DIR"`); err != nil {
-		t.Fatalf("Journal: %v", err)
-	}
-	if err := tx.Rollback(filepath.Join(logDir, "recovery.log"), nil); err != nil {
-		t.Fatalf("Rollback: %v", err)
+	if err := loaded.Rollback(loaded.LogFile, &bytes.Buffer{}); err == nil {
+		t.Fatal("recovery did not replay the persisted restoration")
 	}
 }
 
@@ -468,7 +352,11 @@ func TestRollbackReportsOriginalMessages(t *testing.T) {
 	}
 	defer tx.Release()
 
-	if err := tx.Journal("true"); err != nil {
+	path := filepath.Join(t.TempDir(), "configuration")
+	if err := tx.Capture(path, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.JournalRestore(path); err != nil {
 		t.Fatalf("Journal: %v", err)
 	}
 	var stderr bytes.Buffer
@@ -477,7 +365,7 @@ func TestRollbackReportsOriginalMessages(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Failure; rolling back this run's changes (newest first):",
-		"  undo: true",
+		"  undo: restore_snapshot",
 		"Rollback complete. Recorded restoration steps succeeded.",
 	} {
 		if !strings.Contains(stderr.String(), want) {
@@ -494,7 +382,7 @@ func TestRollbackAcceptedRunIsNoOp(t *testing.T) {
 	}
 	defer tx.Release()
 
-	if err := tx.Journal("true"); err != nil {
+	if err := tx.JournalRestore(SnapshotName("/missing")); err != nil {
 		t.Fatalf("Journal: %v", err)
 	}
 	if err := tx.Accept(); err != nil {

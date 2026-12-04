@@ -2,15 +2,20 @@ package commands
 
 import (
 	"bytes"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	osuser "os/user"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/beardedeagle/dgx/internal/atomic"
 	"github.com/beardedeagle/dgx/internal/fabric"
@@ -84,7 +89,7 @@ func peerBaseArgs(target string) ([]string, error) {
 		base = filtered
 	}
 	if control, err := sshkit.ConnectArgs("yes", peerControlPath(target)); err == nil {
-		base = append(base, control...)
+		base = append(base, control[1:]...)
 	}
 	return append(base, peerUser()+"@"+target), nil
 }
@@ -97,6 +102,32 @@ func peerControlPath(target string) string {
 	return filepath.Join(home, ".spark-pair-logs", "control-"+name)
 }
 
+func pairPeerHostname(target string) (string, bool) {
+	destination := peerUser() + "@" + target
+	priv, _ := SharedKeyPaths(os.Getenv("HOME"))
+	for _, trust := range []string{"yes", "accept-new"} {
+		_, keyErr := os.Stat(priv)
+		identity, err := sshkit.BaseArgs(priv, trust == "yes" && keyErr == nil)
+		if err != nil {
+			return "", false
+		}
+		control, err := sshkit.ConnectArgs(trust, peerControlPath(target))
+		if err != nil {
+			return "", false
+		}
+		if trust == "accept-new" {
+			identity = nil
+		}
+		var out bytes.Buffer
+		// A successful first login remains available while pairing changes keys.
+		args := append(identity, control[1:]...)
+		if code, err := sshRun(append(args, destination, "hostname"), nil, &out, nil); err == nil && code == 0 {
+			return strings.TrimSpace(out.String()), true
+		}
+	}
+	return "", false
+}
+
 // sshPeer runs one remote command on target through the ssh SDK, streaming
 // stdin/stdout/stderr through. A nil stdout/stderr discards.
 func sshPeer(target, remote string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
@@ -105,70 +136,225 @@ func sshPeer(target, remote string, stdin io.Reader, stdout, stderr io.Writer) (
 		return -1, err
 	}
 	args := append(base, remote)
-	return sshkit.Run(args, stdin, stdout, stderr)
+	return sshRun(args, stdin, stdout, stderr)
 }
 
 // stagePeerBinary creates the peer's recovery directory and uploads the
-// running binary there, returning the staged path and the directory. It
-// mirrors peer_stage's directory checks (user-owned, no group/other write
-// bits, peer.XXXXXXXX shape) and its cat+chmod upload.
-func stagePeerBinary(target string) (string, string, error) {
-	const mkdirScript = "set -e\n" +
-		"umask 077\n" +
-		"directory=\"$HOME/.spark-pair-logs\"\n" +
-		"test ! -L \"$directory\"\n" +
-		"mkdir -p -- \"$directory\"\n" +
-		"test -O \"$directory\"\n" +
-		"mode=$(stat -c %a \"$directory\")\n" +
-		"test \"$((0$mode & 022))\" -eq 0\n" +
-		"mktemp -d \"$directory/peer.XXXXXXXX\"\n"
-	base, err := peerBaseArgs(target)
-	if err != nil {
-		return "", "", err
-	}
-	var out bytes.Buffer
-	args := append(base, "bash", "-s")
-	code, err := sshkit.Run(args, strings.NewReader(mkdirScript), &out, nil)
-	if err != nil || code != 0 {
-		return "", "", fmt.Errorf("commands: peer stage %s: mkdir (exit %d): %w", target, code, err)
-	}
-	dir := strings.TrimSuffix(out.String(), "\n")
-	if !filepath.IsAbs(dir) || !strings.Contains(dir, "/.spark-pair-logs/peer.") {
-		return "", "", fmt.Errorf("commands: peer stage %s: unexpected directory %q", target, dir)
-	}
-	stageCmd, err := sshkit.StageBinaryCommand(dir)
-	if err != nil {
-		return "", "", err
-	}
+// running binary there, returning the verified staged executable path.
+func stagePeerBinary(target string) (string, error) {
+	return stagePeerBinaryWithRecovery(target, nil)
+}
+
+func stagePeerBinaryWithRecovery(target string, tr *tx.Tx) (dgxPath string, stageErr error) {
 	self, err := os.Executable()
 	if err != nil {
-		return "", "", fmt.Errorf("commands: peer stage %s: read own binary: %w", target, err)
+		return "", fmt.Errorf("commands: peer stage %s: read own binary: %w", target, err)
 	}
 	binary, err := os.ReadFile(self)
 	if err != nil {
-		return "", "", fmt.Errorf("commands: peer stage %s: read own binary: %w", target, err)
+		return "", fmt.Errorf("commands: peer stage %s: read own binary: %w", target, err)
 	}
-	code, err = sshPeer(target, stageCmd, bytes.NewReader(binary), io.Discard, io.Discard)
-	if err != nil || code != 0 {
-		return "", "", fmt.Errorf("commands: peer stage %s: upload (exit %d): %w", target, code, err)
+	remote := peerStageRemote{target: target}
+	home, err := remote.run(nil, "printenv", "HOME")
+	if err != nil {
+		return "", err
 	}
-	// X8: verify size and checksum of the staged binary.
-	wantSize := len(binary)
-	var sumOut bytes.Buffer
-	sizeCmd := "sha256sum " + dir + "/dgx; wc -c < " + dir + "/dgx"
-	scode, serr := sshPeer(target, sizeCmd, nil, &sumOut, nil)
-	if serr != nil || scode != 0 {
-		return "", "", fmt.Errorf("commands: peer stage %s: verify (exit %d): %w", target, scode, serr)
+	logDir := strings.TrimSuffix(home, "\n") + "/.spark-pair-logs"
+	var token [16]byte
+	if _, err := rand.Read(token[:]); err != nil {
+		return "", fmt.Errorf("commands: peer stage %s: random identifier: %w", target, err)
 	}
-	wantSum := sha256Hex(binary)
-	remoteSum := strings.Fields(sumOut.String())
-	if len(remoteSum) < 2 || remoteSum[0] != wantSum {
-		return "", "", fmt.Errorf("commands: peer stage %s: checksum mismatch", target)
+	dir := logDir + "/peer.dgx" + hex.EncodeToString(token[:])
+	if !validPeerStageDir(dir) {
+		return "", fmt.Errorf("commands: peer stage %s: unexpected directory %q", target, dir)
 	}
-	if c, err := strconv.Atoi(strings.TrimSpace(remoteSum[1])); err != nil || c != wantSize {
-		return "", "", fmt.Errorf("commands: peer stage %s: size mismatch", target)
+	stagedBinary := filepath.Join(dir, "dgx")
+	if tr != nil {
+		if err := tr.Journal("cleanup_peer_stage", target, stagedBinary); err != nil {
+			return "", fmt.Errorf("commands: peer stage %s: record cleanup: %w", target, err)
+		}
 	}
-	return dir + "/dgx", dir, nil
+	stageExists := false
+	defer func() {
+		if stageErr == nil {
+			return
+		}
+		var err error
+		if stageExists {
+			// An exclusive mkdir failure does not transfer ownership of
+			// an existing directory to this run.
+			if tr != nil {
+				err = atomic.Publish(peerStageRetirementMarker(tr.RunDir, target, stagedBinary), []byte(peerStageRetired), "")
+			}
+		} else if tr != nil {
+			err = cleanupRecordedPeerStage(tr.RunDir, target, stagedBinary, io.Discard)
+		} else {
+			err = removePeerStage(target, stagedBinary, io.Discard)
+		}
+		if err != nil {
+			stageErr = errors.Join(stageErr, fmt.Errorf("commands: peer stage %s: cleanup: %w", target, err))
+		}
+	}()
+	uid, err := remote.uid()
+	if err != nil {
+		return "", err
+	}
+	logInfo, err := remote.stat(logDir)
+	if errors.Is(err, os.ErrNotExist) {
+		if err = remote.mkdir(logDir); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+		logInfo, err = remote.stat(logDir)
+	}
+	if err != nil {
+		return "", err
+	}
+	if !logInfo.ownedDir(uid, 0o022) {
+		return "", fmt.Errorf("commands: peer stage %s: unsafe log directory %q", target, logDir)
+	}
+	if err := remote.mkdir(dir); err != nil {
+		stageExists = errors.Is(err, os.ErrExist)
+		return "", err
+	}
+	if err := remote.mkdir(filepath.Join(dir, peerStageOwnership)); err != nil {
+		return "", err
+	}
+	if err := remote.upload(stagedBinary, binary, uid); err != nil {
+		return "", err
+	}
+	return stagedBinary, nil
+}
+
+func (p peerStageRemote) upload(stagedBinary string, binary []byte, uid uint64) error {
+	temporary := stagedBinary + ".tmp"
+	if _, err := p.run(bytes.NewReader(binary), "dd", "of="+temporary, "bs=1M", "status=none", "conv=excl,fsync"); err != nil {
+		return err
+	}
+	if _, err := p.run(nil, "chmod", "0700", "--", temporary); err != nil {
+		return err
+	}
+	if _, err := p.run(nil, "mv", "-T", "--", temporary, stagedBinary); err != nil {
+		return err
+	}
+	info, err := p.stat(stagedBinary)
+	if err != nil {
+		return err
+	}
+	if info.mode != 0o100700 || info.uid != uid || info.links != 1 || info.size != uint64(len(binary)) {
+		return fmt.Errorf("commands: peer stage %s: unexpected executable metadata", p.target)
+	}
+	digest, err := p.run(nil, "sha256sum", "-zb", "--", stagedBinary)
+	if err != nil {
+		return err
+	}
+	if digest != sha256Hex(binary)+" *"+stagedBinary+"\x00" {
+		return fmt.Errorf("commands: peer stage %s: checksum mismatch", p.target)
+	}
+	return nil
+}
+
+const peerStageOwnership = ".dgx-stage"
+
+// peerStageRemote invokes one Linux bootstrap executable at a time. A
+// fixed locale makes coreutils' missing-file and collision errors unambiguous.
+type peerStageRemote struct {
+	target   string
+	recovery bool
+}
+
+func (p peerStageRemote) run(stdin io.Reader, program string, args ...string) (string, error) {
+	command := shellJoinWords(append([]string{"env", "LC_ALL=C", program}, args...))
+	var out, diagnostics bytes.Buffer
+	var code int
+	var err error
+	if p.recovery {
+		code, err = sshPeerWithRecovery(p.target, false, command, func(args []string) (int, error) {
+			// A lost connection may already have returned part of a row.
+			out.Reset()
+			diagnostics.Reset()
+			return sshRun(args, nil, &out, &diagnostics)
+		})
+	} else {
+		code, err = sshPeer(p.target, command, stdin, &out, &diagnostics)
+	}
+	if err != nil {
+		return "", fmt.Errorf("commands: peer stage %s: %s: %w", p.target, program, err)
+	}
+	if code == 0 {
+		return out.String(), nil
+	}
+	detail := strings.TrimSpace(diagnostics.String())
+	if (program == "stat" || program == "rmdir") && strings.HasSuffix(detail, ": No such file or directory") {
+		return "", os.ErrNotExist
+	}
+	if program == "mkdir" && strings.HasSuffix(detail, ": File exists") {
+		return "", os.ErrExist
+	}
+	return "", fmt.Errorf("commands: peer stage %s: %s (exit %d): %s", p.target, program, code, detail)
+}
+
+func (p peerStageRemote) uid() (uint64, error) {
+	output, err := p.run(nil, "id", "-u")
+	if err != nil {
+		return 0, err
+	}
+	uid, err := strconv.ParseUint(strings.TrimSuffix(output, "\n"), 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("commands: peer stage %s: invalid user id", p.target)
+	}
+	return uid, nil
+}
+
+type peerStageStat struct {
+	mode, uid, size, links uint64
+}
+
+func (s peerStageStat) ownedDir(uid uint64, forbiddenMode uint64) bool {
+	return s.mode&0o170000 == 0o040000 && s.mode&forbiddenMode == 0 && s.uid == uid
+}
+
+func (p peerStageRemote) stat(path string) (peerStageStat, error) {
+	output, err := p.run(nil, "stat", "-c", "%f %u %s %h", "--", path)
+	if err != nil {
+		return peerStageStat{}, err
+	}
+	fields := strings.Fields(output)
+	if len(fields) == 4 {
+		mode, modeErr := strconv.ParseUint(fields[0], 16, 32)
+		uid, uidErr := strconv.ParseUint(fields[1], 10, 32)
+		size, sizeErr := strconv.ParseUint(fields[2], 10, 64)
+		links, linksErr := strconv.ParseUint(fields[3], 10, 64)
+		if modeErr == nil && uidErr == nil && sizeErr == nil && linksErr == nil {
+			return peerStageStat{mode: mode, uid: uid, size: size, links: links}, nil
+		}
+	}
+	return peerStageStat{}, fmt.Errorf("commands: peer stage %s: invalid metadata for %q", p.target, path)
+}
+
+func (p peerStageRemote) mkdir(path string) error {
+	_, err := p.run(nil, "mkdir", "-m", "0700", "--", path)
+	return err
+}
+
+func (p peerStageRemote) rmdir(path string) error {
+	_, err := p.run(nil, "rmdir", "--", path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
+}
+
+var peerStageDirName = regexp.MustCompile(`^peer\.dgx[0-9a-f]{32}$`)
+
+func validPeerStageDir(dir string) bool {
+	return filepath.IsAbs(dir) && filepath.Clean(dir) == dir &&
+		filepath.Base(filepath.Dir(dir)) == ".spark-pair-logs" &&
+		peerStageDirName.MatchString(filepath.Base(dir)) && !strings.ContainsAny(dir, "\n\r\x00")
+}
+
+func validPeerBinaryPath(path string) bool {
+	dir := filepath.Dir(path)
+	return path == filepath.Join(dir, "dgx") && validPeerStageDir(dir)
 }
 
 // peerRunBinary runs one internal command on the staged peer binary under
@@ -182,15 +368,6 @@ func peerRunBinary(target, runID, base string, stdin io.Reader, stdout, stderr i
 	return sshPeer(target, cmd, stdin, stdout, stderr)
 }
 
-// peerBash runs one bash snippet on target over ssh with printf-style args
-// (the oracle's _run-command provisional bash -c form, minus the
-// transaction-context wrapper; callers needing SPARK_RUN_ID should prefer
-// peerRunBinary).
-func peerBash(target, script string, stdin io.Reader, stdout, stderr io.Writer, args ...string) (int, error) {
-	remote := shellJoinWords(append([]string{"bash", "-c", script}, args...))
-	return sshPeer(target, remote, stdin, stdout, stderr)
-}
-
 // sshPeerTTY runs one remote command with a PTY (-t) so the peer's sudo
 // password prompt can reach the controlling terminal. Non-TTY peers keep
 // the default sshPeer path.
@@ -200,25 +377,53 @@ func sshPeerTTY(target string, tty bool, remote string, stdin io.Reader, stdout,
 		return -1, err
 	}
 	args := append(base, remote)
-	return sshkit.Run(args, stdin, stdout, stderr)
+	return sshRun(args, stdin, stdout, stderr)
+}
+
+// sshPeerRecovery keeps strict host-key checking when recovery has to
+// reconnect after the peer changes its authorized keys.
+func sshPeerRecovery(target string, tty bool, remote string, stderr io.Writer) (int, error) {
+	return sshPeerWithRecovery(target, tty, remote, func(args []string) (int, error) {
+		return sshRun(args, nil, io.Discard, stderr)
+	})
+}
+
+func sshPeerWithRecovery(target string, tty bool, remote string, run func([]string) (int, error)) (int, error) {
+	base, err := peerBaseArgsWithTTY(target, tty)
+	if err != nil {
+		return -1, err
+	}
+	code, err := run(append(base, remote))
+	if err == nil {
+		return code, nil
+	}
+	fallback := make([]string, 0, len(base))
+	for i := 0; i < len(base); i++ {
+		if i+1 < len(base) && (base[i] == "-i" ||
+			base[i] == "-o" && (base[i+1] == "BatchMode=yes" || base[i+1] == "IdentitiesOnly=yes")) {
+			i++
+			continue
+		}
+		fallback = append(fallback, base[i])
+	}
+	if len(fallback) < len(base) {
+		return run(append(fallback, remote))
+	}
+	return code, err
 }
 
 // peerBaseArgsWithTTY adds -t before the destination when tty is set. The
 // SDK transport maps -t to RequestPty on the session channel.
 func peerBaseArgsWithTTY(target string, tty bool) ([]string, error) {
-	priv, _ := SharedKeyPaths(os.Getenv("HOME"))
-	useKey := false
-	if _, err := os.Stat(priv); err == nil {
-		useKey = true
-	}
-	base, err := sshkit.BaseArgs(priv, useKey)
+	base, err := peerBaseArgs(target)
 	if err != nil {
 		return nil, err
 	}
 	if tty {
-		base = append(base, "-t")
+		destination := base[len(base)-1]
+		base = append(base[:len(base)-1], "-t", destination)
 	}
-	return append(base, peerUser()+"@"+target), nil
+	return base, nil
 }
 
 // peerRunBinaryTTY runs one internal command on the staged peer binary
@@ -231,49 +436,6 @@ func peerRunBinaryTTY(target, runID, base string, stdin io.Reader, stdout, stder
 	return sshPeerTTY(target, true, cmd, stdin, stdout, stderr)
 }
 
-// peerRollbackInverse builds the coordinator-side rollback inverse for one
-// staged peer (oracle rollback_peer): ssh to the peer and run its staged
-// binary's recover as coordinator. The inverse runs through the
-// local rollback's bash replay, so it is a plain shell word string.
-// X5: shared key, keepalives and a PTY match the oracle.
-func peerRollbackInverse(target, dgxPath, runID string) string {
-	remote := shellJoinWords([]string{dgxPath, "recover", runID, "--coordinator"})
-	args := []string{"ssh", "-t", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
-		"-o", "ConnectTimeout=8", "-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3"}
-	if priv, _ := SharedKeyPaths(os.Getenv("HOME")); priv != "" {
-		if _, err := os.Stat(priv); err == nil {
-			args = append(args, "-i", priv, "-o", "IdentitiesOnly=yes")
-		}
-	}
-	args = append(args, peerUser()+"@"+target, remote)
-	return shellJoinWords(args)
-}
-
-// ensureSharedKeyConfigBlock writes the ~/.ssh/config block that picks the
-// shared key for fabric hosts, so peer undo can log in after revocation.
-// The Host list scopes to fabric aliases, never "*".
-func ensureSharedKeyConfigBlock() error {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return err
-	}
-	dir := filepath.Join(home, ".ssh")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return err
-	}
-	path := filepath.Join(dir, "config")
-	block := "# spark-pair-begin\n# Limit automatic key selection to fabric hosts.\nHost *-cx0 *-cx1 *-cx2 *-cx3 *-mgmt\n    IdentityFile ~/.ssh/id_ed25519_shared\n    IdentitiesOnly yes\n# spark-pair-end\n"
-	raw, err := os.ReadFile(path)
-	text := string(raw)
-	if err == nil && strings.Contains(text, "# spark-pair-begin") {
-		// Replace the managed block idempotently via the same strip the
-		// purge path uses.
-		text = removeManagedBlock(text)
-	}
-	text += block
-	return os.WriteFile(path, []byte(text), 0o600)
-}
-
 // stagedPeersPath is the persisted staged-peer list inside the run dir,
 // so an accepted recovery can resume the commit round in a new process.
 func stagedPeersPath(tr *tx.Tx) string {
@@ -281,43 +443,46 @@ func stagedPeersPath(tr *tx.Tx) string {
 }
 
 // saveStagedPeers persists the in-memory staged map into the run dir.
-func saveStagedPeers(tr *tx.Tx) {
+func saveStagedPeers(tr *tx.Tx) error {
 	if tr == nil || tr.RunDir == "" || len(peerStaged) == 0 {
-		return
+		return nil
 	}
 	var b strings.Builder
-	for target, dgxPath := range peerStaged {
+	for _, target := range stagedPeerTargets() {
 		b.WriteString(target)
 		b.WriteByte('\t')
-		b.WriteString(dgxPath)
+		b.WriteString(peerStaged[target])
 		b.WriteByte('\n')
 	}
-	_ = os.WriteFile(stagedPeersPath(tr), []byte(b.String()), 0o600)
+	return atomic.Publish(stagedPeersPath(tr), []byte(b.String()), "")
 }
 
-// loadStagedPeers restores the staged map from the run dir when it is empty
-// (a recovery process). Returns true when a persisted list was found.
-func loadStagedPeers(tr *tx.Tx) bool {
-	if tr == nil || len(peerStaged) != 0 {
-		return len(peerStaged) != 0
+// loadStagedPeers restores the staged map when a recovery process starts.
+func loadStagedPeers(tr *tx.Tx) error {
+	if tr == nil || tr.RunDir == "" || len(peerStaged) != 0 {
+		return nil
 	}
 	raw, err := os.ReadFile(stagedPeersPath(tr))
-	if err != nil {
-		return false
+	if os.IsNotExist(err) {
+		return nil
 	}
-	loaded := false
+	if err != nil {
+		return err
+	}
+	staged := make(map[string]string)
 	for _, line := range strings.Split(string(raw), "\n") {
 		if line == "" {
 			continue
 		}
 		target, dgxPath, ok := strings.Cut(line, "\t")
-		if !ok || target == "" || dgxPath == "" {
-			continue
+		if !ok || target == "" || strings.ContainsAny(target, "\t\n\r\x00") ||
+			!validPeerBinaryPath(dgxPath) || staged[target] != "" {
+			return fmt.Errorf("invalid staged peer entry in %s", stagedPeersPath(tr))
 		}
-		peerStaged[target] = dgxPath
-		loaded = true
+		staged[target] = dgxPath
 	}
-	return loaded
+	peerStaged = staged
+	return nil
 }
 
 // PrepareRound asks every staged peer to vote (the oracle's
@@ -330,33 +495,72 @@ func loadStagedPeers(tr *tx.Tx) bool {
 //
 // Returns: 0 when every staged peer voted yes; 1 otherwise.
 func PrepareRound(tr *tx.Tx, stderr io.Writer) int {
-	loadStagedPeers(tr)
-	saveStagedPeers(tr)
+	if err := saveStagedPeers(tr); err != nil {
+		_, _ = fmt.Fprintf(stderr, "record staged peers: %v\n", err)
+		return 1
+	}
+	pending, err := meshGuardPending(tr)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+	run := peerRunBinary
+	if pending {
+		run = peerRunBinaryTTY
+	}
+	started := time.Now()
 	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
-	for target, dgxPath := range peerStaged {
-		code, err := peerRunBinary(target, tr.RunID, base, nil, io.Discard, stderr, dgxPath, "_prepare-commit")
+	for _, target := range stagedPeerTargets() {
+		code, err := run(target, tr.RunID, base, nil, io.Discard, stderr, peerStaged[target], "_prepare-commit")
 		if err != nil || code != 0 {
 			_, _ = fmt.Fprintf(stderr, "commands: commit vote %s failed (exit %d): %v\n", target, code, err)
 			return 1
 		}
 	}
+	if err := meshGuardPhase(realRunner{}, tr, "prepare"); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if pending && time.Since(started) >= 14*time.Minute {
+		_, _ = fmt.Fprintln(stderr, "Mesh prepare exceeded its decision window.")
+		return 1
+	}
 	return 0
 }
 
-// CommitRound runs the transaction commit round: every staged peer commits
-// via _commit-local (the oracle's transaction_cleanup round), after the
-// coordinator accepted.
+// CommitRound commits the coordinator's mesh guard and every staged peer
+// after the coordinator accepts. It attempts every peer even if the guard
+// or another peer reports an error.
 //
 // Args: tr is the coordinator's held transaction; stderr receives
 // diagnostics.
 //
-// Returns: 0 when every staged peer committed; 1 otherwise.
+// Returns: 0 when the guard and every staged peer committed; 1 otherwise.
 func CommitRound(tr *tx.Tx, stderr io.Writer) int {
-	loadStagedPeers(tr)
+	if err := loadStagedPeers(tr); err != nil {
+		_, _ = fmt.Fprintf(stderr, "load staged peers: %v\n", err)
+		return 1
+	}
+	return commitRound(realRunner{}, tr, stderr)
+}
+
+func commitRound(r runner, tr *tx.Tx, stderr io.Writer) int {
+	pending, guardErr := meshGuardPending(tr)
+	tty := pending || guardErr != nil
+	if pending {
+		guardErr = meshGuardCall(r, nil, "commit", tr.RunID)
+	}
+	if guardErr != nil {
+		_, _ = fmt.Fprintln(stderr, guardErr)
+	}
+	run := peerRunBinary
+	if tty {
+		run = peerRunBinaryTTY
+	}
 	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
-	failed := false
-	for target, dgxPath := range peerStaged {
-		code, err := peerRunBinary(target, tr.RunID, base, nil, io.Discard, stderr, dgxPath, "_commit-local")
+	failed := guardErr != nil
+	for _, target := range stagedPeerTargets() {
+		code, err := run(target, tr.RunID, base, nil, io.Discard, stderr, peerStaged[target], "_commit-local")
 		if err != nil || code != 0 {
 			_, _ = fmt.Fprintf(stderr, "Accepted configuration; cleanup pending on %s.\n", target)
 			failed = true
@@ -369,18 +573,61 @@ func CommitRound(tr *tx.Tx, stderr io.Writer) int {
 }
 
 // ResumeAcceptedCleanup resumes transaction_cleanup for an accepted run
-// after a coordinator crash: peer commits, then serving retained cleanup.
-// The caller finishes with Rollback (accepted done + delete) only when this
+// after a coordinator crash. It commits the peers and cleans up serving
+// and MTU state before retiring the peer executables.
+// The caller records accepted done and drops snapshots only when this
 // returns 0; a failure leaves the run accepted for retry.
 func ResumeAcceptedCleanup(tr *tx.Tx, stderr io.Writer) int {
-	loadStagedPeers(tr)
-	if CommitRound(tr, stderr) != 0 {
+	return resumeAcceptedCleanup(realRunner{}, tr, stderr)
+}
+
+func resumeAcceptedCleanup(r runner, tr *tx.Tx, stderr io.Writer) int {
+	if err := loadStagedPeers(tr); err != nil {
+		_, _ = fmt.Fprintf(stderr, "load staged peers: %v\n", err)
 		return 1
 	}
-	if ServingCommit(tr, stderr) != 0 {
+	if tr.Finalized {
+		return cleanupPeerStaged(tr.RunDir, stagedPeerTargets(), stderr)
+	}
+	marker := filepath.Join(tr.RunDir, "peer-retire-ready")
+	ready, err := os.ReadFile(marker)
+	switch {
+	case os.IsNotExist(err):
+		if commitRound(r, tr, stderr) != 0 {
+			return 1
+		}
+		if ServingCommit(tr, stderr) != 0 || MtuSweepCommit(tr, stderr) != 0 {
+			return 1
+		}
+		if len(peerStaged) == 0 {
+			return 0
+		}
+		if err := atomic.Publish(marker, []byte(tr.RunID+"\n"), ""); err != nil {
+			_, _ = fmt.Fprintf(stderr, "prepare peer retirement: %v\n", err)
+			return 1
+		}
+	case err != nil || string(ready) != tr.RunID+"\n":
+		_, _ = fmt.Fprintf(stderr, "invalid peer retirement record for run %s\n", tr.RunID)
 		return 1
 	}
-	if MtuSweepCommit(tr, stderr) != 0 {
+	return cleanupPeerStaged(tr.RunDir, stagedPeerTargets(), stderr)
+}
+
+// CommitRun votes, accepts and completes cleanup for an armed coordinator
+// run. The caller owns rollback on failure before the accepted decision.
+func CommitRun(tr *tx.Tx, stderr io.Writer) int {
+	if commandContext().Err() != nil || PrepareRound(tr, stderr) != 0 || commandContext().Err() != nil {
+		return 1
+	}
+	if err := tr.Accept(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "dgx: accept: %v\n", err)
+		return 1
+	}
+	if ResumeAcceptedCleanup(tr, stderr) != 0 || commandContext().Err() != nil {
+		return 1
+	}
+	if err := tr.CleanupAccepted(); err != nil {
+		_, _ = fmt.Fprintf(stderr, "dgx: cleanup: %v\n", err)
 		return 1
 	}
 	return 0
@@ -389,7 +636,7 @@ func ResumeAcceptedCleanup(tr *tx.Tx, stderr io.Writer) int {
 // peerStageOnly stages the binary on a peer WITHOUT arming a peer run
 // (X7/O5: purge copies the tool only, never peer_prepare).
 func peerStageOnly(target string) (string, error) {
-	dgxPath, _, err := stagePeerBinary(target)
+	dgxPath, err := stagePeerBinary(target)
 	if err != nil {
 		return "", err
 	}
@@ -397,20 +644,163 @@ func peerStageOnly(target string) (string, error) {
 	return dgxPath, nil
 }
 
-// cleanupPeerStaged removes staged binaries from peers after the run (X8:
-// cleanup_peer_scripts equivalent).
-func cleanupPeerStaged(targets []string, stderr io.Writer) {
+func stageRunPeer(tr *tx.Tx, target string) (string, error) {
+	if dgxPath := peerStaged[target]; dgxPath != "" {
+		return dgxPath, nil
+	}
+	dgxPath, err := stagePeerBinaryWithRecovery(target, tr)
+	if err != nil {
+		return "", err
+	}
+	peerStaged[target] = dgxPath
+	return dgxPath, nil
+}
+
+func stagedPeerTargets() []string {
+	targets := make([]string, 0, len(peerStaged))
+	for target := range peerStaged {
+		targets = append(targets, target)
+	}
+	slices.Sort(targets)
+	return targets
+}
+
+var removePeerStage = func(target, dgxPath string, _ io.Writer) error {
+	if !validPeerBinaryPath(dgxPath) {
+		return fmt.Errorf("invalid staged executable path")
+	}
+	remote := peerStageRemote{target: target, recovery: true}
+	dir := filepath.Dir(dgxPath)
+	logDir := filepath.Dir(dir)
+	uid, err := remote.uid()
+	if err != nil {
+		return err
+	}
+	logInfo, err := remote.stat(logDir)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !logInfo.ownedDir(uid, 0o022) {
+		return fmt.Errorf("unsafe peer stage log directory %q", logDir)
+	}
+	sidecar := dir + ".retiring"
+	sidecarInfo, err := remote.stat(sidecar)
+	retiring := err == nil
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if retiring && !sidecarInfo.ownedDir(uid, 0o077) {
+		return fmt.Errorf("unsafe peer retirement marker %q", sidecar)
+	}
+	stageInfo, err := remote.stat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if retiring {
+			return remote.rmdir(sidecar)
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !stageInfo.ownedDir(uid, 0o077) {
+		return fmt.Errorf("unsafe peer stage directory %q", dir)
+	}
+	marker := filepath.Join(dir, peerStageOwnership)
+	owner, err := remote.stat(marker)
+	if retiring {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("peer stage %q has an inconsistent retirement marker", dir)
+		}
+	} else {
+		if errors.Is(err, os.ErrNotExist) {
+			// A lost mkdir reply may leave only the empty directory.
+			return remote.rmdir(dir)
+		}
+		if err != nil {
+			return err
+		}
+		if !owner.ownedDir(uid, 0o077) {
+			return fmt.Errorf("unsafe peer stage ownership marker %q", marker)
+		}
+		// Keep ownership recoverable until the stage itself is gone.
+		// A disconnected upload can still finish renaming a file.
+		if _, err := remote.run(nil, "mv", "-T", "--no-clobber", "--", marker, sidecar); err != nil {
+			return err
+		}
+		if _, err := remote.stat(marker); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("could not claim peer stage %q for retirement", dir)
+		}
+		claimed, err := remote.stat(sidecar)
+		if err != nil {
+			return err
+		}
+		if !claimed.ownedDir(uid, 0o077) {
+			return fmt.Errorf("unsafe peer retirement marker %q", sidecar)
+		}
+	}
+	if _, err := remote.run(nil, "rm", "-f", "--", dgxPath+".tmp", dgxPath); err != nil {
+		return err
+	}
+	if err := remote.rmdir(dir); err != nil {
+		return err
+	}
+	return remote.rmdir(sidecar)
+}
+
+// cleanupRecordedPeerStage records retirement so a retry can skip a peer
+// whose staged executable has already been removed.
+func cleanupRecordedPeerStage(runDir, target, dgxPath string, stderr io.Writer) error {
+	if runDir == "" || target == "" || !validPeerBinaryPath(dgxPath) {
+		return fmt.Errorf("invalid peer stage cleanup record")
+	}
+	marker := peerStageRetirementMarker(runDir, target, dgxPath)
+	raw, err := os.ReadFile(marker)
+	if err == nil {
+		if string(raw) != peerStageRetired {
+			return fmt.Errorf("invalid peer cleanup marker for %s", target)
+		}
+		return nil
+	}
+	if !os.IsNotExist(err) {
+		return fmt.Errorf("read peer cleanup marker for %s: %w", target, err)
+	}
+	if err := removePeerStage(target, dgxPath, stderr); err != nil {
+		return err
+	}
+	return atomic.Publish(marker, []byte(peerStageRetired), "")
+}
+
+const peerStageRetired = "removed\n"
+
+func peerStageRetirementMarker(runDir, target, dgxPath string) string {
+	return filepath.Join(runDir, "peer-retired-"+sha256Hex([]byte(target+"\x00"+dgxPath)))
+}
+
+func cleanupPeerStaged(runDir string, targets []string, stderr io.Writer) int {
+	status := 0
 	for _, target := range targets {
 		dgxPath := peerStaged[target]
 		if dgxPath == "" {
 			continue
 		}
-		dir := filepath.Dir(dgxPath)
-		script := "rm -f -- " + dir + "/dgx " + dir + "/dgx.tmp; rmdir -- " + dir
-		_, _ = peerBash(target, script, nil, io.Discard, stderr)
+		var err error
+		if runDir == "" {
+			err = removePeerStage(target, dgxPath, stderr)
+		} else {
+			err = cleanupRecordedPeerStage(runDir, target, dgxPath, stderr)
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "peer cleanup on %s: %v\n", target, err)
+			status = 1
+			continue
+		}
 		delete(peerStaged, target)
 		delete(peerPrepared, target)
 	}
+	return status
 }
 
 // ResolveRunDecision mirrors resolve_run_decision: on a prepared peer run
@@ -466,111 +856,35 @@ func ResolveRunDecision(tr *tx.Tx, stderr io.Writer) int {
 	}
 }
 
-// ReleaseRollbackOwner keeps the peer's active pointer until the
-// coordinator completes recovery (release_rollback_owner): it rewrites the
-// active file rollback cleared and notes the retained ownership.
-//
-// Args: tr is the just-recovered transaction; logDir/runID locate the
-// active file; stderr receives the ownership note.
-func ReleaseRollbackOwner(tr *tx.Tx, logDir, runID string, stderr io.Writer) {
+// RetainRollbackOwner keeps the active pointer of a peer run until the
+// coordinator authorizes release. It reports false for a local run.
+func RetainRollbackOwner(tr *tx.Tx, stderr io.Writer) (bool, error) {
 	coordinator, _ := coordinatorRoute(tr.RunDir)
 	if coordinator == "" {
-		return
+		return false, nil
 	}
-	if err := os.WriteFile(filepath.Join(logDir, "active"), []byte(runID), 0o644); err != nil {
-		_, _ = fmt.Fprintf(stderr, "dgx: recover: restore active pointer: %v\n", err)
-		return
+	if err := atomic.Publish(filepath.Join(tr.LogDir, "active"), []byte(tr.RunID+"\n"), ""); err != nil {
+		return false, fmt.Errorf("restore active pointer: %w", err)
 	}
-	_, _ = fmt.Fprintf(stderr, "Local restoration finished; run %s remains owned until %s completes recovery.\n", runID, coordinator)
+	_, _ = fmt.Fprintf(stderr, "Local restoration finished; run %s remains owned until %s completes recovery.\n", tr.RunID, coordinator)
+	return true, nil
 }
 
-// coordinatorRoute resolves the coordinator route for a peer run. It reads
-// the Go payload (<RunDir>/coordinator) first, then falls back to the
-// oracle's declare -p context (<RunDir>/context, RUN_COORDINATOR /
-// RUN_COORD_LOG_DIR) so a run started by either binary can be resolved.
+// coordinatorRoute reads the coordinator route recorded for a peer run.
 func coordinatorRoute(runDir string) (coordinator, coordLogDir string) {
 	raw, err := os.ReadFile(filepath.Join(runDir, "coordinator"))
-	if err == nil {
-		for _, line := range strings.Split(string(raw), "\n") {
-			switch {
-			case strings.HasPrefix(line, "RUN_COORDINATOR="):
-				coordinator = strings.TrimPrefix(line, "RUN_COORDINATOR=")
-			case strings.HasPrefix(line, "RUN_COORD_LOG_DIR="):
-				coordLogDir = strings.TrimPrefix(line, "RUN_COORD_LOG_DIR=")
-			}
-		}
-		if coordinator != "" && coordLogDir != "" {
-			return coordinator, coordLogDir
-		}
-	}
-	return coordinatorFromContext(runDir)
-}
-
-// coordinatorFromContext parses the declare -p lines in <RunDir>/context
-// for RUN_COORDINATOR and RUN_COORD_LOG_DIR.
-func coordinatorFromContext(runDir string) (coordinator, coordLogDir string) {
-	raw, err := os.ReadFile(filepath.Join(runDir, "context"))
 	if err != nil {
 		return "", ""
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		for _, key := range []string{"RUN_COORDINATOR=", "RUN_COORD_LOG_DIR="} {
-			idx := strings.Index(line, key)
-			if idx < 0 {
-				continue
-			}
-			value, err := unquoteContextValue(strings.TrimSpace(line[idx+len(key):]))
-			if err != nil {
-				continue
-			}
-			if key == "RUN_COORDINATOR=" {
-				coordinator = value
-			} else {
-				coordLogDir = value
-			}
+		switch {
+		case strings.HasPrefix(line, "RUN_COORDINATOR="):
+			coordinator = strings.TrimPrefix(line, "RUN_COORDINATOR=")
+		case strings.HasPrefix(line, "RUN_COORD_LOG_DIR="):
+			coordLogDir = strings.TrimPrefix(line, "RUN_COORD_LOG_DIR=")
 		}
 	}
 	return coordinator, coordLogDir
-}
-
-// unquoteContextValue decodes one declare -p value: a double-quoted string
-// with backslash escapes or a plain token.
-func unquoteContextValue(s string) (string, error) {
-	if s == "" {
-		return "", fmt.Errorf("empty")
-	}
-	var b strings.Builder
-	if strings.HasPrefix(s, "\"") {
-		for i := 1; i < len(s); i++ {
-			if s[i] == '"' {
-				return b.String(), nil
-			}
-			if s[i] == '\\' && i+1 < len(s) {
-				i++
-				switch s[i] {
-				case 'n':
-					b.WriteByte('\n')
-				case 't':
-					b.WriteByte('\t')
-				case 'r':
-					b.WriteByte('\r')
-				default:
-					b.WriteByte(s[i])
-				}
-				continue
-			}
-			b.WriteByte(s[i])
-		}
-		return b.String(), nil
-	}
-	if strings.HasPrefix(s, "'") && strings.HasSuffix(s, "'") && len(s) >= 2 {
-		return strings.ReplaceAll(s[1:len(s)-1], `'\''`, `'`), nil
-	}
-	fields := strings.Fields(s)
-	if len(fields) > 0 {
-		return fields[0], nil
-	}
-	return s, nil
 }
 
 // peerPrepareReal mirrors peer_prepare: stage the binary, journal the peer
@@ -580,37 +894,34 @@ func unquoteContextValue(s string) (string, error) {
 // target (the _check-pair-network path) reuses its staged binary and only
 // journals plus _prepare-peer; a prepared target is a no-op.
 func peerPrepareReal(r runner, tr *tx.Tx, target, runID, base string) (string, error) {
+	return peerPrepareForLayout(r, tr, target, runID, base, fabricLayout())
+}
+
+func peerPrepareForLayout(r runner, tr *tx.Tx, target, runID, base, layout string) (string, error) {
 	home := os.Getenv("HOME")
 	for _, path := range []string{filepath.Join(home, ".ssh"), filepath.Join(home, ".ssh", "known_hosts")} {
 		if _, err := snapshotDirAware(r, tr, path, false); err != nil {
 			return "", err
 		}
 	}
-	var dgxPath string
-	var err error
-	if existing, ok := peerStaged[target]; ok {
-		dgxPath = existing
-	} else {
-		dgxPath, _, err = stagePeerBinary(target)
-		if err != nil {
-			return "", err
-		}
-		peerStaged[target] = dgxPath
+	dgxPath, err := stageRunPeer(tr, target)
+	if err != nil {
+		return "", err
 	}
 	if peerPrepared[target] {
 		return dgxPath, nil
 	}
-	if err := tr.Journal(peerRollbackInverse(target, dgxPath, runID)); err != nil {
+	if err := tr.Journal("rollback_peer", target, dgxPath, runID); err != nil {
 		return "", err
 	}
 	hostname, _ := os.Hostname()
 	coordinator := hostname + ".local"
 	alias := hostname + "-cx0"
-	if fabric.ExistingFabric(fabricLayout()) {
+	if fabric.ExistingFabric(layout) {
 		coordinator = clusterControlName(hostname, true)
 		alias = coordinator
 	}
-	if fabric.DirectFabric(fabricLayout()) {
+	if fabric.DirectFabric(layout) {
 		coordinator = hostname + "-mgmt"
 		alias = coordinator
 	}

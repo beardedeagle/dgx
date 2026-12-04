@@ -62,10 +62,10 @@ func readFileOr(path, fallback string) string {
 	return strings.TrimSpace(string(raw))
 }
 
-// isEnabledLine captures systemctl is-enabled (exit ignored, || true).
+// isEnabledLine reports enablement for the doctor summary.
 func isEnabledLine(unit string) string {
-	out, _ := runLocal("systemctl", "is-enabled", unit)
-	return strings.TrimSpace(out)
+	enabled, _, _ := (realRunner{}).serviceState(unit)
+	return enabled
 }
 
 // detectIfaces reads the Up RDMA interfaces from sysfs, dying the

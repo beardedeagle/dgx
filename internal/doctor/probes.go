@@ -8,7 +8,9 @@
 package doctor
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -106,111 +108,75 @@ func icmpChecksum(data []byte) uint16 {
 	return ^uint16(sum)
 }
 
-// Ping sends one IPv4 ICMP echo request to host and reports whether a
-// matching echo reply arrives within the timeout. It replaces the
-// original implementation's `ping -c 1 -W 2 $host` (reachable boolean)
-// and, with the jumbo arguments, its
-// `ping -M do -s 8972 -c 1 -W 2 $host` check. Size is the payload size
-// (ping -s): 0 selects the default small payload, except when jumbo is
-// set, where 0 selects DefaultJumboPayload. Jumbo mirrors -M do's
-// sizing intent; the don't-fragment bit itself has no standard-library
-// setter on a raw packet connection and is not set (see gaps in the
-// package-level wiring notes).
-//
-// Args: host is an IPv4 literal or hostname; timeout bounds the wait
-// (<=0 uses DefaultPingTimeout); size is the payload in bytes (<0 is an
-// error); jumbo is the jumbo-frame probe spelling.
-//
-// Returns: (true, nil) when a reply with the request's id/sequence
-// arrives in time. Resolution failures, socket errors (including the
-// raw-socket permission error on hosts without
-// net.ipv4.ping_group_range) and timeouts all read as (false, nil) —
-// the original implementation maps every ping failure, usage or
-// network, to a nonzero exit — so callers branch on the bool alone. An
-// error is returned only for invalid arguments (empty host, negative
-// size).
+// Ping sends one IPv4 ICMP echo request and reports whether host returns
+// the corresponding reply. The timeout includes resolution. Size is the
+// payload in bytes, or zero for the default (56 bytes, 8972 for jumbo).
+// Jumbo probes require a socket that can prohibit IPv4 fragmentation.
+// Invalid arguments return errors, and network failures return false.
 func Ping(host string, timeout time.Duration, size int, jumbo bool) (bool, error) {
 	if host == "" {
 		return false, fmt.Errorf("doctor: ping: empty host")
 	}
-	if size < 0 {
-		return false, fmt.Errorf("doctor: ping: negative size %d", size)
+	if size < 0 || size > 65507 {
+		return false, fmt.Errorf("doctor: ping: invalid payload size %d", size)
 	}
 	if timeout <= 0 {
 		timeout = DefaultPingTimeout
 	}
-	payloadSize := size
-	if jumbo && payloadSize == 0 {
-		payloadSize = DefaultJumboPayload
+	if size == 0 {
+		size = 56
+		if jumbo {
+			size = DefaultJumboPayload
+		}
 	}
-	dst, err := net.ResolveIPAddr("ip4", host)
+	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithDeadline(context.Background(), deadline)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip4", host)
+	if err != nil || len(ips) == 0 {
+		return false, nil
+	}
+	conn, id, err := pingSocket(jumbo)
 	if err != nil {
 		return false, nil
 	}
-	conn, err := net.ListenPacket("ip4:icmp", "0.0.0.0")
-	if err != nil {
-		// O6: unprivileged fallback (ping needs root): a UDP connect
-		// distinguishes host-up from unreachable, matching the oracle's
-		// check verdicts without a new dependency.
-		return udpFallback(dst, timeout), nil
-	}
 	defer func() { _ = conn.Close() }()
-	id := uint16(os.Getpid() & 0xffff)
-	req := encodeICMPEcho(id, 1, make([]byte, payloadSize))
-	if pingOnce(conn, dst, id, 1, req, timeout) {
-		return true, nil
+	dst := net.Addr(&net.IPAddr{IP: ips[0]})
+	if _, datagram := conn.LocalAddr().(*net.UDPAddr); datagram {
+		dst = &net.UDPAddr{IP: ips[0]}
 	}
-	// Jumbo DF note: the stdlib cannot set DF on a raw socket; the payload
-	// size is the portable part (see package docs).
-	return false, nil
+	payload := make([]byte, size)
+	rand.Read(payload)
+	return pingOnce(conn, dst, id, 1, encodeICMPEcho(id, 1, payload), time.Until(deadline)), nil
 }
 
-// udpFallback probes host reachability with an unprivileged UDP
-// datagram: send one byte and wait for the ICMP port-unreachable reply.
-// A prompt error (refused/unreachable) means the host is up; a timeout
-// means down or filtered. Dial alone would succeed with any route and
-// send nothing, so it cannot distinguish the two.
-func udpFallback(dst *net.IPAddr, timeout time.Duration) bool {
-	conn, err := net.DialTimeout("udp", net.JoinHostPort(dst.String(), "22"), timeout)
-	if err != nil {
-		return false
+func pingAddressIP(addr net.Addr) net.IP {
+	switch addr := addr.(type) {
+	case *net.IPAddr:
+		return addr.IP
+	case *net.UDPAddr:
+		return addr.IP
 	}
-	defer func() { _ = conn.Close() }()
-	if _, err := conn.Write([]byte{0}); err != nil {
-		return false
-	}
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
-	buf := make([]byte, 1)
-	_, err = conn.Read(buf)
-	if err == nil {
-		return true
-	}
-	var nerr net.Error
-	if errors.As(err, &nerr) && nerr.Timeout() {
-		return false
-	}
-	return true
+	return nil
 }
 
-// pingOnce writes one encoded echo request and drains replies until a
-// matching id/sequence arrives or the read deadline expires. Foreign
-// packets (different id, malformed bytes, non-reply types) are skipped
-// in place — the original implementation runs a single ping, so no
-// second probe is ever sent. The bool is the only outcome: any error
-// from here means no reply arrived.
-func pingOnce(conn net.PacketConn, dst *net.IPAddr, id, seq uint16, req []byte, timeout time.Duration) bool {
-	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+// The size, nonce and source also identify the request when several raw
+// sockets in the process use the same ICMP identifier.
+func pingOnce(conn net.PacketConn, dst net.Addr, id, seq uint16, req []byte, timeout time.Duration) bool {
+	if timeout <= 0 || conn.SetDeadline(time.Now().Add(timeout)) != nil {
+		return false
+	}
 	if _, err := conn.WriteTo(req, dst); err != nil {
 		return false
 	}
-	_ = conn.SetReadDeadline(time.Now().Add(timeout))
 	buf := make([]byte, 65536)
 	for {
-		n, _, err := conn.ReadFrom(buf)
+		n, source, err := conn.ReadFrom(buf)
 		if err != nil {
 			return false
 		}
-		if rid, rseq, ok := parseICMPEchoReply(buf[:n]); ok && rid == id && rseq == seq {
+		if rid, rseq, ok := parseICMPEchoReply(buf[:n]); ok && rid == id && rseq == seq &&
+			pingAddressIP(source).Equal(pingAddressIP(dst)) && bytes.Equal(buf[icmpHeaderSize:n], req[icmpHeaderSize:]) {
 			return true
 		}
 	}

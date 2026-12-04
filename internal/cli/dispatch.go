@@ -1,12 +1,14 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,7 +28,7 @@ var commandNames = map[string]bool{
 	"_commit-local": true, "_state-publish": true, "_grant-local": true,
 	"_trust-local": true, "_check-pair-network": true, "_register-existing": true,
 	"_verify-existing": true, "_docker-group": true, "_refresh-env": true,
-	"_sync-receive": true, "_forward": true,
+	"_sync-receive": true, "_forward": true, "_undo": true, "_restore-snapshot": true,
 	// User-facing commands:
 	"install-deps": true, "pair": true, "self": true, "grant": true,
 	"bench": true, "harden-sudo": true, "harden-sshd": true,
@@ -70,24 +72,7 @@ var tailOptOuts = map[string]bool{
 // tail runs: the run is accepted on success and rolled back on failure. The
 // transaction-context internals (_run-command, recover, ...) skip
 // the tail, like the original implementation does.
-func Run(argv []string, stdout, stderr io.Writer) int {
-	// Interrupt handling (the oracle's INT/TERM traps): a signal prints
-	// the interruption line, rolls back the held run, then the process
-	// exits 130. HUP is owned by _client-serve alone, as in the oracle.
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
-	defer signal.Stop(sigCh)
-	go func() {
-		sig := <-sigCh
-		_, _ = fmt.Fprintln(stderr, "")
-		_, _ = fmt.Fprintln(stderr, "Interrupted; rolling back.")
-		if held := tx.HeldTx(); held != nil {
-			_ = held.Rollback(held.LogFile, stderr)
-			held.Release()
-		}
-		os.Exit(signalExitCode(sig))
-	}()
-
+func Run(argv []string, stdout, stderr io.Writer) (exitCode int) {
 	if len(argv) == 0 {
 		writef(stdout, "%s", Usage())
 		return 1
@@ -101,10 +86,90 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 	case "help", "--help", "-h":
 		writef(stdout, "%s", Usage())
 		return 0
+	case "_docker-access":
+		return commands.DockerAccess(argv[1:], os.Stdin, stdout, stderr)
+	case "_serving-start":
+		return commands.ServingStart(argv[1:], stdout, stderr)
+	case "_serving-probe":
+		return commands.ServingProbe(os.Stdin, stdout, stderr)
+	case "_service-control":
+		return commands.ServiceControl(argv[1:], stderr)
+	case "_mesh-guard":
+		return commands.MeshGuard(argv[1:], os.Stdin, stderr)
+	case "_mesh-probe":
+		return commands.MeshProbe(argv[1:], stderr)
+	case "_nccl-rank":
+		return commands.NCCLRank(argv[1:], stderr)
+	case "_existing-inventory":
+		if len(argv) != 1 {
+			return 2
+		}
+		return commands.ExistingInventory(stdout, stderr)
+	case "_bench-endpoint":
+		return commands.BenchEndpoint(argv[1:], os.Stdin, stdout, stderr)
+	case "_run-command":
+		if len(argv) > 1 && argv[1] == "preview" {
+			return commands.RunCommand(argv[1:], os.Stdin, stdout, stderr)
+		}
 	}
-	if os.Getenv("SPARK_DEBUG") != "" {
-		writef(stderr, "+ dgx %s\n", cmd)
+
+	var trace io.Writer
+	if os.Getenv("SPARK_DEBUG") == "1" {
+		// Subprocess traces can arrive from worker goroutines while a
+		// handler is writing to the command's streams.
+		var mu sync.Mutex
+		stdout = synchronizedWriter{mu: &mu, Writer: stdout}
+		stderr = synchronizedWriter{mu: &mu, Writer: stderr}
+		trace = stderr
+		label := "unknown command"
+		if commandNames[cmd] {
+			label = cmd
+		}
+		writef(trace, "+ dgx %s\n", label)
+		defer func() { writef(trace, "+ dgx %s: exit %d\n", label, exitCode) }()
 	}
+
+	// Only the command goroutine may decide, release, or replay a run.
+	// A signal cancels new work and interrupts input while in-flight local
+	// mutations finish. Rolling back earlier could undo the preimage before
+	// the command or a privileged child finishes applying its change.
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if cmd == "_client-serve" {
+		signals = append(signals, syscall.SIGHUP)
+	}
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, signals...)
+	defer signal.Stop(sigCh)
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	restoreContext := commands.SetCommandContext(ctx, trace)
+	input := &interruptibleInput{ctx: ctx, source: os.Stdin}
+	defer input.close()
+	go func() {
+		select {
+		case sig := <-sigCh:
+			cancel(commandSignal{sig})
+		case <-ctx.Done():
+		}
+	}()
+	defer func() {
+		restoreContext()
+		cause, interrupted := context.Cause(ctx).(commandSignal)
+		if !interrupted {
+			return
+		}
+		if cause.Signal != syscall.SIGHUP {
+			writef(stderr, "\nInterrupted; rolling back.\n")
+		}
+		if held := tx.HeldTx(); held != nil {
+			if held.Decision != tx.DecisionAccepted {
+				_ = held.Rollback(held.LogFile, stderr)
+			}
+			held.Release()
+		}
+		exitCode = signalExitCode(cause.Signal)
+	}()
+
 	// Per-command log (the oracle tees all output to
 	// <LOG_DIR>/<time>-<pid>-<cmd>.log): lazily created on first write
 	// under the resolved log directory. Version and help return before
@@ -136,11 +201,11 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		case "grant":
 			return commands.Grant(argv[1:], stdout, stderr)
 		case "_grant-local":
-			return commands.GrantLocal(os.Stdin, stdout, stderr)
+			return commands.GrantLocal(input, stdout, stderr)
 		case "_state-publish":
-			return commands.StatePublish(argv[1:], os.Stdin, stdout, stderr)
+			return commands.StatePublish(argv[1:], input, stdout, stderr)
 		case "_run-command":
-			return commands.RunCommand(argv[1:], os.Stdin, stdout, stderr)
+			return commands.RunCommand(argv[1:], input, stdout, stderr)
 		case "bench":
 			return commands.Bench(argv[1:], stdout, stderr)
 		case "autotune":
@@ -172,7 +237,7 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		case "_forward":
 			return commands.Forward(argv[1:], stdout, stderr)
 		case "_client-serve":
-			return commands.ClientServe(argv[1:], os.Stdin, stdout, stderr)
+			return commands.ClientServe(argv[1:], input, stdout, stderr)
 		case "sync-models":
 			return commands.SyncModels(argv[1:], stdout, stderr)
 		case "tune-inference":
@@ -184,7 +249,7 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 		case "_commit-local":
 			return commands.CommitLocal(stdout, stderr)
 		case "_trust-local":
-			return commands.TrustLocal(os.Stdin, stdout, stderr)
+			return commands.TrustLocal(input, stdout, stderr)
 		case "_check-pair-network":
 			return commands.CheckPairNetwork(argv[1:], stdout, stderr)
 		case "_register-existing":
@@ -200,7 +265,7 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 			if len(argv) > 1 {
 				dest = argv[1]
 			}
-			return commands.SyncReceive(dest, os.Stdin, stdout, stderr)
+			return commands.SyncReceive(dest, input, stdout, stderr)
 		case "_undo":
 			return commands.Undo(argv[1:], stdout, stderr)
 		case "tune-sysctl":
@@ -245,10 +310,60 @@ func Run(argv []string, stdout, stderr io.Writer) int {
 	// Transaction tail for commands that armed a run: accept on success,
 	// roll back on failure. Peer runs (SPARK_RUN_ID set) wait for the
 	// coordinator's vote, exactly like the oracle's SPARK_RUN_ID gate.
-	if tailOptOuts[cmd] || os.Getenv("SPARK_RUN_ID") != "" {
+	if ctx.Err() != nil || tailOptOuts[cmd] || os.Getenv("SPARK_RUN_ID") != "" {
 		return code
 	}
+	if trace != nil && tx.HeldTx() != nil {
+		writef(trace, "+ dgx finalize transaction (command exit %d)\n", code)
+	}
 	return finishTail(code, stderr)
+}
+
+type synchronizedWriter struct {
+	mu *sync.Mutex
+	io.Writer
+}
+
+func (w synchronizedWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.Writer.Write(p)
+}
+
+type commandSignal struct{ os.Signal }
+
+func (s commandSignal) Error() string { return s.String() }
+
+// An inherited stdin descriptor can stay blocked after Close. A pipe lets
+// the handler stop reading without closing the user's terminal descriptor.
+type interruptibleInput struct {
+	ctx    context.Context
+	source io.Reader
+	reader *io.PipeReader
+	stop   func() bool
+}
+
+func (in *interruptibleInput) Read(buf []byte) (int, error) {
+	if err := in.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if in.reader == nil {
+		reader, writer := io.Pipe()
+		in.reader = reader
+		in.stop = context.AfterFunc(in.ctx, func() { _ = reader.CloseWithError(in.ctx.Err()) })
+		go func() {
+			_, err := io.Copy(writer, in.source)
+			_ = writer.CloseWithError(err)
+		}()
+	}
+	return in.reader.Read(buf)
+}
+
+func (in *interruptibleInput) close() {
+	if in.reader != nil {
+		in.stop()
+		_ = in.reader.Close()
+	}
 }
 
 // finishTail runs the transaction tail for the given handler exit code:
@@ -265,31 +380,14 @@ func finishTail(code int, stderr io.Writer) int {
 		return 1
 	}
 	if code == 0 {
-		if commands.PrepareRound(held, stderr) != 0 {
-			_ = held.Rollback(held.LogFile, stderr)
-			return 1
-		}
-		if err := held.Accept(); err != nil {
+		if commands.CommitRun(held, stderr) != 0 {
 			commitFailure(held, stderr)
-			return 1
-		}
-		if commands.CommitRound(held, stderr) != 0 {
-			return 1
-		}
-		if commands.ServingCommit(held, stderr) != 0 {
-			return 1
-		}
-		if commands.MtuSweepCommit(held, stderr) != 0 {
-			return 1
-		}
-		if err := held.CleanupAccepted(); err != nil {
-			writef(stderr, "dgx: cleanup: %s\n", err.Error())
 			return 1
 		}
 		return 0
 	}
 	// Command failed: rollback (original implementation's on_err -> rollback_run).
-	_ = held.Rollback(held.LogFile, stderr)
+	commitFailure(held, stderr)
 	return code
 }
 
@@ -330,6 +428,8 @@ func signalExitCode(sig os.Signal) int {
 	switch sig {
 	case os.Interrupt, syscall.SIGTERM:
 		return 130
+	case syscall.SIGHUP:
+		return 129
 	default:
 		return 1
 	}
@@ -407,18 +507,11 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 
 	logDir := tx.LogDirFor(os.Getenv("HOME"))
 	if coordinator {
-		_, runErr := os.Stat(filepath.Join(logDir, "run-"+runID))
-		_, accErr := os.Stat(filepath.Join(logDir, "accepted-"+runID))
-		if runErr != nil && accErr != nil {
-			// Coordinator recovery without local snapshots succeeds early.
-			return 0
-		}
-	}
-	// A finished accepted run (accepted done, artifacts already dropped)
-	// needs no work on a second recovery.
-	if raw, err := os.ReadFile(filepath.Join(logDir, "decision-"+runID)); err == nil && strings.TrimSuffix(string(raw), "\n") == runID+" accepted done" {
-		if _, err := os.Stat(filepath.Join(logDir, "accepted-"+runID)); err != nil {
-			if _, err := os.Stat(filepath.Join(logDir, "run-"+runID)); err != nil {
+		_, runErr := os.Lstat(filepath.Join(logDir, "run-"+runID))
+		_, accErr := os.Lstat(filepath.Join(logDir, "accepted-"+runID))
+		if os.IsNotExist(runErr) && os.IsNotExist(accErr) {
+			decision, _, err := tx.DecisionRecord(logDir, runID)
+			if err == nil && decision != tx.DecisionAccepted {
 				return 0
 			}
 		}
@@ -429,6 +522,9 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 		return 1
 	}
 	defer tr.Release()
+	if tr.Finalized && tr.RunDir == "" {
+		return 0
+	}
 
 	// A prepared run is waiting on the coordinator's vote: resolve it
 	// before any local action (resolve_run_decision).
@@ -452,8 +548,14 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 				return 0
 			}
 			if !coordinator {
-				commands.ReleaseRollbackOwner(tr, logDir, runID, stderr)
-				return 0
+				retained, err := commands.RetainRollbackOwner(tr, stderr)
+				if err != nil {
+					writef(stderr, "dgx: recover: %s\n", err.Error())
+					return 1
+				}
+				if retained {
+					return 0
+				}
 			}
 			if err := os.Remove(filepath.Join(logDir, "active")); err != nil && !os.IsNotExist(err) {
 				writef(stderr, "dgx: recover: %s\n", err.Error())
@@ -482,6 +584,11 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 		if commands.ResumeAcceptedCleanup(tr, stderr) != 0 {
 			return 1
 		}
+		if err := tr.CleanupAccepted(); err != nil {
+			writef(stderr, "dgx: recover: %s\n", err.Error())
+			return 1
+		}
+		return 0
 	}
 	if err := tr.Rollback(logPath, stderr); err != nil {
 		writef(stderr, "dgx: recover: %s\n", err.Error())
@@ -490,7 +597,10 @@ func cliRollbackLocal(args []string, stderr io.Writer) int {
 	// A peer keeps its active pointer until the coordinator finishes
 	// recovery (release_rollback_owner); an authorized recovery releases it.
 	if !coordinator {
-		commands.ReleaseRollbackOwner(tr, logDir, runID, stderr)
+		if _, err := commands.RetainRollbackOwner(tr, stderr); err != nil {
+			writef(stderr, "dgx: recover: %s\n", err.Error())
+			return 1
+		}
 	}
 	return 0
 }

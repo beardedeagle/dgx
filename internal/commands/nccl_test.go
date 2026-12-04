@@ -5,12 +5,16 @@ package commands
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/beardedeagle/dgx/internal/fabric"
 	"github.com/beardedeagle/dgx/internal/nccl"
 	"github.com/beardedeagle/dgx/internal/state"
 	"github.com/beardedeagle/dgx/internal/tx"
@@ -36,13 +40,15 @@ func ncclCapture(start, end int64, score string) string {
 
 // ncclFake builds the happy-path NCCL fake: nvcc/mpirun present,
 // persistence Enabled, dpkg and nproc answering.
-func ncclFake() *fakeRunner {
+func ncclFake(t *testing.T) *fakeRunner {
+	t.Helper()
+	withScan(t, fabric.ParsedIfaces{Ifaces: []string{"cx0"}}, nil)
 	f := &fakeRunner{
 		look:  map[string]bool{"nvcc": true, "mpirun": true, "git": true, "dpkg": true, "nproc": true},
 		files: map[string]bool{},
 		reads: map[string][]byte{},
 	}
-	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+	f.runFn = func(name string, args []string, env map[string]string, _ []byte) (string, string, int, error) {
 		switch name {
 		case "nvidia-smi":
 			return "0, Enabled\n", "", 0, nil
@@ -67,6 +73,9 @@ func ncclFake() *fakeRunner {
 			return ncclCapture(134217728, 2147483648, "20"), "", 0, nil
 		case "sudo":
 			return "", "", 0, nil
+		case "ldd":
+			libDir, _, _ := strings.Cut(env["LD_LIBRARY_PATH"], ":")
+			return "libnccl.so.2 => " + filepath.Join(libDir, "libnccl.so") + " (0x1234)\n", "", 0, nil
 		case "make":
 			// Simulate a real build product for each -C source dir.
 			for i, a := range args {
@@ -128,9 +137,13 @@ func runBuildNCCL(t *testing.T, f *fakeRunner, args ...string) (code int, out, s
 // runBenchNCCL runs benchNCCL with an isolated HOME.
 func runBenchNCCL(t *testing.T, f *fakeRunner, command string, args ...string) (code int, out, serr string) {
 	t.Helper()
-	home := t.TempDir()
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("SPARK_RUN_ID", "")
+	cleanArtifact(t, home, "legacy")
 	var oBuf, eBuf bytes.Buffer
 	code = benchNCCL(f, command, args, &oBuf, &eBuf)
 	if held := tx.HeldTx(); held != nil {
@@ -142,7 +155,10 @@ func runBenchNCCL(t *testing.T, f *fakeRunner, command string, args ...string) (
 // runCleanNCCL runs cleanNCCL with an isolated HOME.
 func runCleanNCCL(t *testing.T, f *fakeRunner, args ...string) (code int, out, serr string) {
 	t.Helper()
-	home := t.TempDir()
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	var oBuf, eBuf bytes.Buffer
 	code = cleanNCCL(f, args, &oBuf, &eBuf)
@@ -620,7 +636,7 @@ func TestRankCIDRsAndSelect(t *testing.T) {
 
 func TestMPIBindings(t *testing.T) {
 	subnet, cmd, err := MPIBindings(true, "192.168.10.0/24", "")
-	if err != nil || subnet != "192.168.10.0/24" || len(cmd) != 4 || cmd[0] != "bash" || cmd[3] != "spark-nccl" {
+	if err != nil || subnet != "192.168.10.0/24" || len(cmd) != 1 || cmd[0] != "env" {
 		t.Errorf("direct = %q,%v,%v", subnet, cmd, err)
 	}
 	subnet, cmd, err = MPIBindings(false, "", "cx0")
@@ -724,10 +740,7 @@ func TestTrialArgv(t *testing.T) {
 	if iProto < 0 || iAlgo < 0 || iRoute < 0 || iProto >= iAlgo || iAlgo >= iRoute {
 		t.Errorf("env order wrong:\n%s", joined)
 	}
-	// Direct-fabric rank cmd is spliced verbatim.
-	direct, _, _ := MPIBindings(true, "192.168.10.0/24", "")
-	_ = direct
-	in.RankCmd = []string{"bash", "-ec", "wrapper", "spark-nccl"}
+	in.RankCmd = []string{"/tmp/run-fixture/nccl-rank", "_nccl-rank"}
 	in.IncludeGID = false
 	args, err = TrialArgv(in)
 	if err != nil {
@@ -736,7 +749,7 @@ func TestTrialArgv(t *testing.T) {
 	if strings.Contains(join(args), "NCCL_IB_GID_INDEX") {
 		t.Errorf("gid emitted when disabled: %s", join(args))
 	}
-	if !strings.Contains(join(args), "bash -ec wrapper spark-nccl") {
+	if !strings.Contains(join(args), "/tmp/run-fixture/nccl-rank _nccl-rank -u NCCL_PROTO -u NCCL_ALGO") {
 		t.Errorf("rank cmd missing: %s", join(args))
 	}
 	// Validation failures name the operation.
@@ -757,6 +770,147 @@ func TestTrialArgv(t *testing.T) {
 	env := TrialEnv("", "", "default", "default", nil)
 	if len(env) != 0 {
 		t.Errorf("empty env = %v", env)
+	}
+}
+
+func TestNCCLRankExecUsesTheRankEnvironment(t *testing.T) {
+	if executable := os.Getenv("DGX_NCCL_RANK_FIXTURE"); executable != "" {
+		os.Exit(NCCLRank([]string{
+			"-u", "NCCL_PROTO", "-u", "NCCL_ALGO", "NCCL_DEBUG=WARN", "NCCL_ALGO=Tree",
+			executable, "-b", "128M", "-e", "2G", "-f", "2", "-g", "1",
+		}, os.Stderr))
+	}
+	home := t.TempDir()
+	const rankEnv = `# generated fixture
+export NCCL_SOCKET_IFNAME="rail-rank"
+export NCCL_IB_HCA="=mlx5_3"   # exact-match list
+export NCCL_IB_MERGE_NICS=0
+unset NCCL_IB_GID_INDEX
+export NCCL_PROTO=LL
+export LD_LIBRARY_PATH="/rank/lib:${LD_LIBRARY_PATH:-}" # preserve inherited path
+`
+	if err := os.WriteFile(filepath.Join(home, ".spark-fabric.env"), []byte(rankEnv), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	workload := filepath.Join(home, "all_reduce_perf")
+	const command = `#!/bin/sh
+printf '%s\n' "$NCCL_SOCKET_IFNAME" "$NCCL_IB_HCA" "$NCCL_IB_MERGE_NICS" "${NCCL_IB_GID_INDEX:-unset}" "${NCCL_PROTO:-unset}" "$NCCL_ALGO" "$NCCL_DEBUG" "$LD_LIBRARY_PATH" "$@"
+`
+	if err := os.WriteFile(workload, []byte(command), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	child := exec.Command(self, "-test.run", "^TestNCCLRankExecUsesTheRankEnvironment$")
+	child.Env = append(os.Environ(), "HOME="+home, "DGX_NCCL_RANK_FIXTURE="+workload,
+		"NCCL_SOCKET_IFNAME=head", "NCCL_IB_MERGE_NICS=1", "NCCL_IB_GID_INDEX=3", "LD_LIBRARY_PATH=/inherited/lib")
+	got, err := child.CombinedOutput()
+	if err != nil {
+		t.Fatalf("rank execution = %v\n%s", err, got)
+	}
+	const want = "rail-rank\n=mlx5_3\n1\nunset\nunset\nTree\nWARN\n/rank/lib:/inherited/lib\n-b\n128M\n-e\n2G\n-f\n2\n-g\n1\n"
+	if string(got) != want {
+		t.Fatalf("rank environment and argv = %q, want %q", got, want)
+	}
+}
+
+func TestNCCLDirectRankLauncherMustMatchAtEveryNode(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USER", "spark-test")
+	t.Setenv("SPARK_RUN_ID", "")
+	tr, err := tx.Arm(tx.LogDirFor(home), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tr.Release)
+	previousSSH, previousStaged := sshRun, peerStaged
+	t.Cleanup(func() { sshRun, peerStaged = previousSSH, previousStaged })
+	peerStaged = map[string]string{"worker": "/remote/.spark-pair-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx"}
+	rankPath := filepath.Join(tr.RunDir, "nccl-rank")
+	peerLauncher := rankPath
+	sshRun = func(args []string, _ io.Reader, stdout, _ io.Writer) (int, error) {
+		if !strings.Contains(args[len(args)-1], "dgx _run-command provisional nccl_rank_stage ") {
+			t.Fatalf("unexpected peer launch command: %q", args)
+		}
+		_, err := fmt.Fprintln(stdout, peerLauncher)
+		return 0, err
+	}
+	prefix, err := ncclRankCommand(tr, []string{"worker"}, io.Discard)
+	if err != nil || len(prefix) != 2 || prefix[0] != rankPath || prefix[1] != "_nccl-rank" {
+		t.Fatalf("launcher prefix = %q, %v", prefix, err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.Readlink(rankPath); err != nil || got != self {
+		t.Fatalf("launcher = %q, %v, want %q", got, err, self)
+	}
+	peerLauncher = filepath.Join(home, "other-rank")
+	if _, err := ncclRankCommand(tr, []string{"worker"}, io.Discard); err == nil ||
+		!strings.Contains(err.Error(), "rank path differs") {
+		t.Fatalf("different peer launcher returned %v", err)
+	}
+}
+
+func TestNCCLMPIInstallStopsAfterUpdateFailure(t *testing.T) {
+	f := &fakeRunner{runFn: func(string, []string, map[string]string, []byte) (string, string, int, error) {
+		return "", "fixture update failure", 1, nil
+	}}
+	var stderr bytes.Buffer
+	if code := ncclPeerMPI(f, []string{"install"}, io.Discard, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), "fixture update failure") {
+		t.Fatalf("MPI install exit = %d, stderr = %q", code, &stderr)
+	}
+	calls := f.callsTo("sudo")
+	if len(calls) != 1 || strings.Join(calls[0].Args, " ") != "apt-get update -qq" {
+		t.Fatalf("sudo calls = %v, want only the failed update", calls)
+	}
+}
+
+func TestNCCLPeerPreviewRetiresPrivateScratch(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USER", "spark-test")
+	previousSSH := sshRun
+	t.Cleanup(func() { sshRun = previousSSH })
+	var scratch string
+	var called bool
+	sshRun = func(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+		command := args[len(args)-1]
+		if strings.Contains(command, "_run-command preview nccl_clean_local preview") {
+			called = true
+			info, err := os.Stat(filepath.Join(scratch, "dgx"))
+			if err != nil || info.Mode().Perm() != 0o700 {
+				t.Fatalf("preview binary metadata = %v, %v", info, err)
+			}
+			return 1, nil
+		}
+		words := peerFixtureArgs(t, command)
+		if words[0] == "mktemp" {
+			raw, err := exec.Command("mktemp", words[1:]...).Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			scratch = strings.TrimSpace(string(raw))
+			t.Cleanup(func() { _ = os.RemoveAll(scratch) })
+			_, err = stdout.Write(raw)
+			return 0, err
+		}
+		return runPeerFixture(t, "/tmp", words, stdin, stdout, stderr)
+	}
+	err := ncclPreviewPeer("worker", ncclHex32, "", io.Discard, io.Discard)
+	if !called || err == nil || !strings.Contains(err.Error(), "exit 1") {
+		t.Fatalf("preview executed = %v, error = %v", called, err)
+	}
+	if _, err := os.Stat(scratch); !os.IsNotExist(err) {
+		t.Fatalf("preview scratch remains: %v", err)
+	}
+	if _, err := os.Stat(tx.LogDirFor(home)); !os.IsNotExist(err) {
+		t.Fatalf("preview created a persistent run directory: %v", err)
 	}
 }
 
@@ -1008,7 +1162,7 @@ func TestCleanHelpers(t *testing.T) {
 }
 
 func TestBuildNCCLCommand(t *testing.T) {
-	f := ncclFake()
+	f := ncclFake(t)
 	code, out, _ := runBuildNCCL(t, f)
 	if code != 0 {
 		t.Fatalf("code = %d", code)
@@ -1028,63 +1182,63 @@ func TestBuildNCCLCommand(t *testing.T) {
 		t.Errorf("staged line missing: %q", out)
 	}
 	// Usage failure: no probe work, die text exact.
-	f = ncclFake()
+	f = ncclFake(t)
 	code, _, serr := runBuildNCCL(t, f, "--no-test", "extra")
 	if code != 1 || serr != "Error: usage: build-nccl [--no-test]\n" {
 		t.Errorf("usage = %d %q", code, serr)
 	}
 	// Root failure.
-	f = ncclFake()
+	f = ncclFake(t)
 	f.isRootVal = true
 	code, _, serr = runBuildNCCL(t, f)
 	if code != 1 || serr != "Error: run as your regular user, not root/sudo (sudo is used internally).\n" {
 		t.Errorf("root = %d %q", code, serr)
 	}
 	// Missing toolkit.
-	f = ncclFake()
+	f = ncclFake(t)
 	f.look = map[string]bool{}
 	code, _, serr = runBuildNCCL(t, f)
 	if code != 1 || serr != "Error: nvcc not found; is the CUDA toolkit installed?\n" {
 		t.Errorf("nvcc = %d %q", code, serr)
 	}
 	// --no-test appends the oracle's hint line.
-	code, out, _ = runBuildNCCL(t, ncclFake(), "--no-test")
+	code, out, _ = runBuildNCCL(t, ncclFake(t), "--no-test")
 	if code != 0 || !strings.Contains(out, "Run test-nccl to evaluate this candidate.") {
 		t.Errorf("no-test = %d %q", code, out)
 	}
 }
 
 func TestBenchNCCLCommand(t *testing.T) {
-	code, out, _ := runBenchNCCL(t, ncclFake(), "test-nccl", "--trials", "1")
+	code, out, _ := runBenchNCCL(t, ncclFake(t), "test-nccl", "--trials", "1")
 	if code != 0 {
 		t.Fatalf("code = %d", code)
 	}
 	if !strings.Contains(out, "Validating NCCL (1 candidate(s), 1 trial(s))") {
 		t.Errorf("banner = %q", out)
 	}
-	code, out, _ = runBenchNCCL(t, ncclFake(), "tune-nccl", "--fine")
+	code, out, _ = runBenchNCCL(t, ncclFake(t), "tune-nccl", "--fine")
 	if code != 0 || !strings.Contains(out, "7 trial(s)") {
 		t.Errorf("tune fine = %d %q", code, out)
 	}
 	// Failures: usage, root, mpirun, fine on test.
-	f := ncclFake()
+	f := ncclFake(t)
 	code, _, serr := runBenchNCCL(t, f, "test-nccl", "--unknown")
 	if code != 1 || serr != "Error: unknown test-nccl argument: --unknown\n" {
 		t.Errorf("unknown = %d %q", code, serr)
 	}
-	f = ncclFake()
+	f = ncclFake(t)
 	f.isRootVal = true
 	code, _, serr = runBenchNCCL(t, f, "test-nccl")
 	if code != 1 || serr != "Error: run as your regular user, not root/sudo (sudo is used internally).\n" {
 		t.Errorf("root = %d %q", code, serr)
 	}
-	f = ncclFake()
+	f = ncclFake(t)
 	f.look = map[string]bool{}
 	code, _, serr = runBenchNCCL(t, f, "test-nccl")
 	if code != 1 || serr != "Error: mpirun missing; run 'install-deps' on each Spark.\n" {
 		t.Errorf("mpirun = %d %q", code, serr)
 	}
-	code, _, serr = runBenchNCCL(t, ncclFake(), "test-nccl", "--fine")
+	code, _, serr = runBenchNCCL(t, ncclFake(t), "test-nccl", "--fine")
 	if code != 1 || serr != "Error: --fine applies to tune-nccl\n" {
 		t.Errorf("fine = %d %q", code, serr)
 	}
@@ -1306,7 +1460,7 @@ func TestRankCIDRsRejectShortOverlong(t *testing.T) {
 }
 
 func TestBuildExecutionArgv(t *testing.T) {
-	f := ncclFake()
+	f := ncclFake(t)
 	code, _, _ := runBuildNCCL(t, f, "--no-test")
 	if code != 0 {
 		t.Fatalf("code=%d", code)
@@ -1355,7 +1509,7 @@ func TestBuildExecutionArgv(t *testing.T) {
 }
 
 func TestBenchExecutionArgv(t *testing.T) {
-	f := ncclFake()
+	f := ncclFake(t)
 	code, out, _ := runBenchNCCL(t, f, "test-nccl", "--trials", "1")
 	if code != 0 {
 		t.Fatalf("code=%d out=%q", code, out)
@@ -1385,87 +1539,147 @@ func TestBenchExecutionArgv(t *testing.T) {
 	}
 }
 
+func cleanArtifact(t *testing.T, home, buildID string) (root, digest string) {
+	t.Helper()
+	source, tests, root, err := SelectBuildPaths(buildID, home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lib := filepath.Join(source, "build/lib/libnccl.so")
+	exe := filepath.Join(tests, "build/all_reduce_perf")
+	for _, path := range []string{lib, exe} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(filepath.Base(path)+" fixture"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	digest, err = nccl.Fingerprint(lib, exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root != "" {
+		if err := os.WriteFile(filepath.Join(root, ".spark-owner"), []byte(nccl.BuildOwnerPrefix+buildID+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tree, err := treeDigest(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		commit := strings.Repeat("a", 40)
+		manifest, err := json.Marshal(nccl.Manifest{Version: 1, ID: buildID, Refs: []string{"v1", "v1"}, Commits: []string{commit, commit}, Digest: digest, Tree: tree})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, ".spark-manifest"), manifest, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return root, digest
+}
+
 func TestCleanPruneExecution(t *testing.T) {
-	home := t.TempDir()
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("HOME", home)
 	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("LD_LIBRARY_PATH", "")
 	t.Cleanup(func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()
 		}
 	})
-	// Seed an orphan build and terminal detail/run logs.
-	// Create a fake managed build directory with a manifest.
-	buildID := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	root := filepath.Join(home, ".local/share/spark-pair-nccl/builds", buildID)
-	if err := os.MkdirAll(root, 0o700); err != nil {
+	cleanArtifact(t, home, "legacy")
+	root, digest := cleanArtifact(t, home, ncclHex32)
+	logDir := tx.LogDirFor(home)
+	logRun := strings.Repeat("d", 32)
+	if err := os.MkdirAll(logDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, ".spark-owner"), []byte("dgx-nccl-v1 "+buildID+"\n"), 0o600); err != nil {
+	logPath := filepath.Join(logDir, "20261204T011312-123-build-nccl.log")
+	if err := os.WriteFile(filepath.Join(logDir, "decision-"+logRun), []byte(logRun+" accepted done\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	manifest := `{"version":1,"id":"` + buildID + `","refs":["v1","v1"],"commits":["` + strings.Repeat("a", 40) + `","` + strings.Repeat("a", 40) + `"],"digest":"` + strings.Repeat("b", 64) + `","tree":"` + strings.Repeat("c", 64) + `"}`
-	if err := os.WriteFile(filepath.Join(root, ".spark-manifest"), []byte(manifest), 0o644); err != nil {
+	if err := os.WriteFile(logPath, []byte("Logging to "+logPath+"\nspark-pair-nccl-run-v1 "+logRun+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Seed state with active legacy and candidate = orphan.
-	statePath := filepath.Join(home, ".spark-pair-state")
-	if err := os.WriteFile(statePath, []byte("nccl_candidate_build="+buildID+"\nnccl_candidate_digest="+strings.Repeat("b", 64)+"\nnccl_candidate_ref=v1\nnccl_candidate_tests_ref=v1\n"), 0o600); err != nil {
+	ledgerPath := filepath.Join(home, ".spark-pair-state")
+	ledger := func(id, fingerprint string) []byte {
+		return []byte("nccl_verified_build=legacy\nnccl_merge_nics=retained\nnccl_candidate_build=" + id + "\nnccl_candidate_digest=" + fingerprint + "\n")
+	}
+	initial := ledger(ncclHex32, digest)
+	if err := os.WriteFile(ledgerPath, initial, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	// Ensure an accepted build exists so the legacy guard allows pruning.
-	if err := os.WriteFile(statePath, []byte("nccl_verified_build=legacy\nnccl_verified_digest="+strings.Repeat("b", 64)+"\nnccl_merge_nics=retained\nnccl_candidate_build="+buildID+"\nnccl_candidate_digest="+strings.Repeat("b", 64)+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+	f := &fakeRunner{
+		stats: map[string]statInfo{ledgerPath: {kind: "file", mode: 0o600, uid: os.Getuid(), gid: os.Getgid()}},
+		reads: map[string][]byte{ledgerPath: initial},
+		runFn: func(name string, _ []string, env map[string]string, _ []byte) (string, string, int, error) {
+			if name != "ldd" {
+				t.Fatalf("unexpected command: %s", name)
+			}
+			return "libnccl.so.2 => " + filepath.Join(env["LD_LIBRARY_PATH"], "libnccl.so") + " (0x1234)\n", "", 0, nil
+		},
 	}
-	f := &fakeRunner{reads: map[string][]byte{}}
-	var oBuf, eBuf bytes.Buffer
-	code := cleanNCCL(f, nil, &oBuf, &eBuf)
-	if held := tx.HeldTx(); held != nil {
-		held.Release()
+	var out, serr bytes.Buffer
+	if code := cleanNCCL(f, nil, &out, &serr); code != 0 {
+		t.Fatalf("prune code=%d: %s", code, serr.String())
 	}
-	if code != 0 {
-		t.Fatalf("prune code=%d out=%q serr=%q", code, oBuf.String(), eBuf.String())
+	tr := tx.HeldTx()
+	if tr == nil || tr.Decision != tx.DecisionPending {
+		t.Fatal("prune accepted before the dispatch tail")
 	}
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
-		t.Errorf("orphan build still exists after prune")
+		t.Fatal("orphan build was not quarantined")
 	}
-	// Preview should not delete.
-	root2 := filepath.Join(home, ".local/share/spark-pair-nccl/builds", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-	_ = os.MkdirAll(root2, 0o700)
-	_ = os.WriteFile(filepath.Join(root2, ".spark-manifest"), []byte(manifest), 0o644)
-	_ = os.WriteFile(filepath.Join(root2, ".spark-owner"), []byte("dgx-nccl-v1 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600)
-	// Seed candidate to root2 for preview check.
-	_ = os.WriteFile(statePath, []byte("nccl_verified_build=legacy\nnccl_verified_digest="+strings.Repeat("b", 64)+"\nnccl_merge_nics=retained\nnccl_candidate_build=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n"), 0o600)
-	oBuf.Reset()
-	eBuf.Reset()
-	code = cleanNCCL(f, []string{"--dry-run"}, &oBuf, &eBuf)
-	if held := tx.HeldTx(); held != nil {
-		held.Release()
+	if _, err := os.Stat(logPath); !os.IsNotExist(err) {
+		t.Fatal("terminal run log was not quarantined")
 	}
-	if code != 0 {
-		t.Fatalf("preview code=%d out=%q serr=%q", code, oBuf.String(), eBuf.String())
+	if got := stateGet("nccl_candidate_build"); got != "" {
+		t.Fatalf("quarantined candidate remained selected: %s", got)
+	}
+	if err := tr.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.CleanupAccepted(); err != nil {
+		t.Fatal(err)
+	}
+	tr.Release()
+	root2, digest2 := cleanArtifact(t, home, ncclHex32b)
+	initial2 := ledger(ncclHex32b, digest2)
+	if err := os.WriteFile(ledgerPath, initial2, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	serr.Reset()
+	if code := cleanNCCL(f, []string{"--dry-run"}, &out, &serr); code != 0 {
+		t.Fatalf("preview code=%d: %s", code, serr.String())
 	}
 	if _, err := os.Stat(root2); err != nil {
-		t.Errorf("preview removed build")
+		t.Fatal("preview removed build")
 	}
-	// Non-terminal run blocks prune.
-	logDir := tx.LogDirFor(home)
-	_ = os.MkdirAll(logDir, 0o700)
-	runID := "cccccccccccccccccccccccccccccccc"
-	_ = os.WriteFile(filepath.Join(logDir, "decision-"+runID), []byte(runID+" pending\n"), 0o600)
-	_ = os.MkdirAll(filepath.Join(logDir, "run-"+runID), 0o700)
-	f2 := &fakeRunner{reads: map[string][]byte{}}
-	oBuf.Reset()
-	eBuf.Reset()
-	code = cleanNCCL(f2, nil, &oBuf, &eBuf)
-	serr := eBuf.String()
-	if held := tx.HeldTx(); held != nil {
-		held.Release()
+	if err := os.WriteFile(filepath.Join(root2, "unexpected"), nil, 0o600); err != nil {
+		t.Fatal(err)
 	}
-	if code == 0 {
-		t.Errorf("non-terminal prune should fail, out=%q serr=%q", oBuf.String(), serr)
+	if code := cleanNCCL(f, []string{"--dry-run"}, &out, &serr); code == 0 {
+		t.Fatal("preview accepted a modified candidate")
 	}
-	_ = os.Remove(filepath.Join(logDir, "decision-"+runID))
+	if got := stateGet("nccl_candidate_build"); got != ncclHex32b {
+		t.Fatalf("modified candidate lost selection: %s", got)
+	}
+	runID := strings.Repeat("c", 32)
+	if err := os.WriteFile(filepath.Join(logDir, "decision-"+runID), []byte(runID+" pending\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(logDir, "run-"+runID), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code := cleanNCCL(f, nil, &out, &serr); code == 0 {
+		t.Fatalf("non-terminal prune should fail: %s", out.String())
+	}
 }
 
 func TestActivateBuildSnapshotsState(t *testing.T) {
@@ -1483,8 +1697,7 @@ func TestActivateBuildSnapshotsState(t *testing.T) {
 		t.Fatalf("ledger: %v", err)
 	}
 	f := &fakeRunner{}
-	var out, serr bytes.Buffer
-	if err := activateBuild(f, tr, ledger, home, "legacy", &out, &serr); err != nil {
+	if err := activateBuild(f, tr, ledger, home, "legacy", strings.Repeat("a", 64)); err != nil {
 		t.Fatalf("activateBuild: %v", err)
 	}
 	raw, err := os.ReadFile(filepath.Join(tr.RunDir, "journal"))
@@ -1492,7 +1705,7 @@ func TestActivateBuildSnapshotsState(t *testing.T) {
 		t.Fatalf("read journal: %v", err)
 	}
 	journal := string(raw)
-	if !strings.Contains(journal, "_restore-snapshot") || !strings.Contains(journal, ".spark-pair-state") {
+	if !strings.Contains(journal, "restore_snapshot") || !strings.Contains(journal, tx.SnapshotName(statePath())) {
 		t.Errorf("journal = %q, want state restore inverse", journal)
 	}
 	if strings.Contains(journal, "state_set") {

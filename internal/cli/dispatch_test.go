@@ -2,11 +2,14 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/beardedeagle/dgx/internal/tx"
 )
@@ -69,6 +72,43 @@ func TestNoArgumentsMirrorsCatchAll(t *testing.T) {
 	}
 }
 
+func TestDebugTrace(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	if err := os.WriteFile(filepath.Join(bin, "nvidia-smi"), []byte("#!/bin/sh\nprintf '%s\\n' 'GPU visible'\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// The explicit empty peer keeps check from consulting the host roster.
+	t.Setenv("SPARK_DEBUG", "")
+	wantCode, wantOut, wantErr := run("check", "")
+	for _, value := range []string{"0", "true", "1"} {
+		t.Setenv("SPARK_DEBUG", value)
+		code, out, stderr := run("check", "")
+		if code != wantCode || out != wantOut {
+			t.Fatalf("debug %s changed check results: exit %d, stdout %q", value, code, out)
+		}
+		if value != "1" {
+			if stderr != wantErr {
+				t.Errorf("debug %s changed stderr: %q", value, stderr)
+			}
+			continue
+		}
+		for _, line := range []string{"+ dgx check\n", "+ exec nvidia-smi\n", "+ exec nvidia-smi: exit 0\n", "+ dgx check: exit "} {
+			if !strings.Contains(stderr, line) {
+				t.Errorf("debug trace missing %q in %q", line, stderr)
+			}
+		}
+	}
+
+	const private = "argument-must-stay-private"
+	code, _, stderr := run(private)
+	if code != 1 || !strings.Contains(stderr, "+ dgx unknown command: exit 1") || strings.Contains(stderr, private) {
+		t.Errorf("unknown command trace: exit %d, stderr %q", code, stderr)
+	}
+}
+
 // TestFinishTailAcceptsAndClears: a successful handler's run is finished
 // (accepted done, artifacts dropped) and the active pointer cleared, so
 // the next mutating command proceeds.
@@ -118,16 +158,20 @@ func TestFinishTailFailureRollsBack(t *testing.T) {
 	t.Setenv("SPARK_RUN_ID", "")
 	logDir := tx.LogDirFor(home)
 	fixture := filepath.Join(home, "fixture-file")
-	if err := os.WriteFile(fixture, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
+
 	tr, err := tx.Arm(logDir, "")
 	if err != nil {
 		t.Fatalf("Arm: %v", err)
 	}
 	runID := tr.RunID
-	if err := tr.Journal("rm -f -- " + fixture); err != nil {
+	if err := tr.Capture(fixture, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.JournalRestore(fixture); err != nil {
 		t.Fatalf("Journal: %v", err)
+	}
+	if err := os.WriteFile(fixture, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	var serr bytes.Buffer
 	if code := finishTail(1, &serr); code != 1 {
@@ -142,12 +186,122 @@ func TestFinishTailFailureRollsBack(t *testing.T) {
 	}
 }
 
+func TestRecoverClearsCompletedLocalRollback(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SUDO_USER", "")
+	logDir := tx.LogDirFor(home)
+	tr, err := tx.Arm(logDir, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tr.Release()
+	if err := tr.Rollback(tr.LogFile, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	// An interrupted rollback can leave its ownership pointer behind
+	// after finishing every inverse.
+	if err := os.WriteFile(filepath.Join(logDir, "active"), []byte(tr.RunID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tr.Release()
+	if code, _, stderr := run("recover", tr.RunID); code != 0 {
+		t.Fatalf("recover exited %d: %s", code, stderr)
+	}
+	if _, err := os.Stat(filepath.Join(logDir, "active")); !os.IsNotExist(err) {
+		t.Fatalf("completed rollback retained the active pointer: %v", err)
+	}
+}
+
+func TestInterruptRetainsAcceptedCleanup(t *testing.T) {
+	const childRun = "DGX_TEST_ACCEPTED_CLEANUP"
+	if id := os.Getenv(childRun); id != "" {
+		os.Exit(Run([]string{"recover", id}, os.Stdout, os.Stderr))
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("SUDO_USER", "")
+	tr, err := tx.Arm(tx.LogDirFor(home), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.RunDir, "serving-retained.json"), []byte(`{"service":"vllm","txid":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","hosts":["local"],"old":{"local":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},"running":{"local":"true"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	tr.Release()
+	bin := t.TempDir()
+	for name, body := range map[string]string{
+		"id":     "printf '%s\\n' docker\n",
+		"docker": "touch \"$HOME/started\"\nwhile [ ! -e \"$HOME/release\" ]; do sleep .01; done\nexit 1\n",
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"+body), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestInterruptRetainsAcceptedCleanup$")
+	child.Env = append(os.Environ(), childRun+"="+tr.RunID)
+	var probeLog bytes.Buffer
+	child.Stdout, child.Stderr = &probeLog, &probeLog
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- child.Wait() }()
+	defer func() { _ = os.WriteFile(filepath.Join(home, "release"), nil, 0o600) }()
+	for {
+		if _, err := os.Stat(filepath.Join(home, "started")); err == nil {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("recovery exited before reaching cleanup: %v\n%s", err, &probeLog)
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+	if err := child.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		t.Fatalf("recovery exited while cleanup still owned its operation: %v\n%s", err, &probeLog)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := os.WriteFile(filepath.Join(home, "release"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	exit, ok := (<-done).(*exec.ExitError)
+	if !ok || exit.ExitCode() != 130 {
+		t.Fatalf("interrupted recovery result = %v\n%s", exit, &probeLog)
+	}
+	decision, err := os.ReadFile(filepath.Join(tr.LogDir, "decision-"+tr.RunID))
+	if err != nil || string(decision) != tr.RunID+" accepted\n" {
+		t.Fatalf("decision = %q, %v", decision, err)
+	}
+	if _, err := os.Stat(filepath.Join(tr.RunDir, "serving-retained.json")); err != nil {
+		t.Fatalf("cleanup metadata lost: %v", err)
+	}
+}
+
 // TestNoStubbedCommands pins that every command in the dispatch table has
 // a real implementation: running one with no arguments must never report
 // the not-implemented diagnostic. Commands that validate before acting die
 // with usage/validation output; the point here is the diagnostic itself.
 func TestNoStubbedCommands(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
+	// The network preflight must see a missing mesh store without
+	// consulting the host or asking for elevated access.
+	bin := t.TempDir()
+	sudo := "#!/bin/sh\n[ \"$1\" = stat ] || exit 125\nprintf '%s\\n' 'No such file or directory' >&2\nexit 1\n"
+	if err := os.WriteFile(filepath.Join(bin, "sudo"), []byte(sudo), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	for _, cmd := range []string{
 		"sync-models", "_client-serve", "_prepare-commit", "_commit-local",
 		"_check-pair-network"} {
@@ -178,9 +332,8 @@ func TestForwardDispatch(t *testing.T) {
 // reference script with the same awk invocation the original usage() uses,
 // and fails if the embedded help text drifts from it. The reference script
 // lives outside this repository; when it is absent (standalone build) the
-// test skips instead of failing. dgx differs from the reference only in
-// the invocation line (Usage + quickstart lines) and the stale companion
-// sentence, which the expected transform accounts for.
+// test skips instead of failing. The expected text accounts for DGX's
+// invocation, integrated Mac client, recovery command, and redacted trace.
 func TestHelpMatchesReferenceUsage(t *testing.T) {
 	referencePath := filepath.Join("..", "..", "..", "spark-pair-setup.sh")
 	if _, err := os.Stat(referencePath); err != nil {
@@ -198,6 +351,7 @@ func TestHelpMatchesReferenceUsage(t *testing.T) {
 		"bash spark-pair-setup.sh ", "dgx ",
 		"Run with the spark-mac companion next to this file.", "(Integrated here.)",
 		"_rollback-local <run-id>", "recover <run-id>",
+		"SPARK_DEBUG=1              Enable shell tracing.", "SPARK_DEBUG=1              Enable redacted execution tracing.",
 	).Replace(string(out))
 	if want != Usage() {
 		t.Error("embedded help text drifted from the reference usage output")
@@ -280,16 +434,19 @@ func TestRollbackLocalEndToEnd(t *testing.T) {
 	logDir := filepath.Join(home, ".spark-pair-logs")
 
 	fixture := filepath.Join(home, "fixture-file")
-	if err := os.WriteFile(fixture, []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 
 	txFixture, err := tx.Arm(logDir, "")
 	if err != nil {
 		t.Fatalf("Arm fixture run: %v", err)
 	}
-	if err := txFixture.Journal("rm -f -- " + fixture); err != nil {
+	if err := txFixture.Capture(fixture, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := txFixture.JournalRestore(fixture); err != nil {
 		t.Fatalf("Journal: %v", err)
+	}
+	if err := os.WriteFile(fixture, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	runID := txFixture.RunID
 	txFixture.Release()
@@ -327,7 +484,7 @@ func TestRollbackLocalFailureReportsError(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Arm fixture run: %v", err)
 	}
-	if err := txFixture.Journal("exit 7"); err != nil {
+	if err := txFixture.JournalRestore(tx.SnapshotName("/missing")); err != nil {
 		t.Fatalf("Journal: %v", err)
 	}
 	runID := txFixture.RunID

@@ -100,7 +100,7 @@ func tuneFstab(r runner, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintln(stderr, invErr.Error())
 			return 1
 		}
-		if err := tr.Journal(fmt.Sprintf("sudo mount -o 'remount,%s' /", invOpts)); err != nil {
+		if err := tr.Journal("remount_root", invOpts); err != nil {
 			return requireFail(stderr, "could not record root mount recovery.")
 		}
 	}
@@ -129,20 +129,9 @@ func tuneFstab(r runner, stdout, stderr io.Writer) int {
 	}
 	if len(plan.Writes) == 1 {
 		write := plan.Writes[0]
-		// First-tune baseline (file_baseline capture) before the backup
-		// copy, like the oracle.
-		if err := fileBaselineCapture(r, tr, tx.LogDirFor(os.Getenv("HOME")), "baseline-fstab", tune.FstabPath); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		// Preserve the pre-tune backup before publishing (oracle order:
-		// backup copy precedes the staged rebuild).
-		if _, err := snapshotAndJournal(r, tr, tune.FstabBackupPath, true); err != nil {
-			return requireFail(stderr, "could not snapshot the existing fstab backup.")
-		}
-		if err := r.writeTarget(tune.FstabBackupPath, existingRaw, fstabMode, true); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
+		logDir := tx.LogDirFor(os.Getenv("HOME"))
+		if err := fileBaselineCapture(r, tr, logDir, "baseline-fstab", tune.FstabPath); err != nil {
+			return requireFail(stderr, err.Error())
 		}
 		if err := validateStaged(r, write.PublishCheck, write.Content); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
@@ -152,7 +141,7 @@ func tuneFstab(r runner, stdout, stderr io.Writer) int {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
-		w.Printf("Updated fstab; backup at %s.\n", tune.FstabBackupPath)
+		w.Printf("Updated fstab; backup at %s.\n", tune.FileBaselineDir(logDir, "baseline-fstab"))
 	}
 	if len(plan.Execs) == 1 {
 		exec := plan.Execs[0]

@@ -12,22 +12,6 @@ import (
 	"time"
 )
 
-// TestMain lets Rollback replay JournalRestore inverses in tests: the inverse
-// is "{self} _restore-snapshot <runDir> <name>", where self is this test
-// binary. The parent wires the real _restore-snapshot dispatch; here the test
-// binary acts as that dispatch so the Rollback interplay test is executable.
-func TestMain(m *testing.M) {
-	if len(os.Args) >= 4 && os.Args[1] == "_restore-snapshot" {
-		tr := &Tx{RunDir: os.Args[2]}
-		if err := tr.Restore(os.Args[3]); err != nil {
-			fmt.Fprintln(os.Stderr, err)
-			os.Exit(1)
-		}
-		os.Exit(0)
-	}
-	os.Exit(m.Run())
-}
-
 // armTx arms a fresh transaction for a test.
 func armTx(t *testing.T) (*Tx, string) {
 	t.Helper()
@@ -105,12 +89,14 @@ func TestCaptureFile(t *testing.T) {
 	if err := os.Chtimes(path, atime, mtime); err != nil {
 		t.Fatal(err)
 	}
+	// Reading the preimage can update atime on Linux. The snapshot must
+	// preserve the timestamp before that read, including its precision.
+	oldAtime, oldMtime := atimeMtime(t, path)
 	if err := tx.Capture(path, false); err != nil {
 		t.Fatalf("Capture: %v", err)
 	}
-	gotAtime, gotMtime := atimeMtime(t, path)
 	want := fmt.Sprintf(`{"mode": 420, "uid": %d, "gid": %d, "atime": %d, "mtime": %d, "kind": "file"}`,
-		os.Getuid(), os.Getgid(), gotAtime, gotMtime)
+		os.Getuid(), os.Getgid(), oldAtime, oldMtime)
 	if got := readMeta(t, tx, path); got != want {
 		t.Errorf("metadata = %q, want %q", got, want)
 	}
@@ -439,78 +425,6 @@ func TestParseElevatedStat(t *testing.T) {
 	}
 }
 
-func TestJournalRestoreBytes(t *testing.T) {
-	tx, _ := armTx(t)
-	path := filepath.Join(t.TempDir(), "cfg")
-	if err := os.WriteFile(path, []byte("x"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Capture(path, false); err != nil {
-		t.Fatalf("Capture: %v", err)
-	}
-	key := SnapshotName(path)
-	if err := tx.JournalRestore(key); err != nil {
-		t.Fatalf("JournalRestore: %v", err)
-	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantInv := bashQuote(self) + " _restore-snapshot " + bashQuote(tx.RunDir) + " " + bashQuote(key)
-	raw, err := os.ReadFile(filepath.Join(tx.RunDir, "journal"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "RB_STACK+=( " + bashQuote(wantInv) + " )\n"
-	if string(raw) != want {
-		t.Errorf("journal = %q, want %q", raw, want)
-	}
-	if strings.Contains(string(raw), "sudo ") {
-		t.Errorf("non-elevated journal must not contain sudo: %q", raw)
-	}
-}
-
-func TestJournalRestoreElevatedBytes(t *testing.T) {
-	tx, _ := armTx(t)
-	// Craft an elevated snapshot by hand (no sudo in tests): the marker is
-	// what JournalRestore checks.
-	path := filepath.Join(t.TempDir(), "root-cfg")
-	key := SnapshotName(path)
-	dir := snapDir(tx, path)
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	meta := `{"mode": 420, "uid": 0, "gid": 0, "atime": 1300000000111111111, "mtime": 1200000000222222222, "kind": "file"}`
-	if err := os.WriteFile(filepath.Join(dir, "metadata.json"), []byte(meta), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "before"), []byte("root-bytes"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "path"), []byte(path), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "elevated"), []byte("1\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.JournalRestore(key); err != nil {
-		t.Fatalf("JournalRestore: %v", err)
-	}
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	wantInv := "sudo " + bashQuote(self) + " _restore-snapshot " + bashQuote(tx.RunDir) + " " + bashQuote(key)
-	raw, err := os.ReadFile(filepath.Join(tx.RunDir, "journal"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := "RB_STACK+=( " + bashQuote(wantInv) + " )\n"
-	if string(raw) != want {
-		t.Errorf("journal = %q, want %q", raw, want)
-	}
-}
-
 func TestRestoreInvalidMetadata(t *testing.T) {
 	tx, _ := armTx(t)
 	path := filepath.Join(t.TempDir(), "cfg")
@@ -561,8 +475,7 @@ func TestRollbackRestoresSnapshot(t *testing.T) {
 	if err := tx.JournalRestore(SnapshotName(path)); err != nil {
 		t.Fatalf("JournalRestore: %v", err)
 	}
-	// Mutate, then roll back: the journaled inverse re-executes the test
-	// binary as _restore-snapshot (TestMain) and restores the file.
+	// Mutate after the snapshot has been durably journaled.
 	if err := os.WriteFile(path, []byte("mutated\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -586,35 +499,5 @@ func TestRollbackRestoresSnapshot(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(tx.RunDir, "rolled-back")); err != nil {
 		t.Errorf("rolled-back marker missing: %v", err)
-	}
-}
-
-func TestRollbackRestoresOracleFileSnapshot(t *testing.T) {
-	tx, logDir := armTx(t)
-	path := filepath.Join(t.TempDir(), "oracle-cfg")
-	if err := os.WriteFile(path, []byte("old\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := tx.Capture(path, false); err != nil {
-		t.Fatalf("Capture: %v", err)
-	}
-	if err := os.WriteFile(path, []byte("new\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	snapDir := filepath.Join(tx.RunDir, "file-"+SnapshotName(path))
-	oracle := "file_snapshot restore " + bashQuote(snapDir) + " " + bashQuote(path)
-	if err := tx.Journal(oracle); err != nil {
-		t.Fatalf("Journal: %v", err)
-	}
-	logPath := filepath.Join(logDir, "recovery.log")
-	if err := tx.Rollback(logPath, nil); err != nil {
-		t.Fatalf("Rollback: %v", err)
-	}
-	got, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(got) != "old\n" {
-		t.Errorf("content = %q, want old", got)
 	}
 }

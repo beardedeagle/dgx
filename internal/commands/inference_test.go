@@ -412,8 +412,8 @@ func TestTuneInferenceOllamaPresentLoopback(t *testing.T) {
 	assertArgv(t, f, "systemctl", 0, "is-enabled", "ollama.service")
 	assertArgv(t, f, "systemctl", 1, "is-active", "ollama.service")
 	assertArgv(t, f, "sudo", 0, "mkdir", "-p", ollamaDropInDir)
-	assertArgv(t, f, "sudo", 1, "systemctl", "daemon-reload")
-	assertArgv(t, f, "sudo", 2, "systemctl", "restart", "ollama")
+	assertServiceArgv(t, f, 1, "daemon-reload")
+	assertServiceArgv(t, f, 2, "restart", "ollama")
 	raw, err := os.ReadFile(filepath.Join(runDir, "journal"))
 	if err != nil {
 		t.Fatalf("read journal: %v", err)
@@ -454,8 +454,8 @@ func TestTuneInferenceOllamaPresentLAN(t *testing.T) {
 	}
 	assertArgv(t, f, "systemctl", 0, "cat", "ollama.service")
 	assertArgv(t, f, "systemctl", 1, "is-enabled", "ollama.service")
-	assertArgv(t, f, "sudo", 1, "systemctl", "daemon-reload")
-	assertArgv(t, f, "sudo", 2, "systemctl", "restart", "ollama")
+	assertServiceArgv(t, f, 1, "daemon-reload")
+	assertServiceArgv(t, f, 2, "restart", "ollama")
 }
 
 func TestTuneInferenceRoot(t *testing.T) {

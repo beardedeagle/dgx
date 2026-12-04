@@ -55,7 +55,7 @@ func TestBuildGetLinkRequest(t *testing.T) {
 }
 
 func TestParseCapturedAddrs(t *testing.T) {
-	addrs, err := parseAddrs(capturedAddrDump)
+	addrs, err := parseAddrs(capturedAddrDump, false)
 	if err != nil {
 		t.Fatalf("parseAddrs(captured): %v", err)
 	}
@@ -135,7 +135,7 @@ func TestParseMessagesMalformed(t *testing.T) {
 func TestParseAddrLiteral(t *testing.T) {
 	// Hand-built NEWADDR for eth0 (idx 5) with IFA_LOCAL 192.168.1.50/24.
 	buf := mustHex(t, "20000000140000000100000000000000021800000500000008000200c0a80132")
-	got, err := parseAddrs(buf)
+	got, err := parseAddrs(buf, false)
 	if err != nil {
 		t.Fatalf("parseAddrs(literal): %v", err)
 	}
@@ -154,7 +154,7 @@ func TestParseAddrLocalWinsOverAddress(t *testing.T) {
 		"0218000006000000"+
 		"080001000a000002"+ // IFA_ADDRESS 10.0.0.2
 		"080002000a000001") // IFA_LOCAL 10.0.0.1
-	got, err := parseAddrs(buf)
+	got, err := parseAddrs(buf, false)
 	if err != nil {
 		t.Fatalf("parseAddrs(p2p): %v", err)
 	}
@@ -249,13 +249,13 @@ func TestOffloadsError(t *testing.T) {
 }
 
 func TestLessNameEnUS(t *testing.T) {
-	// The distinction fabric.lessName exists for: en_US puts enp1 before
+	// The distinction fabric.fabric.Less exists for: en_US puts enp1 before
 	// enP2 (case-insensitive first); byte order reverses them.
-	if !lessName("enp1s0f0np0", "enP2p1s0f0np0") {
-		t.Error("lessName(enp1, enP2) = false, want true (en_US)")
+	if !fabric.Less("enp1s0f0np0", "enP2p1s0f0np0") {
+		t.Error("fabric.Less(enp1, enP2) = false, want true (en_US)")
 	}
-	if lessName("enP2p1s0f0np0", "enp1s0f0np0") {
-		t.Error("lessName(enP2, enp1) = true, want false (en_US)")
+	if fabric.Less("enP2p1s0f0np0", "enp1s0f0np0") {
+		t.Error("fabric.Less(enP2, enp1) = true, want false (en_US)")
 	}
 }
 
@@ -380,5 +380,33 @@ func TestNonLinuxQueriesUnsupported(t *testing.T) {
 	}
 	if _, err := Info("enp1s0f0np0"); !errors.Is(err, ErrUnsupported) {
 		t.Errorf("Info err = %v, want ErrUnsupported", err)
+	}
+}
+
+func TestRoCEv2IPv4ReadsGIDsFromMatchingPorts(t *testing.T) {
+	root := t.TempDir()
+	install := func(path, value string) {
+		t.Helper()
+		path = filepath.Join(root, "class", "infiniband", "mlx5_0", "ports", path)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(value+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, row := range []struct{ port, iface, gidType, address string }{
+		{"1", "other", "RoCE v2", "::ffff:192.0.2.1"},
+		{"2", "rail0", "RoCE v2", "::ffff:192.0.2.2"},
+		{"3", "rail0", "IB/RoCE v1", "::ffff:192.0.2.3"},
+		{"4", "rail0", "RoCE v2", "2001:db8::4"},
+	} {
+		install(row.port+"/gid_attrs/ndevs/0", row.iface)
+		install(row.port+"/gid_attrs/types/0", row.gidType)
+		install(row.port+"/gids/0", row.address)
+	}
+	got, err := RoCEv2IPv4(root, "mlx5_0", "rail0")
+	if err != nil || len(got) != 1 || !got["192.0.2.2"] {
+		t.Fatalf("RoCEv2 IPv4 addresses = %v, %v", got, err)
 	}
 }

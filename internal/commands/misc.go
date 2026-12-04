@@ -1,72 +1,6 @@
-// tune-docker, harden-sudo, harden-sshd, purge, grant and the internal
-// _grant-local / _state-publish / _run-command commands (oracle cmd_*
-// functions and install_* helpers).
-//
-// Each mutating command mirrors the oracle's command shape: Arm (or, for
-// purge/_purge-local, the manual-mutation lock without a transaction),
-// require-not-root, sudo validation, print the oracle's "Applying" line,
-// capture service states and file snapshots and journal their restore
-// inverses BEFORE any write, validate staged bytes, publish through
-// writeTarget, then run the plan Execs under sudo. The armed transaction
-// is left held: dispatch accepts on success and rolls back on failure, so
-// these functions never call tx.Release and never take the commands-side
-// mutex (tx owns the mutation lock here; taking both would self-deadlock
-// on the same lock file).
-//
-// Documented gaps versus the oracle (deliberate, with rationale):
-//
-//   - install_tune_docker's baseline-docker file_baseline capture/verify
-//     (first-tune ownership) is not replicated; rollback relies on the
-//     per-run snapshot, like the other tune commands. The oracle's
-//     daemon.json.spark-bak legacy-preimage branch and "Preserving legacy
-//     preimage" line are therefore also absent. The python3 presence die
-//     is absent: the merge is pure Go (tune.DockerPlan), so python3 is not
-//     required.
-//   - install_harden_sudo's helper content for spark-net-reset is embedded
-//     as a literal; the oracle builds it by `declare -f
-//     mesh_read_ownership` expansion, whose formatting varies by bash
-//     version. The embedded function text is source-identical to the
-//     oracle's mesh_read_ownership definition (tabs and all) and
-//     functionally identical.
-//   - install_harden_sshd's sshd_config_edit python (lexical Include
-//     order, Match-block conflict insertion, marker Includes, record
-//     file) is ported by the sshdConfigEditPlan below: it walks Include
-//     directives in lexical order, inserts the marker Include before each
-//     conditional PasswordAuthentication/KbdInteractiveAuthentication yes,
-//     and records the rewritten files. Writes go through writeTarget, whose
-//     elevated publish preserves the mode only (no chown/xattr/timestamps),
-//     where the oracle's replace preserves all metadata. The
-//     effective-policy check (SPARK_SSHD_POLICY) and the sshd_key_login
-//     loopback verification ARE ported.
-//   - purge_local's policy_baseline restore (swap/oom), fstab baseline,
-//     docker baseline and serving_remove calls are not ported; purge
-//     removes or restarts the managed files directly (see purgeLocal).
-//     Rollback of a purge itself is impossible by design (manual
-//     mutation).
-//   - The multi-host peer orchestration (peer_prepare/peer_run over ssh)
-//     rides seam variables (miscPeerNames, miscPeerPrepare,
-//     miscPeerRun) so unit tests substitute fakes without real ssh. The
-//     default implementations use the ssh SDK; full peer_stage script
-//     management is out of scope here.
-//   - _run-command is a stub dispatcher: the oracle executes arbitrary
-//     shell functions ("$@") on peers under SPARK_RUN_ID, which has no
-//     Go equivalent. See RunCommand for the rationale.
-//
-// Wiring (dispatch.go is out of scope for this slice; when bound):
-//   - "tune-docker" -> TuneDocker(stdout, stderr)
-//   - "harden-sudo" -> HardenSudo(stdout, stderr)
-//   - "harden-sshd" -> HardenSSHD(stdout, stderr)
-//   - "purge" -> Purge(argv[1:], stdout, stderr)  (manual mutation; the
-//     dispatch tail must skip accept/rollback for it, like it skips
-//     _run-command/recover; copy InstallDeps' treatment)
-//   - "_purge-local" -> PurgeLocal(argv[1:], stdout, stderr) (manual;
-//     tail opt-out)
-//   - "grant" -> Grant(argv[1:], stdout, stderr)
-//   - "_grant-local" -> GrantLocal(os.Stdin, stdout, stderr) (transactional;
-//     tail runs, the grant transaction accepts on success)
-//   - "_state-publish" -> StatePublish(argv[1:], os.Stdin, stdout, stderr)
-//     (transactional; tail runs)
-//   - "_run-command" -> RunCommand(argv[1:], stdout, stderr) (tail opt-out)
+// Host hardening and grants record undo operations before publishing
+// changes. Purge uses the mutation lock and restores first-tune baselines
+// before removing access.
 package commands
 
 import (
@@ -75,12 +9,15 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
+	"github.com/beardedeagle/dgx/internal/atomic"
 	"github.com/beardedeagle/dgx/internal/nccl"
 	"github.com/beardedeagle/dgx/internal/state"
 	"github.com/beardedeagle/dgx/internal/sysctl"
@@ -90,50 +27,14 @@ import (
 
 // Reserved system paths, mirrored verbatim from the oracle.
 const (
-	sparkHelperPath     = "/usr/local/sbin/spark-net-reset"
-	sparkMTUHelperPath  = "/usr/local/sbin/spark-apply-mtu"
+	sparkHelperPath     = "/usr/local/sbin/dgx-net-reset"
+	sparkMTUHelperPath  = "/usr/local/sbin/dgx-apply-mtu"
 	sparkSudoersPath    = "/etc/sudoers.d/spark-pair"
 	sparkSSHDDropinPath = "/etc/ssh/sshd_config.d/60-spark-pair.conf"
 	sparkSSHDCfgPath    = "/etc/ssh/sshd_config"
 	sparkSSHRecordPath  = "/etc/ssh/.spark-pair-sshd.json"
 	sparkSSHDDropinDir  = "/etc/ssh/sshd_config.d"
 )
-
-// sparkNetResetHelper returns the spark-net-reset helper bytes (mode
-// 0755, root-owned). The first two lines come from the oracle's printf;
-// the mesh_read_ownership function text is source-identical to the
-// oracle's definition (declare -f formatting is not reproduced; see the
-// file header); the tail is the oracle's quoted heredoc verbatim.
-func sparkNetResetHelper() []byte {
-	var b strings.Builder
-	b.WriteString("#!/usr/bin/env bash\n")
-	b.WriteString("# spark-pair reset helper with --ownership\n")
-	b.WriteString("mesh_read_ownership() {\n")
-	b.WriteString("\tlocal store=\"$1\" config=\"$2\"\n")
-	b.WriteString("\t[[ ! -L \"$store\" && (! -e \"$store\" || -d \"$store\" && -x \"$store\") ]] || return 2\n")
-	b.WriteString("\tif [[ -e \"$store/active\" || -L \"$store/active\" ]]; then\n")
-	b.WriteString("\t\techo \"A direct mesh transaction requires recovery before changing this fabric.\" >&2\n")
-	b.WriteString("\t\treturn 2\n")
-	b.WriteString("\tfi\n")
-	b.WriteString("\tif [[ -e \"$store/owner.json\" || -L \"$store/owner.json\" ]]; then\n")
-	b.WriteString("\t\techo direct\n")
-	b.WriteString("\telif [[ -e \"$config\" || -L \"$config\" ]]; then\n")
-	b.WriteString("\t\techo \"Direct mesh Netplan has no durable ownership record; restore the recovery files first.\" >&2\n")
-	b.WriteString("\t\treturn 2\n")
-	b.WriteString("\tfi\n")
-	b.WriteString("}\n")
-	b.WriteString("set -euo pipefail\n")
-	b.WriteString("ownership=$(mesh_read_ownership /var/lib/spark-pair-mesh /etc/netplan/40-spark-direct.yaml)\n")
-	b.WriteString("if [[ $# -eq 1 && $1 == --ownership ]]; then printf '%s\\n' \"$ownership\"; exit 0; fi\n")
-	b.WriteString("[[ $# -eq 0 ]] || exit 2\n")
-	b.WriteString("if [[ \"$ownership\" == direct ]]; then\n")
-	b.WriteString("    echo \"Use dgx self --rollback to restore this direct mesh.\" >&2\n")
-	b.WriteString("    exit 1\n")
-	b.WriteString("fi\n")
-	b.WriteString("rm -f /etc/netplan/40-cx7.yaml\n")
-	b.WriteString("netplan apply\n")
-	return []byte(b.String())
-}
 
 // sparkPairSudoers returns the sudoers drop-in bytes (mode 0440): one
 // NOPASSWD line naming both helpers for user (the oracle expands $USER).
@@ -207,135 +108,6 @@ func validatePublicKey(r runner, key string) error {
 	}
 	return nil
 }
-
-// sparkApplyMTUHelper returns the spark-apply-mtu helper bytes (mode
-// 0755, root-owned): the oracle's quoted heredoc verbatim, byte for byte.
-func sparkApplyMTUHelper() []byte {
-	return []byte(mtuHelperScript)
-}
-
-const mtuHelperScript = "#!/usr/bin/env bash\n" +
-	"# Whitelisted in /etc/sudoers.d/spark-pair. Must stay root-owned, not user-writable.\n" +
-	"set -euo pipefail\n" +
-	"export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n" +
-	"umask 077\n" +
-	"[[ $EUID == 0 && \"${SUDO_UID:-}\" =~ ^[0-9]+$ ]] || exit 1\n" +
-	"F=/etc/netplan/40-cx7.yaml\n" +
-	"direct=/etc/netplan/40-spark-direct.yaml\n" +
-	"D=/var/lib/spark-pair-mtu\n" +
-	"[[ ! -L \"$D\" ]] || exit 1\n" +
-	"mkdir -p \"$D\"\n" +
-	"[[ $(stat -c '%u:%a' \"$D\") == 0:700 ]] || exit 1\n" +
-	"exec 9>\"$D/lock\"\n" +
-	"flock -w 120 9\n" +
-	"D=\"$D/$SUDO_UID\"\n" +
-	"mkdir -p \"$D\"\n" +
-	"[[ ! -L \"$D\" && $(stat -c '%u:%a' \"$D\") == 0:700 ]] || exit 1\n" +
-	"op=\"${1:?operation or MTU required}\"; shift\n" +
-	"if [[ \"$op\" == version ]]; then\n" +
-	"    if [[ ${1:-} == direct ]]; then echo 3; else echo 2; fi\n" +
-	"    exit 0\n" +
-	"fi\n" +
-	"legacy=0; rc=0\n" +
-	"if [[ \"$op\" =~ ^[0-9]+$ ]]; then\n" +
-	"    [[ \"$op\" =~ ^[0-9]{1,5}$ ]] && (( 10#$op > 0 && 10#$op <= 65535 )) || exit 1\n" +
-	"    legacy=1; mtu=\"$op\"; op=begin; token=$(cat /proc/sys/kernel/random/uuid)\n" +
-	"else\n" +
-	"    token=\"${1:?snapshot token required}\"; shift\n" +
-	"fi\n" +
-	"[[ \"$token\" =~ ^[0-9a-f-]{36}$ ]] || exit 1\n" +
-	"S=\"$D/snapshot\"\n" +
-	"mark_mtu() {\n" +
-	"    printf '%s\\n' \"$1\" > \"$S/status.new\" && sync -f \"$S/status.new\" &&\n" +
-	"        mv -f \"$S/status.new\" \"$S/status\" && sync -f \"$S\"\n" +
-	"}\n" +
-	"restore_mtu() {\n" +
-	"    local dev value failed=0\n" +
-	"    if [[ -f \"$S/netplan\" ]]; then\n" +
-	"        cp -a --remove-destination \"$S/netplan\" \"$F\" || failed=1\n" +
-	"    elif [[ -f \"$S/absent\" ]]; then rm -f \"$F\" || failed=1\n" +
-	"    else return 1; fi\n" +
-	"    timeout --kill-after=5 60 netplan apply || failed=1\n" +
-	"    while read -r dev value; do\n" +
-	"        ip link set dev \"$dev\" mtu \"$value\" || failed=1\n" +
-	"        [[ $(cat \"/sys/class/net/$dev/mtu\") == \"$value\" ]] || failed=1\n" +
-	"    done < \"$S/mtus\"\n" +
-	"    if [[ -f \"$S/netplan\" ]]; then\n" +
-	"        cmp -s \"$S/netplan\" \"$F\" || failed=1\n" +
-	"        [[ $(stat -c '%u:%g:%a:%y' \"$S/netplan\") == $(stat -c '%u:%g:%a:%y' \"$F\") ]] || failed=1\n" +
-	"    else [[ ! -e \"$F\" && ! -L \"$F\" ]] || failed=1; fi\n" +
-	"    (( failed == 0 )) || return 1\n" +
-	"    mark_mtu restored\n" +
-	"}\n" +
-	"if [[ \"$op\" == begin ]]; then\n" +
-	"    (( $# == 0 )) || exit 1\n" +
-	"    if [[ -f \"$S/token\" && $(cat \"$S/token\") == \"$token\" ]]; then\n" +
-	"        [[ $(cat \"$S/status\") == active ]] || exit 1\n" +
-	"    else\n" +
-	"        if [[ -e \"$S\" ]]; then\n" +
-	"            case \"$(cat \"$S/status\")\" in\n" +
-	"                committed|restored) ;;\n" +
-	"                *) echo \"MTU recovery pending: $(cat \"$S/token\")\" >&2; exit 1 ;;\n" +
-	"            esac\n" +
-	"        fi\n" +
-	"        stage=$(mktemp -d \"$D/preparing.XXXXXXXX\")\n" +
-	"        if [[ -e \"$direct\" || -L \"$direct\" ]]; then\n" +
-	"            [[ ! -e \"$F\" && ! -L \"$F\" && ! -L \"$direct\" && -f \"$direct\" ]] &&\n" +
-	"                grep -Fxq -e '# Managed by dgx direct mesh' -e '# Managed by spark-pair-setup direct mesh' \"$direct\" || exit 1\n" +
-	"            F=\"$direct\"\n" +
-	"            touch \"$stage/direct\"\n" +
-	"        fi\n" +
-	"        [[ ! -L \"$F\" && ( ! -e \"$F\" || -f \"$F\" ) ]] || exit 1\n" +
-	"        if [[ -f \"$F\" ]]; then cp -a \"$F\" \"$stage/netplan\"; else touch \"$stage/absent\"; fi\n" +
-	"        devices=$(ibdev2netdev)\n" +
-	"        mapfile -t IFACES < <(awk '/Up\\)/ {print $5}' <<< \"$devices\" | tr -d '()' | sort -u)\n" +
-	"        if [[ \"$F\" == \"$direct\" ]]; then\n" +
-	"            # Only touch this mesh's interfaces, including when a new port has come up since pairing.\n" +
-	"            mapfile -t IFACES < <(awk '/^    [[:alnum:]_.-]+:$/ {sub(/:$/,\"\",$1); print $1}' \"$F\")\n" +
-	"            for dev in \"${IFACES[@]}\"; do\n" +
-	"                awk -v dev=\"$dev\" '$5==dev && $NF==\"(Up)\" {found=1} END {exit !found}' <<< \"$devices\" || exit 1\n" +
-	"            done\n" +
-	"        fi\n" +
-	"        (( ${#IFACES[@]} > 0 )) || exit 1\n" +
-	"        for dev in \"${IFACES[@]}\"; do\n" +
-	"            [[ \"$dev\" =~ ^[a-zA-Z0-9_.:-]+$ && \"$dev\" != *..* ]] || exit 1\n" +
-	"            value=$(cat \"/sys/class/net/$dev/mtu\")\n" +
-	"            [[ \"$value\" =~ ^[0-9]+$ ]] || exit 1\n" +
-	"            printf '%s %s\\n' \"$dev\" \"$value\" >> \"$stage/mtus\"\n" +
-	"        done\n" +
-	"        echo \"$token\" > \"$stage/token\"; echo active > \"$stage/status\"\n" +
-	"        sync -f \"$stage\"\n" +
-	"        rm -rf \"$S\"; mv \"$stage\" \"$S\"; sync -f \"$D\"\n" +
-	"    fi\n" +
-	"    (( legacy )) || exit 0\n" +
-	"    set -- \"$mtu\" persist; op=apply\n" +
-	"fi\n" +
-	"[[ -f \"$S/token\" && $(cat \"$S/token\") == \"$token\" ]] || { echo 'Unknown or stale MTU snapshot; nothing restored.' >&2; exit 1; }\n" +
-	"if [[ -f \"$S/direct\" ]]; then F=\"$direct\"; fi\n" +
-	"case \"$op\" in\n" +
-	"    restore) (( $# == 0 )) || exit 1; restore_mtu; exit ;;\n" +
-	"    commit) (( $# == 0 )) || exit 1; mark_mtu committed; exit ;;\n" +
-	"    apply) [[ $(cat \"$S/status\") == active && $# -ge 1 && $# -le 2 ]] || exit 1 ;;\n" +
-	"    *) exit 1 ;;\n" +
-	"esac\n" +
-	"mtu=\"$1\"; persist=\"${2:-}\"\n" +
-	"[[ \"$mtu\" =~ ^[0-9]{1,5}$ && ( -z \"$persist\" || \"$persist\" == persist ) ]] || exit 1\n" +
-	"(( 10#$mtu > 0 && 10#$mtu <= 65535 )) || exit 1\n" +
-	"mtu=$((10#$mtu))\n" +
-	"trap 'rc=$?; trap - ERR INT TERM; restore_mtu || echo \"MTU recovery pending: $token\" >&2; exit \"$rc\"' ERR\n" +
-	"trap 'trap - ERR INT TERM; restore_mtu || echo \"MTU recovery pending: $token\" >&2; exit 130' INT TERM\n" +
-	"if [[ \"$persist\" == persist && -f \"$F\" ]]; then\n" +
-	"    [[ ! -L \"$F\" ]] || exit 1\n" +
-	"    sed -i '/^      mtu: /d' \"$F\"\n" +
-	"    sed -i \"s/^      dhcp4: no/      dhcp4: no\\n      mtu: $mtu/\" \"$F\"\n" +
-	"    timeout --kill-after=5 60 netplan apply\n" +
-	"fi\n" +
-	"while read -r dev value; do\n" +
-	"    ip link set dev \"$dev\" mtu \"$mtu\"\n" +
-	"    [[ $(cat \"/sys/class/net/$dev/mtu\") == \"$mtu\" ]]\n" +
-	"done < \"$S/mtus\"\n" +
-	"if (( legacy )); then mark_mtu committed; fi\n" +
-	"echo \"mtu $mtu applied${persist:+ (live + persistent)}\"\n"
 
 // authorizedKeyAppend returns the new authorized_keys bytes with key
 // appended when absent, mirroring grant_local's python present check
@@ -631,10 +403,8 @@ func tuneDocker(r runner, stdout, stderr io.Writer) int {
 	w.Printf("  Restarting Docker to apply the merged configuration.\n")
 	// Restart last, under sudo, as the plan's single Execs step.
 	step := plan.Execs[0]
-	if _, serr, code, err := r.localRun("sudo", append([]string{step.Command}, step.Args...), step.Env, nil); err != nil || code != 0 {
-		if serr != "" {
-			_, _ = fmt.Fprint(stderr, serr)
-		}
+	if err := systemdChange(r, step.Args...); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 		return requireFail(stderr, "Docker restart failed after configuration installation; restoring this run's preimage.")
 	}
 	return 0
@@ -698,21 +468,25 @@ func hardenSudo(r runner, stdout, stderr io.Writer) int {
 		}
 	}
 	user := os.Getenv("USER")
-	if err := r.writeTarget(sparkHelperPath, sparkNetResetHelper(), 0o755, true); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
-		return 1
+	self, err := os.Executable()
+	if err != nil {
+		return requireFail(stderr, err.Error())
 	}
-	if _, _, code, err := r.localRun("sudo", []string{"chown", "root:root", sparkHelperPath}, nil, nil); err != nil || code != 0 {
-		_, _ = fmt.Fprintln(stderr, "commands: harden-sudo: chown helper")
-		return 1
+	binary, err := os.ReadFile(self)
+	if err != nil {
+		return requireFail(stderr, err.Error())
 	}
-	if err := r.writeTarget(sparkMTUHelperPath, sparkApplyMTUHelper(), 0o755, true); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
-		return 1
-	}
-	if _, _, code, err := r.localRun("sudo", []string{"chown", "root:root", sparkMTUHelperPath}, nil, nil); err != nil || code != 0 {
-		_, _ = fmt.Fprintln(stderr, "commands: harden-sudo: chown mtu helper")
-		return 1
+	for _, path := range []string{sparkHelperPath, sparkMTUHelperPath} {
+		info, err := r.statPath(path, true)
+		if err != nil || (info.kind != "absent" && info.kind != "file") {
+			return requireFail(stderr, fmt.Sprintf("commands: harden-sudo: unsafe helper path %s: %v", path, err))
+		}
+		if err := r.writeTarget(path, binary, 0o755, true); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		if _, _, code, err := r.localRun("sudo", []string{"chown", "root:root", path}, nil, nil); err != nil || code != 0 {
+			return requireFail(stderr, "commands: harden-sudo: chown "+path)
+		}
 	}
 	if err := r.writeTarget(sparkSudoersPath, sparkPairSudoers(user), 0o440, true); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -730,7 +504,7 @@ func hardenSudo(r runner, stdout, stderr io.Writer) int {
 		return requireFail(stderr, "sudoers validation failed; removing the invalid drop-in and attempting recovery.")
 	}
 	w.Printf("  sudoers drop-in validated (%s)\n", sparkSudoersPath)
-	w.Printf("  passwordless helpers for %s: spark-net-reset, spark-apply-mtu.\n", user)
+	w.Printf("  passwordless helpers for %s: dgx-net-reset, dgx-apply-mtu.\n", user)
 	return 0
 }
 
@@ -1194,7 +968,7 @@ func hardenSSHD(r runner, stdout, stderr io.Writer) int {
 	w.Printf("Hardening sshd (key-only login)...\n")
 	// Journal the reload inverse before any write, plan the sshd_config
 	// edit, then snapshot every affected path before rewriting them.
-	if err := tr.Journal("sudo systemctl reload ssh 2>/dev/null || sudo systemctl reload sshd"); err != nil {
+	if err := tr.Journal("reload_ssh"); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
@@ -1238,11 +1012,8 @@ func hardenSSHD(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	if _, _, code, err := r.localRun("sudo", []string{"systemctl", "reload", "ssh"}, nil, nil); err != nil || code != 0 {
-		if _, _, code2, err2 := r.localRun("sudo", []string{"systemctl", "reload", "sshd"}, nil, nil); err2 != nil || code2 != 0 {
-			_, _ = fmt.Fprintln(stderr, "commands: harden-sshd: reload sshd")
-			return 1
-		}
+	if err := reloadSSHD(r); err != nil {
+		return requireFail(stderr, err.Error())
 	}
 	settings, serr, code, err = r.localRun("sudo", []string{"sshd", "-T"}, nil, nil)
 	if err != nil || code != 0 {
@@ -1257,6 +1028,16 @@ func hardenSSHD(r runner, stdout, stderr io.Writer) int {
 	}
 	w.Printf("  password auth disabled (%s); fresh local key login verified; existing sessions unaffected.\n", sparkSSHDDropinPath)
 	return 0
+}
+
+func reloadSSHD(r runner) error {
+	if err := systemdChange(r, "reload", "ssh"); err == nil {
+		return nil
+	}
+	if err := systemdChange(r, "reload", "sshd"); err == nil {
+		return nil
+	}
+	return fmt.Errorf("commands: harden-sshd: reload sshd")
 }
 
 // verifySSHDPolicy runs the effective-config gate: the global `sshd -T`
@@ -1513,10 +1294,6 @@ func grant(r runner, args []string, stdout, stderr io.Writer) int {
 		}
 		w.Printf("  key added on %s\n", peer)
 	}
-	if err := ensureSharedKeyConfigBlock(); err != nil {
-		_, _ = fmt.Fprintln(stderr, err.Error())
-		return 1
-	}
 	return 0
 }
 
@@ -1612,7 +1389,7 @@ func purge(r runner, args []string, stdout, stderr io.Writer) int {
 	if code := purgeConfig(r, stdout, stderr); code != 0 {
 		return code
 	}
-	defer cleanupPeerStaged(targets, stderr)
+	defer cleanupPeerStaged("", targets, stderr)
 	for _, target := range targets {
 		if err := purgePeerRun(target, "access"); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Purge/revocation incomplete on %s; local management access retained.\n", target)
@@ -1714,26 +1491,27 @@ func purgeNetplanTargets(layout string) []string {
 func purgeDockerContainer(r runner, name string, stderr io.Writer) bool {
 	out, _, code, err := r.localRun("docker", []string{"ps", "-a", "--no-trunc", "--filter", "name=^/" + name + "$", "--format", "{{.ID}}"}, nil, nil)
 	id := strings.TrimSpace(out)
-	if err != nil || code != 0 || id == "" {
-		// Absent or unqueryable: best-effort stop/removal as before.
-		_, _, _, _ = r.localRun("docker", []string{"stop", "-t", "5", name}, nil, nil)
-		_, _, _, _ = r.localRun("docker", []string{"rm", "-f", name}, nil, nil)
+	if err != nil || code != 0 {
+		_, _ = fmt.Fprintf(stderr, "commands: purge: cannot identify container %s (exit %d): %v\n", name, code, err)
+		return false
+	}
+	if id == "" {
 		return true
 	}
 	service := strings.TrimPrefix(name, "spark-")
 	env := resolveServeEnv()
-	if err := servingOwned(r, env, "", "local", id, service, ""); err != nil {
+	if err := servingOwned(r, env, "local", "", id, service, ""); err != nil {
 		_, _ = fmt.Fprintf(stderr, "Preserving unmanaged container %s (%s)\n", id, name)
 		return true
 	}
-	if _, serr, code, err := r.localRun("docker", []string{"stop", "-t", "5", name}, nil, nil); err != nil || code != 0 {
+	if _, serr, code, err := r.localRun("docker", []string{"stop", "-t", "5", id}, nil, nil); err != nil || code != 0 {
 		if serr != "" {
 			_, _ = fmt.Fprintf(stderr, "%s", serr)
 		}
 		_, _ = fmt.Fprintf(stderr, "commands: purge: stop container %s\n", name)
 		return false
 	}
-	if _, serr, code, err := r.localRun("docker", []string{"rm", "-f", name}, nil, nil); err != nil || code != 0 {
+	if _, serr, code, err := r.localRun("docker", []string{"rm", "-f", id}, nil, nil); err != nil || code != 0 {
 		if serr != "" {
 			_, _ = fmt.Fprintf(stderr, "%s", serr)
 		}
@@ -1765,7 +1543,14 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 	// Fabric netplan removal honors the recorded layout: an existing
 	// (externally owned) fabric keeps its files and addresses.
 	layout := stateGet("fabric_layout")
-	for _, p := range purgeNetplanTargets(layout) {
+	netplans := purgeNetplanTargets(layout)
+	if layout == "direct" {
+		if err := meshNetplanRemoveDirect(r); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		netplans = nil
+	}
+	for _, p := range netplans {
 		if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", p}, nil, nil); err != nil || code != 0 {
 			_, _ = fmt.Fprintln(stderr, "commands: purge: remove fabric netplan")
 			return 1
@@ -1784,30 +1569,14 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 	}
 	// sysctl_roce undo: remove the RoCE IPv4 conf and reload.
 	_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", sysctl.RoCEIPv4ConfPath}, nil, nil)
-	// Remove the managed tune files and their backups. The oracle lists
-	// $SYSCTL_CONF plus these backups explicitly; the Go port uses the
-	// sysctl path constants so the list cannot drift.
-	remove := []string{
-		sysctl.SysctlConfPath,
-		sysctl.LimitsConfPath,
-		sysctl.SysctlConfPath + ".spark-bak",
-		sysctl.LimitsConfPath + ".spark-bak",
-		sparkSudoersPath + ".spark-bak",
-		sparkHelperPath + ".spark-bak",
-		sparkMTUHelperPath + ".spark-bak",
-		sparkSSHDDropinPath + ".spark-bak",
-		sysctl.GPUPersistenceUnitPath + ".spark-bak",
-	}
+	remove := []string{sysctl.SysctlConfPath, sysctl.LimitsConfPath}
 	args := append([]string{"rm", "-f"}, remove...)
 	if _, _, code, err := r.localRun("sudo", args, nil, nil); err != nil || code != 0 {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: remove tune files")
 		return 1
 	}
-	// GPU persistence unit (when installed). List-unit-files output is
-	// advisory only; the missing-unit disable is tolerated and the rm
-	// below is the real removal.
-	_, _, _, _ = r.localRun("systemctl", []string{"list-unit-files", "--no-legend"}, nil, nil)
-	_, _, _, _ = r.localRun("sudo", []string{"systemctl", "disable", "--now", "spark-gpu-persistence.service"}, nil, nil)
+	// The unit may already be absent during a purge retry.
+	_ = systemdChange(r, "disable", "--now", "spark-gpu-persistence.service")
 	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", sysctl.GPUPersistenceUnitPath}, nil, nil); err != nil || code != 0 {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: remove gpu unit")
 		return 1
@@ -1816,23 +1585,17 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: remove ollama drop-in")
 		return 1
 	}
-	if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "daemon-reload"}, nil, nil); err != nil || code != 0 {
-		if serr != "" {
-			_, _ = fmt.Fprint(stderr, serr)
-		}
+	if err := systemdChange(r, "daemon-reload"); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
-	if _, _, code, err := r.localRun("sudo", []string{"systemctl", "reload", "ssh"}, nil, nil); err != nil || code != 0 {
-		if _, _, code2, err2 := r.localRun("sudo", []string{"systemctl", "reload", "sshd"}, nil, nil); err2 != nil || code2 != 0 {
-			_, _ = fmt.Fprintln(stderr, "commands: purge: reload sshd")
-			return 1
-		}
+	if err := reloadSSHD(r); err != nil {
+		_, _ = fmt.Fprintln(stderr, "commands: purge: reload sshd")
+		return 1
 	}
-	if _, _, code, err := r.localRun("systemctl", []string{"is-active", "--quiet", "ollama"}, nil, nil); err == nil && code == 0 {
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "restart", "ollama"}, nil, nil); err != nil || code != 0 {
-			if serr != "" {
-				_, _ = fmt.Fprint(stderr, serr)
-			}
+	if serviceRunning(r, "ollama") {
+		if err := systemdChange(r, "restart", "ollama"); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
 			return 1
 		}
 	}
@@ -1843,7 +1606,7 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	// fstab: restore the baseline when present, else the legacy backup.
+	// Restore the saved fstab baseline before remounting.
 	logDir := tx.LogDirFor(os.Getenv("HOME"))
 	fstabBase := filepath.Join(logDir, "baseline-fstab")
 	if _, err := os.Lstat(fstabBase); err == nil {
@@ -1857,60 +1620,25 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 			}
 			return 1
 		}
-		_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", "--", "/etc/fstab.spark-bak"}, nil, nil)
-		_, _, _, _ = r.localRun("sudo", []string{"rm", "-rf", "--", fstabBase}, nil, nil)
-	} else if fstabBak := "/etc/fstab.spark-bak"; true {
-		if si, err := r.statPath(fstabBak, true); err == nil && si.kind == "file" {
-			if _, serr, code, err := r.localRun("sudo", []string{"mv", "-f", fstabBak, "/etc/fstab"}, nil, nil); err != nil || code != 0 {
-				if serr != "" {
-					_, _ = fmt.Fprint(stderr, serr)
-				}
-				return 1
-			}
-			if _, serr, code, err := r.localRun("sudo", []string{"mount", "-o", "remount,relatime", "/"}, nil, nil); err != nil || code != 0 {
-				if serr != "" {
-					_, _ = fmt.Fprint(stderr, serr)
-				}
-				return 1
-			}
-		} else if si, err := r.statPath(fstabBak, true); err == nil && si.kind == "link" {
-			_, _ = fmt.Fprintln(stderr, "Cannot restore fstab: the backup target is missing; retaining its link.")
-			return 1
+		if err := os.RemoveAll(fstabBase); err != nil {
+			return requireFail(stderr, err.Error())
 		}
+	} else if !os.IsNotExist(err) {
+		return requireFail(stderr, err.Error())
 	}
 	// CPU performance unit (when installed); the missing-unit disable
 	// is tolerated like the original's grep guard.
-	_, _, _, _ = r.localRun("sudo", []string{"systemctl", "disable", "--now", "spark-cpu-performance.service"}, nil, nil)
+	_ = systemdChange(r, "disable", "--now", "spark-cpu-performance.service")
 	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", sysctl.CPUPerformanceUnitPath}, nil, nil); err != nil || code != 0 {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: remove cpu unit")
 		return 1
 	}
-	// Docker daemon config: restore the baseline when present, else the
-	// legacy backup, then validate and restart.
+	// Restore the saved Docker configuration before restarting the daemon.
 	dockerBase := filepath.Join(logDir, "baseline-docker")
-	dockerBak := sysctl.DockerDaemonPath + ".spark-bak"
-	_, dockerBaseErr := os.Lstat(dockerBase)
-	restoredDocker := false
-	if dockerBaseErr == nil {
+	if _, err := os.Lstat(dockerBase); err == nil {
 		if err := restoreFileBaseline(r, logDir, "baseline-docker", sysctl.DockerDaemonPath); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
+			return requireFail(stderr, err.Error())
 		}
-		restoredDocker = true
-	}
-	si, err := r.statPath(dockerBak, true)
-	legacyDocker := err == nil && (si.kind == "file" || si.kind == "link")
-	if legacyDocker && !restoredDocker {
-		if si.kind == "file" {
-			if _, serr, code, err := r.localRun("sudo", []string{"cp", "-a", "--remove-destination", "--", dockerBak, sysctl.DockerDaemonPath}, nil, nil); err != nil || code != 0 {
-				if serr != "" {
-					_, _ = fmt.Fprint(stderr, serr)
-				}
-				return 1
-			}
-		}
-	}
-	if restoredDocker || legacyDocker {
 		// dockerd --validate gate (skipped when --validate is absent,
 		// exactly as validateStaged does for tune-docker).
 		if _, _, code, err := r.localRun("sudo", []string{"dockerd", "--help"}, nil, nil); err == nil && code == 0 {
@@ -1928,14 +1656,15 @@ func purgeConfig(r runner, stdout, stderr io.Writer) int {
 				}
 			}
 		}
-		if _, serr, code, err := r.localRun("sudo", []string{"systemctl", "restart", "docker"}, nil, nil); err != nil || code != 0 {
-			if serr != "" {
-				_, _ = fmt.Fprint(stderr, serr)
-			}
+		if err := systemdChange(r, "restart", "docker"); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
 			return 1
 		}
-		_, _, _, _ = r.localRun("sudo", []string{"rm", "-rf", "--", dockerBase}, nil, nil)
-		_, _, _, _ = r.localRun("sudo", []string{"rm", "-f", "--", dockerBak}, nil, nil)
+		if err := os.RemoveAll(dockerBase); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+	} else if !os.IsNotExist(err) {
+		return requireFail(stderr, err.Error())
 	}
 	// Shell init block and fabric env.
 	bashrc := filepath.Join(os.Getenv("HOME"), ".bashrc")
@@ -1999,17 +1728,10 @@ func purgeAccess(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: remove helpers")
 		return 1
 	}
-	// Strip the managed hosts block (O1), then remove the backup.
+	// Strip only the managed hosts block.
 	if _, _, code, err := r.localRun("sudo", []string{"sed", "-i", "/^# spark-pair-begin$/,/^# spark-pair-end$/d", "/etc/hosts"}, nil, nil); err != nil || code != 0 {
 		return 1
 	}
-	if _, _, code, err := r.localRun("sudo", []string{"rm", "-f", "/etc/hosts.spark-bak"}, nil, nil); err != nil || code != 0 {
-		_, _ = fmt.Fprintln(stderr, "commands: purge: remove hosts backup")
-		return 1
-	}
-	// First-tune baselines are kept: they are the only copies of the
-	// pre-tune config, and deleting them before restoring would lose it.
-	// (Baseline restore itself is tracked in the header gap list.)
 	// Revoke the shared key from authorized_keys (the oracle's python
 	// regex skips comments and removes the key's lines; a missing
 	// authorized_keys skips, and comment lines are removed even when the
@@ -2070,10 +1792,6 @@ func purgeAccess(r runner, stdout, stderr io.Writer) int {
 	}
 	if _, _, code, err := r.localRun("rm", []string{"-f", statePath()}, nil, nil); err != nil || code != 0 {
 		_, _ = fmt.Fprintln(stderr, "commands: purge: remove state")
-		return 1
-	}
-	if _, _, code, err := r.localRun("rm", []string{"-f", filepath.Join(os.Getenv("HOME"), "run_cluster.sh")}, nil, nil); err != nil || code != 0 {
-		_, _ = fmt.Fprintln(stderr, "commands: purge: remove legacy run_cluster.sh")
 		return 1
 	}
 	hostname, _ := os.Hostname()
@@ -2210,19 +1928,28 @@ func parseTypeBlob(s string) (string, string, string, bool) {
 	return typ, blob, tail, true
 }
 
-// RunCommand implements the _run-command internal dispatcher: `manual`
-// takes the manual lock and runs the command, while `provisional`,
-// `cleanup` and `recovery` take the mutation lock, load the run, check
-// its decision state, and then run the command. Inner verbs implemented
-// so far: roce_ipv4_plan/local, bash -c, state_set, and the nccl peer
-// helpers; anything else reports not-implemented. Dispatch lists
-// _run-command as a tail opt-out, so the tail skips accept/rollback.
+// RunCommand dispatches scoped peer operations. Provisional, cleanup and
+// recovery operations hold the run lock and check its decision before executing.
+// Manual operations hold the manual mutation lock. Preview reads only.
 func RunCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if len(args) < 1 {
 		return 1
 	}
 	mode := args[0]
 	inner := args[1:]
+	if mode == "preview" {
+		if len(inner) != 4 || inner[0] != "nccl_clean_local" || inner[1] != "preview" {
+			return 1
+		}
+		r := realRunner{}
+		if r.isRoot() {
+			return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
+		}
+		if err := ncclCleanPreview(r, os.Getenv("HOME"), inner[2], inner[3], stdout, stderr); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
+	}
 	switch mode {
 	case "manual":
 		held, ok := lockInstallDeps(stderr, tx.LogDirFor(os.Getenv("HOME")))
@@ -2242,6 +1969,9 @@ func RunCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 			return 1
 		}
 		defer tr.Release()
+		if tr.RunDir == "" {
+			return 1
+		}
 		switch mode {
 		case "provisional":
 			if tr.Decision != tx.DecisionPending {
@@ -2285,41 +2015,56 @@ func runInnerCommand(inner []string, tr *tx.Tx, stdin io.Reader, stdout, stderr 
 		return 1
 	}
 	switch inner[0] {
-	case "bash":
-		if len(inner) < 3 || inner[1] != "-c" {
-			_, _ = fmt.Fprintf(stderr, "dgx: _run-command bash: want -c <script> [args...]\n")
+	case "nccl_mpi":
+		if tr == nil || tr.Decision != tx.DecisionPending {
 			return 1
 		}
-		data, err := io.ReadAll(stdin)
+		return ncclPeerMPI(realRunner{}, inner[1:], stdout, stderr)
+	case "nccl_rank_stage":
+		return ncclStageRank(tr, inner[1:], stdout, stderr)
+	case "pair_shared_key":
+		if len(inner) != 1 {
+			return 1
+		}
+		if err := installFabricKey(realRunner{}, tr, stdin); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
+	case "bench_iperf":
+		if tr == nil || tr.Decision != tx.DecisionPending || len(inner) != 5 {
+			return 1
+		}
+		dst, addrErr := netip.ParseAddr(inner[1])
+		port, portErr := strconv.ParseUint(inner[2], 10, 16)
+		duration, durationErr := strconv.Atoi(inner[3])
+		if addrErr != nil || !dst.Is4() || portErr != nil || port == 0 || durationErr != nil ||
+			duration < 1 || duration > 30 || (inner[4] != "" && inner[4] != "bidir") {
+			return requireFail(stderr, "invalid benchmark endpoint")
+		}
+		args := []string{"--kill-after=5", "30", "iperf3", "-c", dst.String(), "-p", strconv.Itoa(int(port)),
+			"-P", "8", "-t", strconv.Itoa(duration), "-J"}
+		if inner[4] == "bidir" {
+			args = append(args, "--bidir")
+		}
+		return runScopedPeerTool(stdout, stderr, "timeout", args)
+	case "mtu_helper":
+		if tr == nil {
+			return 1
+		}
+		op, token, _, _, err := parseMTUHelper(inner[1:])
 		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
+			return requireFail(stderr, err.Error())
 		}
-		out, serr, code, rerr := realRunner{}.localRun("bash", inner[1:], nil, data)
-		_, _ = fmt.Fprint(stdout, out)
-		_, _ = fmt.Fprint(stderr, serr)
-		if rerr != nil {
-			_, _ = fmt.Fprintln(stderr, rerr.Error())
-			return 1
+		if (op == "commit") != (tr.Decision == tx.DecisionAccepted) ||
+			((op == "begin" || op == "apply") && tr.Decision != tx.DecisionPending) {
+			return requireFail(stderr, "MTU operation conflicts with transaction decision")
 		}
-		return code
-	case "sudo":
-		if len(inner) < 1 {
-			return 1
+		if op == "begin" {
+			if err := persistSweepToken(tr, token, []string{"local"}); err != nil {
+				return requireFail(stderr, err.Error())
+			}
 		}
-		data, err := io.ReadAll(stdin)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		out, serr, code, rerr := realRunner{}.localRun("sudo", inner[1:], nil, data)
-		_, _ = fmt.Fprint(stdout, out)
-		_, _ = fmt.Fprint(stderr, serr)
-		if rerr != nil {
-			_, _ = fmt.Fprintln(stderr, rerr.Error())
-			return 1
-		}
-		return code
+		return runScopedPeerTool(stdout, stderr, "sudo", append([]string{"-n", sparkMTUHelperPath}, inner[1:]...))
 	case "state_set":
 		rest := inner[1:]
 		if len(rest) == 0 || len(rest)%2 != 0 {
@@ -2374,7 +2119,7 @@ func runInnerCommand(inner []string, tr *tx.Tx, stdin io.Reader, stdout, stderr 
 		// local apply path with an empty plan (values come from rows).
 		return rocePeerApply(r, tr, rows, stdout, stderr)
 	case "nccl_reserve_stage":
-		if len(inner) != 2 {
+		if len(inner) != 2 || tr == nil || tr.Decision != tx.DecisionPending || inner[1] != tr.RunID {
 			return 1
 		}
 		if err := ncclReserveStage(inner[1]); err != nil {
@@ -2382,65 +2127,85 @@ func runInnerCommand(inner []string, tr *tx.Tx, stdin io.Reader, stdout, stderr 
 			return 1
 		}
 		return 0
+	case "nccl_receive_build":
+		if len(inner) != 2 {
+			return 1
+		}
+		if err := receiveNCCLBuild(commandContext(), tr, inner[1], stdin, stdout, stderr); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
 	case "nccl_build_id":
-		id, err := ReadActiveBuildID(mustLedger())
-		if err != nil || id == "" {
-			// Legacy when unset.
-			_, _ = fmt.Fprint(stdout, "legacy")
-			return 0
+		ledger, err := ledgerFromPath(statePath())
+		if err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		id, err := ReadActiveBuildID(ledger)
+		if err != nil {
+			return requireFail(stderr, err.Error())
 		}
 		_, _ = fmt.Fprint(stdout, id)
 		return 0
 	case "nccl_artifact":
-		if len(inner) != 3 || inner[1] != "inventory" {
+		if len(inner) != 3 || (inner[1] != "inventory" && inner[1] != "library") {
 			return 1
 		}
-		digest, err := ncclInventoryDigest(inner[2])
+		if inner[1] == "library" && (tr == nil || tr.Decision != tx.DecisionPending) {
+			return 1
+		}
+		ledger, err := ledgerFromPath(statePath())
+		if err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		artifact, err := verifyNCCLArtifacts(realRunner{}, os.Getenv("HOME"), inner[2], ledger, true)
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
-		_, _ = fmt.Fprint(stdout, digest)
+		if inner[1] == "library" {
+			_, _ = fmt.Fprint(stdout, artifact.Library)
+		} else {
+			_, _ = fmt.Fprint(stdout, artifact.Fingerprint)
+		}
 		return 0
-	case "mesh_netplan_stage":
-		if tr == nil {
-			_, _ = fmt.Fprintf(stderr, "dgx: _run-command mesh_netplan_stage: no transaction\n")
-			return 1
-		}
-		data, err := io.ReadAll(stdin)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		if len(data) == 0 {
-			_, _ = fmt.Fprintf(stderr, "dgx: _run-command mesh_netplan_stage: empty netplan\n")
+	case "nccl_clean_local":
+		if len(inner) != 4 || inner[1] != "prune" || tr == nil {
 			return 1
 		}
 		r := realRunner{}
-		mode, err := snapshotAndJournal(r, tr, directNetplan, true)
-		if err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
+		if r.isRoot() {
+			return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
 		}
-		if err := r.writeTarget(directNetplan, data, mode, true); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
+		work, err := acquireNCCLWorkLock(tr.LogDir)
+		if err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		defer releaseNCCLWorkLock(work)
+		if err := ncclCleanLocal(r, tr, os.Getenv("HOME"), inner[2], inner[3], stdout, stderr); err != nil {
+			return requireFail(stderr, err.Error())
 		}
 		return 0
-	case "mesh_netplan_apply":
-		r := realRunner{}
-		if _, serr, code, err := r.localRun("sudo", []string{"netplan", "apply"}, nil, nil); err != nil || code != 0 {
-			if serr != "" {
-				_, _ = fmt.Fprint(stderr, serr)
-			}
-			_, _ = fmt.Fprintf(stderr, "dgx: _run-command mesh_netplan_apply: netplan apply (exit %d)\n", code)
-			return 1
+	case "mesh_wake", "mesh_woke_count", "mesh_inventory", "mesh_probe_key",
+		"mesh_start_probe", "mesh_finish_probe", "mesh_restore_probe_ports",
+		"mesh_netplan_stage", "mesh_netplan_apply", "mesh_verify_links":
+		if err := meshNodeCommand(realRunner{}, tr, inner, stdin, stdout); err != nil {
+			return requireFail(stderr, err.Error())
 		}
 		return 0
 	default:
 		_, _ = fmt.Fprintf(stderr, "dgx: _run-command: not yet implemented: %s\n", inner[0])
 		return 1
 	}
+}
+
+func runScopedPeerTool(stdout, stderr io.Writer, executable string, argv []string) int {
+	out, serr, code, err := (realRunner{}).localRun(executable, argv, nil, nil)
+	_, _ = fmt.Fprint(stdout, out)
+	_, _ = fmt.Fprint(stderr, serr)
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	return code
 }
 
 // rocePeerApply applies roce-ipv4-only locally on a peer under its loaded
@@ -2483,7 +2248,7 @@ func rocePeerApply(r runner, tr *tx.Tx, rows []sysctl.RoCEIPv4Row, stdout, stder
 			return 1
 		}
 		if current != "1" {
-			if err := tr.Journal(fmt.Sprintf("sudo sysctl -q -w %s=%s", key, current)); err != nil {
+			if err := tr.Journal("roce_ipv4_set", row.Name, row.MAC, current); err != nil {
 				_, _ = fmt.Fprintln(stderr, err.Error())
 				return 1
 			}
@@ -2532,45 +2297,12 @@ func ncclReserveStage(id string) error {
 	if tr != nil {
 		// Journals the discard inverse with the oracle name so oracle
 		// replay also understands it (handler added for that purpose).
-		if err := tr.Journal("nccl_discard_stage " + id); err != nil {
+		if err := tr.Journal("nccl_discard_stage", id); err != nil {
 			return err
 		}
 	}
 	if err := os.Mkdir(dir, 0o700); err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, ".spark-owner"), []byte("dgx-nccl-v1 "+id+"\n"), 0o600)
-}
-
-// mustLedger loads the state ledger, empty on failure.
-func mustLedger() *state.Ledger {
-	ledger, _ := ledgerFromPath(statePath())
-	if ledger == nil {
-		ledger, _ = state.Load(statePath())
-	}
-	return ledger
-}
-
-// ncclInventoryDigest fingerprints the staged build artifacts.
-func ncclInventoryDigest(id string) (string, error) {
-	home := os.Getenv("HOME")
-	ncclSource, testsSource, _, err := SelectBuildPaths(id, home)
-	if err != nil {
-		return "", err
-	}
-	libPath := filepath.Join(ncclSource, "build", "lib", "libnccl.so.2")
-	if _, err := os.Stat(libPath); err != nil {
-		return "", fmt.Errorf("nccl: inventory: %w", err)
-	}
-	binPath := filepath.Join(testsSource, "build", "all_reduce_perf")
-	if _, err := os.Stat(binPath); err != nil {
-		return "", fmt.Errorf("nccl: inventory: %w", err)
-	}
-	if resolved, err := filepath.EvalSymlinks(libPath); err == nil {
-		libPath = resolved
-	}
-	if resolved, err := filepath.EvalSymlinks(binPath); err == nil {
-		binPath = resolved
-	}
-	return nccl.Fingerprint(libPath, binPath)
+	return atomic.Publish(filepath.Join(dir, ".spark-owner"), []byte(nccl.BuildOwnerPrefix+id+"\n"), "")
 }

@@ -5,11 +5,8 @@
 // the original's staged-temp, chown, atomic-rename, chmod and no-follow
 // utime steps. JournalRestore records the _restore-snapshot inverse.
 //
-// Two port additions are additive only (the oracle ignores unknown files in a
-// snapshot directory): a "path" sidecar naming the snapshotted path so a
-// key-only restore can find its target, and an "elevated" marker so a later
-// JournalRestore can prefix sudo for root-owned snapshots. metadata.json and
-// the journal line format are byte-compatible with the original.
+// A path sidecar supplies the target for key-based replay. The elevated
+// marker records whether restoration needs root privileges.
 package tx
 
 import (
@@ -796,15 +793,15 @@ func (t *Tx) Restore(name string) error {
 	if t.RunDir == "" {
 		return fmt.Errorf("tx: restore %s: no run directory", name)
 	}
-	dir, _, path, isKey := resolveSnapshot(t.RunDir, name)
+	dir, key, path, isKey := resolveSnapshot(t.RunDir, name)
 	if isKey {
 		raw, err := os.ReadFile(filepath.Join(dir, pathSidecarName))
 		if err != nil {
 			return fmt.Errorf("tx: restore %s: read path sidecar: %w", name, err)
 		}
 		path = string(raw)
-		if path == "" {
-			return fmt.Errorf("tx: restore %s: empty path sidecar", name)
+		if !filepath.IsAbs(path) || SnapshotName(path) != key {
+			return fmt.Errorf("tx: restore %s: path sidecar does not match snapshot key", name)
 		}
 	}
 	return restoreSnapshot(dir, path)
@@ -950,22 +947,8 @@ func isElevatedSnapshot(dir string) bool {
 	return err == nil
 }
 
-// buildRestoreInverse formats the journal inverse:
-// "<self> _restore-snapshot <runDir> <name>" (each shell-quoted), or with a
-// leading "sudo " when the snapshot was captured elevated.
-func buildRestoreInverse(self, runDir, name string, elevated bool) string {
-	inv := bashQuote(self) + " _restore-snapshot " + bashQuote(runDir) + " " + bashQuote(name)
-	if elevated {
-		return "sudo " + inv
-	}
-	return inv
-}
-
-// JournalRestore journals the restore inverse for snapshot name (key or path
-// alias) via Journal, so Rollback replays it as "{self} _restore-snapshot
-// <runDir> <name>" in a fresh shell. Elevated snapshots are journaled as
-// "sudo {self} _restore-snapshot <runDir> <name>" because restoring root files
-// needs the ticket that follows sudo -v.
+// JournalRestore records the restoration of a captured snapshot. Name may
+// be the snapshot key or an absolute path to the captured object.
 func (t *Tx) JournalRestore(name string) error {
 	if t == nil {
 		return fmt.Errorf("tx: no transaction")
@@ -973,11 +956,10 @@ func (t *Tx) JournalRestore(name string) error {
 	if t.RunDir == "" {
 		return fmt.Errorf("tx: restore %s: no run directory", name)
 	}
-	self, err := os.Executable()
-	if err != nil {
-		return fmt.Errorf("tx: restore %s: find self: %w", name, err)
+	dir, key, _, _ := resolveSnapshot(t.RunDir, name)
+	privilege := "user"
+	if isElevatedSnapshot(dir) {
+		privilege = "root"
 	}
-	dir, _, _, _ := resolveSnapshot(t.RunDir, name)
-	inv := buildRestoreInverse(self, t.RunDir, name, isElevatedSnapshot(dir))
-	return t.Journal(inv)
+	return t.Journal("restore_snapshot", key, privilege)
 }

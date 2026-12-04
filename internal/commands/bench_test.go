@@ -2,20 +2,126 @@ package commands
 
 import (
 	"bytes"
+	"io"
+	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/beardedeagle/dgx/internal/bench"
 	"github.com/beardedeagle/dgx/internal/fabric"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
+func TestFullBenchInventoryFindsPeerOnlyRails(t *testing.T) {
+	makeNode := func(device, hca, management, fabricIP string) *fullBenchNode {
+		t.Helper()
+		inventory := fullBenchInventory{
+			Ports: []fabric.IfaceLink{{Dev: hca, Iface: device}},
+			Addresses: []ipv4InventoryDevice{
+				{Name: "mgmt", Addresses: []ipv4Address{{Local: management, PrefixLen: 24, Scope: "global"}}},
+				{Name: device, Addresses: []ipv4Address{{Local: fabricIP, PrefixLen: 30, Scope: "global"}}},
+			},
+		}
+		links, err := fullBenchLinks(inventory)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &fullBenchNode{links: links}
+	}
+	head := makeNode("head0", "mlx5_0", "192.0.2.1", "10.0.0.1")
+	first := makeNode("first7", "mlx5_1", "192.0.2.2", "10.0.3.1")
+	second := makeNode("second3", "mlx5_9", "192.0.2.3", "10.0.3.2")
+	if groups, err := fullBenchGroups(head, first); err != nil || len(groups) != 0 {
+		t.Fatalf("management subnet counted as a RoCE path: %+v, %v", groups, err)
+	}
+	groups, err := fullBenchGroups(first, second)
+	if err != nil || len(groups) != 1 || len(groups[0].lanes) != 1 {
+		t.Fatalf("peer-only group = %+v, %v", groups, err)
+	}
+	lane := groups[0].lanes[0]
+	if lane.source.device != "first7" || lane.destination.device != "second3" ||
+		lane.source.address.String() != "10.0.3.1" || lane.destination.address.String() != "10.0.3.2" {
+		t.Fatalf("incorrect peer-only lane: %+v", lane)
+	}
+}
+
+func TestFullBenchRDMARequiresReceivingGPUProof(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "endpoint")
+	helper := `#!/bin/bash
+set -euo pipefail
+case "$2" in
+server)
+    printf 'LISTEN %s\nCHECK %s mlx5_recv words=8388608 mismatches=%s\n' "$5" "$5" "${MISMATCHES:-0}"
+    ;;
+rdma-client)
+    printf 'READY\n'
+    read -r -n 1 token
+    [[ "$token" == G ]]
+    printf 'RESULT %s mlx5_send 30000000000 100.0 112.0\n' "$5"
+    ;;
+*) exit 2 ;;
+esac
+`
+	if err := os.WriteFile(path, []byte(helper), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	src := &fullBenchNode{helper: path, scratch: dir}
+	dst := &fullBenchNode{helper: path, scratch: dir}
+	lanes := []fullBenchLane{{
+		source:      fullBenchLink{hca: "mlx5_send", address: netip.MustParseAddr("10.0.0.1")},
+		destination: fullBenchLink{hca: "mlx5_recv", address: netip.MustParseAddr("10.0.0.2")},
+	}}
+	measured, combined, err := runFullBenchTrial(src, dst, lanes, true, 12)
+	if err != nil || combined != 20 || len(measured) != 1 || measured[0].RateGbit != 20 {
+		t.Fatalf("measurement = %+v, %f, %v", measured, combined, err)
+	}
+	t.Setenv("MISMATCHES", "1")
+	if _, _, err := runFullBenchTrial(src, dst, lanes, true, 12); err == nil || !strings.Contains(err.Error(), "receiving GPU") {
+		t.Fatalf("corrupt receiving buffer accepted: %v", err)
+	}
+}
+
+func TestBenchEndpointStopsListenerWhenCoordinatorDisconnects(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "iperf3")
+	if err := os.WriteFile(path, []byte("#!/bin/sh\nprintf 'listening\\n'\nexec sleep 60\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+":"+os.Getenv("PATH"))
+	control, controller := io.Pipe()
+	listener, stdout := io.Pipe()
+	defer func() { _, _, _, _ = control.Close(), controller.Close(), listener.Close(), stdout.Close() }()
+	exited := make(chan int, 1)
+	go func() {
+		exited <- BenchEndpoint([]string{"server", "iperf3"}, control, stdout, io.Discard)
+		_ = stdout.Close()
+	}()
+	listening := make([]byte, len("listening\n"))
+	if _, err := io.ReadFull(listener, listening); err != nil || string(listening) != "listening\n" {
+		t.Fatalf("listener did not start: %q, %v", listening, err)
+	}
+	if err := controller.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case result := <-exited:
+		if result == 0 {
+			t.Fatal("disconnected listener reported success")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("listener kept running after controller exit")
+	}
+}
+
 // fakeBenchRunner builds a fakeRunner that passes boot guards for bench/autotune.
 func fakeBenchRunner() *fakeRunner {
 	f := &fakeRunner{
 		look:  map[string]bool{"iperf3": true, "timeout": true},
-		files: map[string]bool{"/usr/local/sbin/spark-apply-mtu": true},
+		files: map[string]bool{"/usr/local/sbin/dgx-apply-mtu": true},
 	}
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
 		// Version probe for the MTU helper expects "2" or "3" on stdout.
@@ -415,22 +521,7 @@ func TestHostTimestampOffset(t *testing.T) {
 }
 
 // TestMtuRestoreInverseRunnable pins the runnable journal shape.
-func TestMtuRestoreInverseRunnable(t *testing.T) {
-	f := fakeBenchRunner()
-	inv := mtuRestoreInverse(f, "local", "tok-123")
-	if !strings.Contains(inv, "restore tok-123") || strings.TrimSpace(inv) == "mtu_rollback" {
-		t.Fatalf("local inverse %q not runnable", inv)
-	}
-	if strings.Contains(inv, "tok-123") && !strings.Contains(inv, "/usr/local/sbin/spark-apply-mtu") {
-		t.Fatalf("local inverse %q missing helper", inv)
-	}
-	remote := mtuRestoreInverse(f, "spark-2", "tok-123")
-	if !strings.Contains(remote, "restore tok-123") || !strings.Contains(remote, "ServerAliveInterval") {
-		t.Fatalf("remote inverse %q not runnable", remote)
-	}
-}
 
-// TestBenchSharedKeyAbsent still validates LAN fallback shape.
 func TestMtuSSHArgsContainsDestination(t *testing.T) {
 	args := mtuSSHArgs("spark-2", "spark-2")
 	joined := strings.Join(args, " ")

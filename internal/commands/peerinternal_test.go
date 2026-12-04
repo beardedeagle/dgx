@@ -6,14 +6,20 @@ package commands
 
 import (
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/beardedeagle/dgx/internal/fabric"
+	"github.com/beardedeagle/dgx/internal/netlink"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
@@ -73,28 +79,142 @@ func withSSHRun(t *testing.T, replies map[string]string, failCode int) {
 	t.Cleanup(func() { sshRun = orig })
 }
 
-func TestPreparePeerCoordinatorFromSSH(t *testing.T) {
-	t.Setenv("SSH_CONNECTION", "192.168.44.10 22 192.168.44.20 54321")
-	f := &fakeRunner{}
-	hosts := "192.168.44.10 spark-1-mgmt\n"
-	code, _, serr, _, runDir := runPeer(t, f, func(r runner, out, serr *bytes.Buffer) int {
-		return preparePeer(r, []string{"10.0.0.1", "/tmp/logs", "spark-1-mgmt"}, func() string { return hosts }, out, serr)
-	})
-	if code != 0 {
-		t.Fatalf("code = %d, stderr %q", code, serr)
+func peerFixtureArgs(t *testing.T, command string) []string {
+	t.Helper()
+	if !strings.HasPrefix(command, "env LC_ALL=C ") {
+		t.Fatalf("unexpected bootstrap command: %q", command)
 	}
-	raw, err := os.ReadFile(filepath.Join(runDir, "coordinator"))
+	raw, err := exec.Command("sh", "-c", "printf '%s\\0' "+command).Output()
 	if err != nil {
-		t.Fatalf("read coordinator: %v", err)
+		t.Fatal(err)
 	}
-	if !strings.Contains(string(raw), "RUN_COORDINATOR=192.168.44.10") {
-		t.Errorf("coordinator = %q, want SSH address", raw)
+	return strings.Split(strings.TrimSuffix(string(raw), "\x00"), "\x00")[2:]
+}
+
+// runPeerFixture emulates the Linux bootstrap executables against a
+// temporary home so the stage fixtures also run on a Mac.
+func runPeerFixture(t *testing.T, home string, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	t.Helper()
+	path := func(value string) string {
+		rel, err := filepath.Rel(home, value)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			t.Fatalf("bootstrap command escaped fixture home: %q", value)
+		}
+		return value
 	}
-	if !strings.Contains(string(raw), "RUN_COORD_ALIAS=spark-1-mgmt") {
-		t.Errorf("alias missing: %q", raw)
+	last := args[len(args)-1]
+	var err error
+	switch args[0] {
+	case "printenv":
+		_, err = fmt.Fprintln(stdout, home)
+	case "id":
+		_, err = fmt.Fprintln(stdout, os.Geteuid())
+	case "stat":
+		var info os.FileInfo
+		info, err = os.Lstat(path(last))
+		if err == nil {
+			stat := info.Sys().(*syscall.Stat_t)
+			_, err = fmt.Fprintf(stdout, "%x %d %d %d\n", stat.Mode, stat.Uid, stat.Size, stat.Nlink)
+		}
+	case "mkdir":
+		err = os.Mkdir(path(last), 0o700)
+	case "dd":
+		if len(args) != 5 || args[4] != "conv=excl,fsync" {
+			t.Fatalf("unsafe upload arguments: %q", args)
+		}
+		var output *os.File
+		output, err = os.OpenFile(path(strings.TrimPrefix(args[1], "of=")), os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			_, err = io.Copy(output, stdin)
+			if closeErr := output.Close(); err == nil {
+				err = closeErr
+			}
+		}
+	case "chmod":
+		err = os.Chmod(path(last), 0o700)
+	case "mv":
+		if slices.Contains(args, "--no-clobber") {
+			if _, err := os.Lstat(path(last)); err == nil {
+				return 0, nil
+			}
+		}
+		err = os.Rename(path(args[len(args)-2]), path(last))
+	case "sha256sum":
+		var data []byte
+		data, err = os.ReadFile(path(last))
+		if err == nil {
+			_, err = fmt.Fprintf(stdout, "%s *%s\x00", sha256Hex(data), last)
+		}
+	case "rm":
+		for _, item := range args[3:] {
+			if err = os.Remove(path(item)); err != nil && !os.IsNotExist(err) {
+				break
+			}
+			err = nil
+		}
+	case "rmdir":
+		err = os.Remove(path(last))
+	default:
+		t.Fatalf("unexpected bootstrap executable: %q", args)
 	}
-	if !strings.Contains(heldJournal(t), "_restore-snapshot") {
-		t.Errorf("journal = %q, want restore inverses", heldJournal(t))
+	if err == nil {
+		return 0, nil
+	}
+	switch {
+	case os.IsNotExist(err):
+		_, _ = fmt.Fprintf(stderr, "%s: No such file or directory\n", args[0])
+	case os.IsExist(err):
+		_, _ = fmt.Fprintf(stderr, "%s: File exists\n", args[0])
+	default:
+		_, _ = fmt.Fprintln(stderr, err)
+	}
+	return 1, nil
+}
+
+func TestPeerSSHTraceOmitsDestinationAndCommand(t *testing.T) {
+	var trace bytes.Buffer
+	restore := SetCommandContext(context.Background(), &trace)
+	defer restore()
+	// The SDK rejects the NUL before resolving or connecting to the peer.
+	code, err := sshRun([]string{"private-user@private-peer.invalid", "private-command\x00"}, nil, io.Discard, io.Discard)
+	if code != -1 || err == nil || !strings.Contains(err.Error(), "argument contains NUL byte") {
+		t.Fatalf("invalid SSH invocation: exit %d, err %v", code, err)
+	}
+	if trace.String() != "+ exec ssh\n+ exec ssh: exit -1\n" {
+		t.Error("SSH trace did not contain only the fixed label and exit code")
+	}
+}
+
+func TestPreparePeerCoordinatorFromSSH(t *testing.T) {
+	const hosts = "192.168.44.10 spark-1-mgmt\n"
+	for _, tt := range []struct {
+		name, source, want string
+	}{
+		{"recorded alias falls back to coordinator", "192.168.44.10", "10.0.0.1"},
+		{"distinct SSH source is the recovery route", "192.168.44.11", "192.168.44.11"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("SSH_CONNECTION", tt.source+" 54321 192.168.44.20 22")
+			code, _, serr, _, runDir := runPeer(t, &fakeRunner{}, func(r runner, out, serr *bytes.Buffer) int {
+				return preparePeer(r, []string{"10.0.0.1", "/tmp/logs", "spark-1-mgmt"}, func() string { return hosts }, out, serr)
+			})
+			if code != 0 {
+				t.Fatalf("code = %d, stderr %q", code, serr)
+			}
+			raw, err := os.ReadFile(filepath.Join(runDir, "coordinator"))
+			if err != nil {
+				t.Fatalf("read coordinator: %v", err)
+			}
+			if !strings.Contains(string(raw), "RUN_COORDINATOR="+tt.want+"\n") {
+				t.Errorf("coordinator = %q, want %s", raw, tt.want)
+			}
+			if !strings.Contains(string(raw), "RUN_COORD_ALIAS=spark-1-mgmt") {
+				t.Errorf("alias missing: %q", raw)
+			}
+			if !strings.Contains(heldJournal(t), "restore_snapshot") {
+				t.Errorf("journal = %q, want restore inverses", heldJournal(t))
+			}
+		})
 	}
 }
 
@@ -260,6 +380,9 @@ func TestCommitLocalHappy(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(logDir, "accepted-"+runID)); !os.IsNotExist(err) {
 		t.Errorf("accepted dir retained: %v", err)
 	}
+	if code := commitLocal(&out, &serr); code != 0 {
+		t.Fatalf("retry after commit = %d, stderr %q", code, serr.String())
+	}
 	if held := tx.HeldTx(); held != nil {
 		held.Release()
 	}
@@ -300,7 +423,7 @@ func TestTrustLocalHappy(t *testing.T) {
 	if wr.Mode != 0o644 || wr.Elevated {
 		t.Errorf("mode/elevated = %o/%v, want 0644/false", wr.Mode, wr.Elevated)
 	}
-	if !strings.Contains(heldJournal(t), "_restore-snapshot") {
+	if !strings.Contains(heldJournal(t), "restore_snapshot") {
 		t.Errorf("journal = %q", heldJournal(t))
 	}
 }
@@ -408,14 +531,12 @@ func TestRegisterExistingConflict(t *testing.T) {
 
 func TestRegisterExistingHappy(t *testing.T) {
 	withScan(t, fabric.ParsedIfaces{Ifaces: []string{"eno1"}, Devs: []string{"mlx5_0"}}, nil)
-	f := &fakeRunner{stats: map[string]statInfo{}, reads: map[string][]byte{}, files: map[string]bool{}}
-	hostname, _ := os.Hostname()
-	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-		if name == "ip" {
-			return "2: eno1 inet 192.168.55.20/24 brd 192.168.55.255 scope global eno1\n", "", 0, nil
-		}
-		return "", "", 0, nil
+	f := &fakeRunner{
+		stats: map[string]statInfo{}, reads: map[string][]byte{}, files: map[string]bool{},
+		linksFound: []netlink.Link{{Index: 2, Name: "eno1"}},
+		addresses:  []netlink.Addr{{Index: 2, IPv4: "192.168.55.20", PrefixLen: 24}},
 	}
+	hostname, _ := os.Hostname()
 	code, out, serr, _, _ := runPeer(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		priv, pub := SharedKeyPaths(os.Getenv("HOME"))
 		f.reads[pub] = []byte("ssh-ed25519 AAAAC2sh test\n")
@@ -633,5 +754,397 @@ func TestRefreshEnvEmptyScan(t *testing.T) {
 	}
 	if serr != "Error: ibdev2netdev missing; run 'install-deps' on the DGX Spark.\n" {
 		t.Errorf("stderr = %q", serr)
+	}
+}
+func TestAcceptedPeerRetirementRetriesAfterPartialCleanup(t *testing.T) {
+	releaseHeld(t)
+	previousStaged, previousPrepared, previousRemove := peerStaged, peerPrepared, removePeerStage
+	defer func() {
+		peerStaged, peerPrepared, removePeerStage = previousStaged, previousPrepared, previousRemove
+	}()
+	peerStaged = map[string]string{
+		"one": "/peer/.spark-pair-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx",
+		"two": "/peer/.spark-pair-logs/peer.dgxfedcba9876543210fedcba9876543210/dgx",
+	}
+	peerPrepared = map[string]bool{"one": true, "two": true}
+	tr, err := tx.Arm(tx.LogDirFor(t.TempDir()), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := saveStagedPeers(tr); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.RunDir, "peer-retire-ready"), []byte(tr.RunID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var calls []string
+	removePeerStage = func(target, _ string, _ io.Writer) error {
+		calls = append(calls, target)
+		if target == "two" && len(calls) == 2 {
+			return fmt.Errorf("peer unavailable")
+		}
+		return nil
+	}
+	if code := ResumeAcceptedCleanup(tr, io.Discard); code != 1 {
+		t.Fatalf("partial cleanup exit = %d", code)
+	}
+	// A fresh process has only the accepted run's records.
+	clear(peerStaged)
+	clear(peerPrepared)
+	if code := ResumeAcceptedCleanup(tr, io.Discard); code != 0 {
+		t.Fatalf("retry exit = %d", code)
+	}
+	if got := strings.Join(calls, " "); got != "one two two" {
+		t.Fatalf("retirement calls = %q", got)
+	}
+}
+
+func TestAcceptedDirectCommitStartsWithHeadAndStillAttemptsAllPeers(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USER", "spark-test")
+	t.Setenv("SPARK_RUN_ID", "")
+	tr, err := tx.Arm(tx.LogDirFor(home), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tr.Release)
+	previousStaged, previousPrepared, previousSSH, previousRemove := peerStaged, peerPrepared, sshRun, removePeerStage
+	t.Cleanup(func() {
+		peerStaged, peerPrepared, sshRun, removePeerStage = previousStaged, previousPrepared, previousSSH, previousRemove
+	})
+	peerStaged = map[string]string{
+		"one": "/peer/.spark-pair-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx",
+		"two": "/peer/.spark-pair-logs/peer.dgxfedcba9876543210fedcba9876543210/dgx",
+	}
+	peerPrepared = map[string]bool{"one": true, "two": true}
+	if err := saveStagedPeers(tr); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tr.RunDir, "mesh-netplan"), []byte(tr.RunID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := tr.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	var committed, retired []string
+	fail := true
+	r := &fakeRunner{runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+		if name != "sudo" || len(args) != 4 || strings.Join(args[1:3], " ") != "_mesh-guard commit" || args[3] != tr.RunID {
+			t.Fatalf("unexpected head command: %s %q", name, args)
+		}
+		committed = append(committed, "head")
+		if fail {
+			return "", "fixture head guard failure", 1, nil
+		}
+		return "", "", 0, nil
+	}}
+	sshRun = func(args []string, _ io.Reader, _, _ io.Writer) (int, error) {
+		target := strings.TrimPrefix(args[len(args)-2], "spark-test@")
+		if args[len(args)-3] != "-t" || !strings.Contains(args[len(args)-1], " _commit-local ") {
+			t.Fatalf("unexpected peer command: %q", args)
+		}
+		committed = append(committed, target)
+		if fail && target == "one" {
+			return 1, nil
+		}
+		return 0, nil
+	}
+	removePeerStage = func(target, _ string, _ io.Writer) error {
+		retired = append(retired, target)
+		return nil
+	}
+	var stderr bytes.Buffer
+	if code := resumeAcceptedCleanup(r, tr, &stderr); code != 1 ||
+		strings.Join(committed, " ") != "head one two" || len(retired) != 0 {
+		t.Fatalf("failed round exit = %d, committed %q, retired %q, stderr %q", code, committed, retired, &stderr)
+	}
+	if !strings.Contains(stderr.String(), "fixture head guard failure") ||
+		!strings.Contains(stderr.String(), "cleanup pending on one") {
+		t.Fatalf("incomplete round errors: %s", &stderr)
+	}
+	marker := filepath.Join(tr.RunDir, "mesh-netplan")
+	if err := os.WriteFile(marker, []byte("invalid\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	committed = nil
+	stderr.Reset()
+	if code := resumeAcceptedCleanup(r, tr, &stderr); code != 1 ||
+		strings.Join(committed, " ") != "one two" || len(retired) != 0 ||
+		!strings.Contains(stderr.String(), "invalid mesh marker") {
+		t.Fatalf("invalid marker round exit = %d, committed %q, retired %q, stderr %q", code, committed, retired, &stderr)
+	}
+	if err := os.WriteFile(marker, []byte(tr.RunID+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fail = false
+	committed = nil
+	if code := resumeAcceptedCleanup(r, tr, io.Discard); code != 0 ||
+		strings.Join(committed, " ") != "head one two" || strings.Join(retired, " ") != "one two" {
+		t.Fatalf("successful round exit = %d, committed %q, retired %q", code, committed, retired)
+	}
+}
+
+func TestFailedPeerUploadCanBeCleanedUpFromJournal(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USER", "spark-test")
+	t.Setenv("SPARK_RUN_ID", "")
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tr.Release)
+	t.Setenv("RUN_DIR", tr.RunDir)
+	remoteHome := t.TempDir()
+	logRoot := filepath.Join(remoteHome, ".spark-pair-logs")
+	const target = "worker-upload-fixture"
+	var stage string
+	previousSSH := sshRun
+	t.Cleanup(func() { sshRun = previousSSH })
+	cleanupAttempts := 0
+	sshRun = func(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+		command := peerFixtureArgs(t, args[len(args)-1])
+		last := command[len(command)-1]
+		switch {
+		case command[0] == "mkdir" && filepath.Dir(last) == logRoot:
+			stage = last
+			journal, err := os.ReadFile(filepath.Join(tr.RunDir, "journal"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var records [][]string
+			if err := json.Unmarshal(journal, &records); err != nil {
+				t.Fatal(err)
+			}
+			executable := filepath.Join(stage, "dgx")
+			if len(records) != 1 || !slices.Equal(records[0], []string{"cleanup_peer_stage", target, executable}) {
+				t.Fatalf("stage creation lacks a durable cleanup record: %s", journal)
+			}
+		case command[0] == "dd":
+			if err := os.WriteFile(filepath.Join(stage, "dgx.tmp"), []byte("truncated binary"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			return 1, nil
+		case command[0] == "rm":
+			cleanupAttempts++
+			if cleanupAttempts == 1 {
+				return 1, nil
+			}
+		}
+		return runPeerFixture(t, remoteHome, command, stdin, stdout, stderr)
+	}
+	if _, err := stageRunPeer(tr, target); err == nil || !strings.Contains(err.Error(), "cleanup") {
+		t.Fatalf("stage error = %v, want upload and cleanup failures", err)
+	}
+	if _, err := os.Stat(stage + ".retiring"); err != nil {
+		t.Fatalf("interrupted stage cleanup lost its ownership record: %v", err)
+	}
+	executable := filepath.Join(stage, "dgx")
+	var stderr bytes.Buffer
+	if code := Undo([]string{"cleanup_peer_stage", target, executable}, io.Discard, &stderr); code != 0 {
+		t.Fatalf("retry cleanup = %d, stderr = %s", code, stderr.String())
+	}
+	if _, err := os.Stat(stage); !os.IsNotExist(err) {
+		t.Errorf("stage remains after retry: %v", err)
+	}
+	if _, err := os.Stat(stage + ".retiring"); !os.IsNotExist(err) {
+		t.Errorf("retirement marker remains after retry: %v", err)
+	}
+}
+
+func TestCleanupPeerStageHandlesIncompleteDirectories(t *testing.T) {
+	previousSSH := sshRun
+	t.Cleanup(func() { sshRun = previousSSH })
+	for _, tc := range []struct {
+		name, stage string
+		hasFile     bool
+		wantFailure bool
+	}{
+		{"lost creation reply", "peer.dgx" + strings.Repeat("0", 32), false, false},
+		{"unowned executable", "peer.dgx" + strings.Repeat("1", 32), true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remoteHome := t.TempDir()
+			logRoot := filepath.Join(remoteHome, ".spark-pair-logs")
+			sshRun = func(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+				return runPeerFixture(t, remoteHome, peerFixtureArgs(t, args[len(args)-1]), stdin, stdout, stderr)
+			}
+			stage := filepath.Join(logRoot, tc.stage)
+			if err := os.MkdirAll(stage, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			executable := filepath.Join(stage, "dgx")
+			if tc.hasFile {
+				if err := os.WriteFile(executable, []byte("fixture"), 0o700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			recoverDir := t.TempDir()
+			err := cleanupRecordedPeerStage(recoverDir, "worker", executable, io.Discard)
+			if tc.wantFailure {
+				if err == nil {
+					t.Fatal("retired an unmarked directory containing an executable")
+				}
+				raw, err := os.ReadFile(executable)
+				if err != nil || string(raw) != "fixture" {
+					t.Fatalf("unowned executable = %q, %v", raw, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(stage); !os.IsNotExist(err) {
+				t.Fatalf("retired stage remains: %v", err)
+			}
+		})
+	}
+}
+
+func TestPeerStageRetirementResumesAfterLostOwnershipMoveReply(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USER", "spark-test")
+	remoteHome := t.TempDir()
+	stage := filepath.Join(remoteHome, ".spark-pair-logs", "peer.dgx"+strings.Repeat("a", 32))
+	if err := os.MkdirAll(filepath.Join(stage, peerStageOwnership), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	binary := filepath.Join(stage, "dgx")
+	if err := os.WriteFile(binary, []byte("fixture"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	previousSSH := sshRun
+	t.Cleanup(func() { sshRun = previousSSH })
+	sshRun = func(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+		command := peerFixtureArgs(t, args[len(args)-1])
+		code, err := runPeerFixture(t, remoteHome, command, stdin, stdout, stderr)
+		if command[0] == "mv" && slices.Contains(command, "--no-clobber") && code == 0 && err == nil {
+			return -1, fmt.Errorf("lost move reply")
+		}
+		return code, err
+	}
+	recoverDir := t.TempDir()
+	if err := cleanupRecordedPeerStage(recoverDir, "worker", binary, io.Discard); err == nil {
+		t.Fatal("lost move reply was ignored")
+	}
+	if _, err := os.Stat(binary); err != nil {
+		t.Fatalf("binary was removed before ownership was confirmed: %v", err)
+	}
+	if err := cleanupRecordedPeerStage(recoverDir, "worker", binary, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{stage, stage + ".retiring"} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("artifact remains after retry: %s, %v", path, err)
+		}
+	}
+}
+
+func TestPeerStageRefusesUnsafeDirectoryAndBadChecksum(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantError string
+	}{
+		{"symlinked log directory", "unsafe log directory"},
+		{"mismatched upload digest", "checksum mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remoteHome := t.TempDir()
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("USER", "spark-test")
+			logRoot := filepath.Join(remoteHome, ".spark-pair-logs")
+			if tc.name == "symlinked log directory" {
+				backing := filepath.Join(remoteHome, "other")
+				if err := os.Mkdir(backing, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(backing, logRoot); err != nil {
+					t.Fatal(err)
+				}
+			}
+			previousSSH := sshRun
+			t.Cleanup(func() { sshRun = previousSSH })
+			sshRun = func(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+				command := peerFixtureArgs(t, args[len(args)-1])
+				if command[0] == "sha256sum" {
+					_, err := fmt.Fprintf(stdout, "%s *%s\x00", strings.Repeat("0", 64), command[len(command)-1])
+					return 0, err
+				}
+				return runPeerFixture(t, remoteHome, command, stdin, stdout, stderr)
+			}
+			if staged, err := stagePeerBinary("worker"); staged != "" || err == nil || !strings.Contains(err.Error(), tc.wantError) {
+				t.Fatalf("stage = %q, %v, want %s", staged, err, tc.wantError)
+			}
+			matches, err := filepath.Glob(filepath.Join(logRoot, "peer.*"))
+			if err != nil || len(matches) != 0 {
+				t.Fatalf("stage remains after failure: %v, %v", matches, err)
+			}
+		})
+	}
+}
+
+func TestPeerRecoveryReconnectsWithOriginalCredentials(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USER", "spark-test")
+	sharedKey, _ := SharedKeyPaths(home)
+	if err := os.Mkdir(filepath.Dir(sharedKey), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sharedKey, []byte("fixture key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previousSSH := sshRun
+	t.Cleanup(func() { sshRun = previousSSH })
+	calls := 0
+	sshRun = func(args []string, _ io.Reader, _, _ io.Writer) (int, error) {
+		calls++
+		options := strings.Join(args, " ")
+		if !strings.Contains(options, "StrictHostKeyChecking=yes") ||
+			!strings.HasSuffix(options, "spark-test@worker true") {
+			t.Fatalf("recovery changed host trust or destination: %q", args)
+		}
+		if calls == 1 {
+			if !strings.Contains(options, "-i "+sharedKey) {
+				t.Fatalf("initial recovery did not try shared key: %q", args)
+			}
+			return -1, fmt.Errorf("shared key revoked by rollback")
+		}
+		if strings.Contains(options, sharedKey) || strings.Contains(options, "BatchMode=yes") {
+			t.Fatalf("recovery did not allow original credentials: %q", args)
+		}
+		return 0, nil
+	}
+	if code, err := sshPeerRecovery("worker", false, "true", io.Discard); err != nil || code != 0 || calls != 2 {
+		t.Fatalf("recover = %d, %v after %d attempts", code, err, calls)
+	}
+}
+
+func TestPeerStageRecoveryDiscardsPartialOutputBeforeReconnect(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USER", "spark-test")
+	sharedKey, _ := SharedKeyPaths(home)
+	if err := os.Mkdir(filepath.Dir(sharedKey), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(sharedKey, []byte("fixture key"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	previousSSH := sshRun
+	t.Cleanup(func() { sshRun = previousSSH })
+	sshRun = func(args []string, _ io.Reader, stdout, _ io.Writer) (int, error) {
+		if slices.Contains(args, "-i") {
+			_, _ = fmt.Fprint(stdout, "12")
+			return -1, fmt.Errorf("connection lost")
+		}
+		_, err := fmt.Fprintln(stdout, "1000")
+		return 0, err
+	}
+	peer := peerStageRemote{target: "worker", recovery: true}
+	if uid, err := peer.uid(); err != nil || uid != 1000 {
+		t.Fatalf("reconnected user ID = %d, %v", uid, err)
 	}
 }

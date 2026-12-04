@@ -95,7 +95,10 @@ func runLocal(name string, args ...string) (string, int) {
 
 // runLocalErr is runLocal with the start error surfaced for callers that
 // must distinguish "missing binary" from "binary ran and failed".
-func runLocalErr(name string, args ...string) (string, int, error) {
+func runLocalErr(name string, args ...string) (stdout string, code int, err error) {
+	if finish := traceExternal(name); finish != nil {
+		defer func() { finish(code) }()
+	}
 	var buf bytes.Buffer
 	cmd := exec.Command(name, args...)
 	cmd.Stdout = &buf

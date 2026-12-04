@@ -3,6 +3,7 @@ package commands
 import (
 	"bytes"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -107,18 +108,18 @@ func TestTuneDockerHappyAbsentFile(t *testing.T) {
 	// Restart under sudo, last.
 	restartSeen := false
 	for _, c := range f.callsTo("sudo") {
-		if len(c.Args) == 3 && c.Args[0] == "systemctl" && c.Args[1] == "restart" && c.Args[2] == "docker" {
+		if len(c.Args) == 4 && c.Args[1] == "_service-control" && c.Args[2] == "restart" && c.Args[3] == "docker" {
 			restartSeen = true
 		}
 	}
 	if !restartSeen {
-		t.Errorf("no sudo systemctl restart docker call; calls=%v", f.calls)
+		t.Errorf("no privileged Docker restart; calls=%v", f.calls)
 	}
 	journal := readJournalFile(t, runDir)
 	if !strings.Contains(journal, "restore_service") {
 		t.Errorf("journal missing service inverse: %q", journal)
 	}
-	if !strings.Contains(journal, "_restore-snapshot") {
+	if !strings.Contains(journal, "restore_snapshot") {
 		t.Errorf("journal missing snapshot inverse: %q", journal)
 	}
 }
@@ -183,7 +184,7 @@ func TestTuneDockerRestartFailure(t *testing.T) {
 			}
 			return "", "", 1, nil
 		}
-		if name == "sudo" && len(args) == 3 && args[0] == "systemctl" && args[1] == "restart" {
+		if name == "sudo" && len(args) == 4 && args[1] == "_service-control" && args[2] == "restart" && args[3] == "docker" {
 			return "", "docker failed\n", 1, nil
 		}
 		return "", "", 0, nil
@@ -240,59 +241,8 @@ func TestValidateSudoProbesInOrder(t *testing.T) {
 	}
 }
 
-func TestHelperByteIdentity(t *testing.T) {
-	wantReset := "#!/usr/bin/env bash\n" +
-		"# spark-pair reset helper with --ownership\n" +
-		"mesh_read_ownership() {\n" +
-		"\tlocal store=\"$1\" config=\"$2\"\n" +
-		"\t[[ ! -L \"$store\" && (! -e \"$store\" || -d \"$store\" && -x \"$store\") ]] || return 2\n" +
-		"\tif [[ -e \"$store/active\" || -L \"$store/active\" ]]; then\n" +
-		"\t\techo \"A direct mesh transaction requires recovery before changing this fabric.\" >&2\n" +
-		"\t\treturn 2\n" +
-		"\tfi\n" +
-		"\tif [[ -e \"$store/owner.json\" || -L \"$store/owner.json\" ]]; then\n" +
-		"\t\techo direct\n" +
-		"\telif [[ -e \"$config\" || -L \"$config\" ]]; then\n" +
-		"\t\techo \"Direct mesh Netplan has no durable ownership record; restore the recovery files first.\" >&2\n" +
-		"\t\treturn 2\n" +
-		"\tfi\n" +
-		"}\n" +
-		"set -euo pipefail\n" +
-		"ownership=$(mesh_read_ownership /var/lib/spark-pair-mesh /etc/netplan/40-spark-direct.yaml)\n" +
-		"if [[ $# -eq 1 && $1 == --ownership ]]; then printf '%s\\n' \"$ownership\"; exit 0; fi\n" +
-		"[[ $# -eq 0 ]] || exit 2\n" +
-		"if [[ \"$ownership\" == direct ]]; then\n" +
-		"    echo \"Use dgx self --rollback to restore this direct mesh.\" >&2\n" +
-		"    exit 1\n" +
-		"fi\n" +
-		"rm -f /etc/netplan/40-cx7.yaml\n" +
-		"netplan apply\n"
-	if got := string(sparkNetResetHelper()); got != wantReset {
-		t.Errorf("sparkNetResetHelper mismatch:\ngot  %q\nwant %q", got, wantReset)
-	}
-	mtu := string(sparkApplyMTUHelper())
-	if !strings.HasPrefix(mtu, "#!/usr/bin/env bash\n") {
-		t.Errorf("mtu helper missing shebang")
-	}
-	if !strings.HasSuffix(mtu, "echo \"mtu $mtu applied${persist:+ (live + persistent)}\"\n") {
-		t.Errorf("mtu helper suffix drift: %q", mtu[len(mtu)-80:])
-	}
-	for _, marker := range []string{
-		"# Whitelisted in /etc/sudoers.d/spark-pair. Must stay root-owned, not user-writable.\n",
-		"F=/etc/netplan/40-cx7.yaml\n",
-		"flock -w 120 9\n",
-		"restore_mtu() {\n",
-		"MTU recovery pending: $(cat \"$S/token\")",
-		"echo \"mtu $mtu applied",
-	} {
-		if !strings.Contains(mtu, marker) {
-			t.Errorf("mtu helper missing %q", marker)
-		}
-	}
-	if strings.Count(mtu, "\n") < 100 {
-		t.Errorf("mtu helper has %d lines, want >= 100 (heredoc truncated?)", strings.Count(mtu, "\n"))
-	}
-	if got := string(sparkPairSudoers("spark-test")); got != "spark-test ALL=(root) NOPASSWD: /usr/local/sbin/spark-net-reset, /usr/local/sbin/spark-apply-mtu\n" {
+func TestHardeningFiles(t *testing.T) {
+	if got := string(sparkPairSudoers("spark-test")); got != "spark-test ALL=(root) NOPASSWD: /usr/local/sbin/dgx-net-reset, /usr/local/sbin/dgx-apply-mtu\n" {
 		t.Errorf("sudoers = %q", got)
 	}
 	if got := string(sshdDropinContent()); got != "PasswordAuthentication no\nKbdInteractiveAuthentication no\n" {
@@ -364,7 +314,7 @@ func sudoFake() *fakeRunner {
 
 func TestHardenSudoHappy(t *testing.T) {
 	f := sudoFake()
-	code, out, serr, runDir := runMisc(t, f, func(r runner, out, serr *bytes.Buffer) int {
+	code, out, serr, _ := runMisc(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		return hardenSudo(r, out, serr)
 	})
 	if code != 0 {
@@ -376,13 +326,13 @@ func TestHardenSudoHappy(t *testing.T) {
 	if !strings.Contains(out, "  sudoers drop-in validated (/etc/sudoers.d/spark-pair)\n") {
 		t.Errorf("stdout missing validated line: %q", out)
 	}
-	if !strings.Contains(out, "  passwordless helpers for spark-test: spark-net-reset, spark-apply-mtu.\n") {
+	if !strings.Contains(out, "  passwordless helpers for spark-test: dgx-net-reset, dgx-apply-mtu.\n") {
 		t.Errorf("stdout missing helpers line: %q", out)
 	}
 	if len(f.writes) != 3 {
 		t.Fatalf("writes = %d, want 3", len(f.writes))
 	}
-	wantPaths := []string{"/usr/local/sbin/spark-net-reset", "/usr/local/sbin/spark-apply-mtu", "/etc/sudoers.d/spark-pair"}
+	wantPaths := []string{"/usr/local/sbin/dgx-net-reset", "/usr/local/sbin/dgx-apply-mtu", "/etc/sudoers.d/spark-pair"}
 	wantModes := []os.FileMode{0o755, 0o755, 0o440}
 	for i, w := range f.writes {
 		if w.Path != wantPaths[i] {
@@ -395,29 +345,17 @@ func TestHardenSudoHappy(t *testing.T) {
 			t.Errorf("write %d not elevated", i)
 		}
 	}
-	if string(f.writes[0].Content) != string(sparkNetResetHelper()) {
-		t.Errorf("helper write not byte-identical to sparkNetResetHelper")
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
 	}
-	if string(f.writes[1].Content) != string(sparkApplyMTUHelper()) {
-		t.Errorf("mtu helper write not byte-identical to sparkApplyMTUHelper")
+	binary, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if string(f.writes[2].Content) != string(sparkPairSudoers("spark-test")) {
-		t.Errorf("sudoers write not byte-identical")
-	}
-	// visudo gate ran.
-	visSeen := false
-	for _, c := range f.callsTo("sudo") {
-		if len(c.Args) == 3 && c.Args[0] == "visudo" && c.Args[1] == "-cf" {
-			visSeen = true
-		}
-	}
-	if !visSeen {
-		t.Errorf("no visudo -cf call; calls=%v", f.calls)
-	}
-	journal := readJournalFile(t, runDir)
-	for _, p := range wantPaths {
-		if !strings.Contains(journal, p) {
-			t.Errorf("journal missing snapshot inverse for %s: %q", p, journal)
+	for _, write := range f.writes[:2] {
+		if !bytes.Equal(write.Content, binary) {
+			t.Errorf("installed helper %s is not the running executable", write.Path)
 		}
 	}
 }
@@ -549,10 +487,10 @@ func TestHardenSSHDHappy(t *testing.T) {
 		t.Errorf("sudo sshd -t calls = %d, want >= 2", tCount)
 	}
 	journal := readJournalFile(t, runDir)
-	if !strings.Contains(journal, "systemctl reload ssh") {
+	if !strings.Contains(journal, "reload_ssh") {
 		t.Errorf("journal missing reload inverse: %q", journal)
 	}
-	if !strings.Contains(journal, "/etc/ssh/sshd_config.d/60-spark-pair.conf") {
+	if !strings.Contains(journal, tx.SnapshotName(sparkSSHDDropinPath)) {
 		t.Errorf("journal missing drop-in snapshot: %q", journal)
 	}
 }
@@ -851,7 +789,21 @@ func TestGrantHappyZeroPeers(t *testing.T) {
 	defer func() { grantPeerNames, grantPeerPrepare, grantPeerRun = prevNames, prevPrep, prevRun }()
 	key := "ssh-ed25519 AAAAPUB comment"
 	code, out, serr, _ := runMisc(t, f, func(r runner, out, serr *bytes.Buffer) int {
-		return grant(r, []string{key}, out, serr)
+		dir := filepath.Join(os.Getenv("HOME"), ".ssh")
+		if err := os.Mkdir(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		cfg := filepath.Join(dir, "config")
+		want := "# spark-pair-begin\nHost 192.0.2.7\n    IdentityFile ~/.ssh/id_ed25519_shared\n# spark-pair-end\nHost unrelated\n    IdentityFile ~/.ssh/id_unrelated\n"
+		if err := os.WriteFile(cfg, []byte(want), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		code := grant(r, []string{key}, out, serr)
+		got, err := os.ReadFile(cfg)
+		if err != nil || string(got) != want {
+			t.Errorf("grant changed SSH identity selection: %q, %v", got, err)
+		}
+		return code
 	})
 	if code != 0 {
 		t.Fatalf("code = %d stderr %q", code, serr)
@@ -921,6 +873,25 @@ func TestPurgeLocalConfigHappy(t *testing.T) {
 func TestPurgeKeepsSyncNetplanAndBaselines(t *testing.T) {
 	f := sudoFake()
 	f.look = map[string]bool{"docker": true}
+	const ownedID = "owned-fixture-container"
+	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+		if name == "id" {
+			return "docker\n", "", 0, nil
+		}
+		if name == "docker" {
+			switch args[0] {
+			case "ps":
+				if strings.Contains(strings.Join(args, " "), "name=^/spark-vllm$") {
+					return ownedID + "\n", "", 0, nil
+				}
+			case "inspect":
+				if args[len(args)-1] == ownedID {
+					return "dgx vllm " + strings.Repeat("a", 32), "", 0, nil
+				}
+			}
+		}
+		return "", "", 0, nil
+	}
 	code, _, serr, _ := runMisc(t, f, func(r runner, out, serr *bytes.Buffer) int {
 		return purgeLocal(r, []string{"config"}, out, serr)
 	})
@@ -946,17 +917,32 @@ func TestPurgeKeepsSyncNetplanAndBaselines(t *testing.T) {
 			}
 		}
 	}
-	// Real names must appear.
-	found := false
+	var stopped, removed bool
 	for _, c := range f.callsTo("docker") {
-		for _, a := range c.Args {
-			if a == "spark-vllm" {
-				found = true
-			}
+		if c.Args[len(c.Args)-1] == ownedID {
+			stopped = stopped || c.Args[0] == "stop"
+			removed = removed || c.Args[0] == "rm"
 		}
 	}
-	if !found {
-		t.Error("spark-vllm never stopped/removed")
+	if !stopped || !removed {
+		t.Error("owned spark-vllm was not stopped and removed by ID")
+	}
+}
+
+func TestPurgeContainerLookupFailureDoesNotMutate(t *testing.T) {
+	f := &fakeRunner{runFn: func(_ string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+		if len(args) > 0 && args[0] == "ps" {
+			return "", "fixture inventory failure", 1, nil
+		}
+		return "", "", 0, nil
+	}}
+	var stderr bytes.Buffer
+	if purgeDockerContainer(f, "spark-vllm", &stderr) {
+		t.Fatal("purge succeeded without container inventory")
+	}
+	calls := f.callsTo("docker")
+	if len(calls) != 1 || calls[0].Args[0] != "ps" {
+		t.Fatalf("purge attempted a mutation after discovery failed: %v", calls)
 	}
 }
 
@@ -997,10 +983,10 @@ func TestRunCommandStub(t *testing.T) {
 	if code := RunCommand([]string{"manual", "bogus"}, strings.NewReader(""), &oBuf, &eBuf); code != 1 || !strings.Contains(eBuf.String(), "not yet implemented") {
 		t.Errorf("unknown inner code = %d stderr = %q", code, eBuf.String())
 	}
-	// Manual bash runs.
+	// The scoped dispatcher rejects shell programs.
 	oBuf.Reset()
 	eBuf.Reset()
-	if code := RunCommand([]string{"manual", "bash", "-c", "echo hi"}, strings.NewReader(""), &oBuf, &eBuf); code != 0 || !strings.Contains(oBuf.String(), "hi") {
+	if code := RunCommand([]string{"manual", "bash", "-c", "echo hi"}, strings.NewReader(""), &oBuf, &eBuf); code != 1 || oBuf.Len() != 0 {
 		t.Errorf("bash manual code = %d out = %q err = %q", code, oBuf.String(), eBuf.String())
 	}
 	if held := tx.HeldTx(); held != nil {

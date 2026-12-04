@@ -16,7 +16,9 @@
 package netlink
 
 import (
+	"errors"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -25,47 +27,9 @@ import (
 	"github.com/beardedeagle/dgx/internal/fabric"
 )
 
-// lessName and caseRank compare interface names the same way `sort`
-// orders them under the original implementation's en_US locale:
-// case-insensitive first, then a lowercase-first case tie-break (so
-// "enp1..." precedes "enP2..." — byte order reverses them, putting 'P'
-// first). Digits and punctuation can never differ at a tie-break position
-// (case-folding would already have compared them equal), so they keep byte
-// order.
-//
-// These are byte-identical replicas of fabric.lessName/fabric.caseRank.
-// They live here instead of importing fabric (unexported there) so this
-// package can sort ParsedIfaces without touching fabric.go; any drift
-// between the two breaks detect_ifaces ordering and must be caught by the
-// equivalence test against fabric.ParseIdev2Netdev in this package.
-func lessName(a, b string) bool {
-	la, lb := strings.ToLower(a), strings.ToLower(b)
-	if la != lb {
-		return la < lb
-	}
-	for i := 0; i < len(a) && i < len(b); i++ {
-		if a[i] == b[i] {
-			continue
-		}
-		return caseRank(a[i]) < caseRank(b[i])
-	}
-	return len(a) < len(b)
-}
-
-func caseRank(c byte) int {
-	switch {
-	case c >= 'a' && c <= 'z':
-		return int(c-'a')*2 + 0
-	case c >= 'A' && c <= 'Z':
-		return int(c-'A')*2 + 1
-	default:
-		return int(c)
-	}
-}
-
 // Scan reads <root>/class/net (default /sys) and returns the Up HCA
 // mapping as fabric.ParsedIfaces: Ifaces (netdev) and Devs (ibdev) sorted
-// with the replica en_US comparator, Links in /sys/class/net readdir
+// with the fabric's en_US comparator, Links in /sys/class/net readdir
 // order (matching ibdev2netdev's netdev-iteration print order).
 //
 // A netdev counts as Up iff it has a device/infiniband/<dev> entry for
@@ -74,6 +38,10 @@ func caseRank(c byte) int {
 // (lo, docker0, enP7s7, wifi) and down/unbound ports are skipped, as the
 // tool's Down/Disabled lines are skipped by the oracle.
 func Scan(root string) (fabric.ParsedIfaces, error) {
+	return scan(root, true)
+}
+
+func scan(root string, up bool) (fabric.ParsedIfaces, error) {
 	netDir := filepath.Join(root, "class", "net")
 	dir, err := os.Open(netDir)
 	if err != nil {
@@ -98,8 +66,7 @@ func Scan(root string) (fabric.ParsedIfaces, error) {
 		// all entries anyway so multi-entry setups stay complete.
 		// Only Up pairs record a Link (mirroring the $6 == "(Up)" filter
 		// fabric.ParseIdev2Netdev applies for Links).
-		carrier := readCarrier(filepath.Join(netDir, netdev, "carrier"))
-		if carrier != "1" {
+		if up && readCarrier(filepath.Join(netDir, netdev, "carrier")) != "1" {
 			continue
 		}
 		for _, e := range entries {
@@ -112,7 +79,10 @@ func Scan(root string) (fabric.ParsedIfaces, error) {
 	sort.Slice(parsed.Ifaces, func(i, j int) bool { return fabric.Less(parsed.Ifaces[i], parsed.Ifaces[j]) })
 	sort.Slice(parsed.Devs, func(i, j int) bool { return fabric.Less(parsed.Devs[i], parsed.Devs[j]) })
 	if len(parsed.Ifaces) == 0 {
-		return fabric.ParsedIfaces{}, fmt.Errorf("netlink: scan ibdev netdevs: no interfaces Up")
+		if up {
+			return fabric.ParsedIfaces{}, fmt.Errorf("netlink: scan ibdev netdevs: no interfaces Up")
+		}
+		return fabric.ParsedIfaces{}, fmt.Errorf("netlink: scan ibdev netdevs: no interfaces")
 	}
 	return parsed, nil
 }
@@ -120,6 +90,12 @@ func Scan(root string) (fabric.ParsedIfaces, error) {
 // ScanSys is Scan rooted at /sys (the installed DGX Spark layout).
 func ScanSys() (fabric.ParsedIfaces, error) {
 	return Scan("/sys")
+}
+
+// RoCEPorts lists sysfs RoCE interface mappings, including down ports when up is false.
+func RoCEPorts(up bool) ([]fabric.IfaceLink, error) {
+	ports, err := scan("/sys", up)
+	return ports.Links, err
 }
 
 // readCarrier reads a sysfs carrier file ("1"/"0"); any failure reads as
@@ -130,4 +106,49 @@ func readCarrier(path string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(raw))
+}
+
+// RoCEv2IPv4 returns IPv4-mapped RoCEv2 GIDs assigned to iface on hca.
+// The inventory lives under root, normally /sys on a Spark.
+func RoCEv2IPv4(root, hca, iface string) (map[string]bool, error) {
+	if !filepath.IsLocal(hca) || filepath.Base(hca) != hca || hca == "." {
+		return nil, fmt.Errorf("netlink: invalid HCA %q", hca)
+	}
+	dir := filepath.Join(root, "class", "infiniband", hca, "ports")
+	ports, err := os.ReadDir(dir)
+	if err != nil {
+		return nil, fmt.Errorf("netlink: read GID ports for %s: %w", hca, err)
+	}
+	gids := make(map[string]bool)
+	for _, port := range ports {
+		attrs := filepath.Join(dir, port.Name(), "gid_attrs")
+		devices, err := os.ReadDir(filepath.Join(attrs, "ndevs"))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("netlink: read GIDs for %s port %s: %w", hca, port.Name(), err)
+		}
+		for _, device := range devices {
+			slot := device.Name()
+			dev, err := os.ReadFile(filepath.Join(attrs, "ndevs", slot))
+			if err != nil || strings.TrimSpace(string(dev)) != iface {
+				continue
+			}
+			kind, err := os.ReadFile(filepath.Join(attrs, "types", slot))
+			if err != nil || strings.TrimSpace(string(kind)) != "RoCE v2" {
+				continue
+			}
+			// The value is exposed beside gid_attrs under ports/<port>/gids.
+			raw, err := os.ReadFile(filepath.Join(dir, port.Name(), "gids", slot))
+			if err != nil {
+				continue
+			}
+			ip, err := netip.ParseAddr(strings.TrimSpace(string(raw)))
+			if err == nil && ip.Is4In6() {
+				gids[ip.Unmap().String()] = true
+			}
+		}
+	}
+	return gids, nil
 }

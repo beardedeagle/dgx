@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -39,7 +40,18 @@ type fakeDaemon struct {
 
 func (f *fakeDaemon) launch(tcp, ctl net.Listener, args []string) error {
 	f.lastArgs = append([]string(nil), args...)
-	go f.serve(tcp, ctl)
+	tcpFD, ctlFD := tcpFile(tcp), ctlFile(ctl)
+	defer func() { _ = tcpFD.Close(); _ = ctlFD.Close() }()
+	tcpCopy, err := net.FileListener(tcpFD)
+	if err != nil {
+		return err
+	}
+	ctlCopy, err := net.FileListener(ctlFD)
+	if err != nil {
+		_ = tcpCopy.Close()
+		return err
+	}
+	go f.serve(tcpCopy, ctlCopy)
 	return nil
 }
 
@@ -49,11 +61,11 @@ func (f *fakeDaemon) serve(tcp, ctl net.Listener) {
 		if err != nil {
 			return
 		}
-		go f.handleControl(conn, tcp)
+		go f.handleControl(conn, tcp, ctl)
 	}
 }
 
-func (f *fakeDaemon) handleControl(conn net.Conn, tcp net.Listener) {
+func (f *fakeDaemon) handleControl(conn net.Conn, tcp, ctl net.Listener) {
 	defer func() { _ = conn.Close() }()
 	buf := make([]byte, 1)
 	if _, err := conn.Read(buf); err != nil {
@@ -64,6 +76,9 @@ func (f *fakeDaemon) handleControl(conn net.Conn, tcp net.Listener) {
 		port := tcp.Addr().(*net.TCPAddr).Port
 		_, _ = fmt.Fprintf(conn, "%d", port)
 	case "X":
+		_ = tcp.Close()
+		_ = ctl.Close()
+		_ = os.Remove(ctl.Addr().String())
 		_, _ = conn.Write([]byte("closed"))
 	}
 }
@@ -75,6 +90,98 @@ func installFakeDaemon(t *testing.T, upstream string) *fakeDaemon {
 	macDaemon = fake.launch
 	t.Cleanup(func() { macDaemon = prev })
 	return fake
+}
+
+func TestTunnelCloseWaitsForTeardown(t *testing.T) {
+	ws := testMacWorkspace(t)
+	if err := os.MkdirAll(ws.runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	entered, release := filepath.Join(bin, "entered"), filepath.Join(bin, "release")
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("DGX_TEST_MASTER_ENTERED", entered)
+	t.Setenv("DGX_TEST_MASTER_RELEASE", release)
+	program := "#!/bin/sh\n: > \"$DGX_TEST_MASTER_ENTERED\"\nwhile [ ! -f \"$DGX_TEST_MASTER_RELEASE\" ]; do sleep 0.01; done\n"
+	if err := os.WriteFile(filepath.Join(bin, "ssh"), []byte(program), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.WriteFile(release, nil, 0o600) })
+
+	args := serving.MacArgs{Head: "fixture", RemotePort: 8000}
+	control, master := tunnelPaths(ws, args.Head, args.RemotePort)
+	ctl, err := net.ListenUnix("unix", &net.UnixAddr{Name: control, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctl.SetUnlinkOnClose(false)
+	tcp, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		_ = ctl.Close()
+		t.Fatal(err)
+	}
+	address := tcp.Addr().String()
+	done := make(chan error, 1)
+	go func() { done <- runTunnel(t.Context(), args.Head, args.RemotePort, master, tcp, ctl) }()
+
+	closed := make(chan error, 1)
+	go func() { closed <- tunnelClose(nil, ws, args) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(entered); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("SSH master shutdown never started")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case err := <-closed:
+		t.Fatalf("close returned before SSH master shutdown completed: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := os.WriteFile(release, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-closed; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(control); !os.IsNotExist(err) {
+		t.Fatalf("control socket still present after acknowledgment: %v", err)
+	}
+	reopened, err := net.Listen("tcp", address)
+	if err != nil {
+		t.Fatalf("TCP port still held after acknowledgment: %v", err)
+	}
+	_ = reopened.Close()
+}
+
+func TestTunnelCloseRejectsMissingAcknowledgment(t *testing.T) {
+	ws := testMacWorkspace(t)
+	if err := os.MkdirAll(ws.runtimeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	args := serving.MacArgs{Head: "fixture", RemotePort: 8000}
+	control, _ := tunnelPaths(ws, args.Head, args.RemotePort)
+	ctl, err := net.Listen("unix", control)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ctl.Close() }()
+	go func() {
+		if conn, err := ctl.Accept(); err == nil {
+			var b [1]byte
+			_, _ = conn.Read(b[:])
+			_ = conn.Close()
+		}
+	}()
+	if err := tunnelClose(nil, ws, args); err == nil {
+		t.Fatal("close succeeded without an acknowledgment from the daemon")
+	}
 }
 
 // fakeDeployProc is a scripted deployProc: lines are replayed, decisions
@@ -219,11 +326,11 @@ func TestTunnelOpenFreshAndReuse(t *testing.T) {
 	}
 	// The control socket answers through the fake daemon.
 	control, _ := tunnelPaths(ws, "spark-1", 8000)
-	if got := controlRequest(control, "?"); got != testItoa(port) {
-		t.Errorf("control ? = %q, want %d", got, port)
+	if got, err := controlRequest(control, "?"); err != nil || got != testItoa(port) {
+		t.Errorf("control ? = %q, %v, want %d", got, err, port)
 	}
-	if got := controlRequest(control, "X"); got != "closed" {
-		t.Errorf("control X = %q", got)
+	if got, err := controlRequest(control, "X"); err != nil || got != "closed" {
+		t.Errorf("control X = %q, %v", got, err)
 	}
 	if err := tunnelClose(f, ws, args); err != nil {
 		t.Errorf("close: %v", err)

@@ -4,7 +4,7 @@
 // ($LOG_DIR/run-$RUN_ID), a mutation lock ($LOG_DIR/mutation.lock) held as a
 // file descriptor across the whole run, a decision record
 // ($LOG_DIR/decision-$RUN_ID), an active-run pointer ($LOG_DIR/active) and a
-// journal of inverse shell snippets that are replayed in reverse order on
+// journal of undo records that are replayed in reverse order on
 // abort. Publication is atomic (see internal/atomic) and recovery is gated
 // by the same marker files the original implementation uses: rolled-back, undone-N, prepared.
 //
@@ -81,11 +81,10 @@ type Tx struct {
 	Decision  Decision
 	Finalized bool
 
-	// mu serializes Decision/inverses between the handler goroutine and the
+	// mu serializes decisions and journal writes between the handler goroutine and the
 	// signal goroutine (interrupt rollback races the command body).
-	mu       sync.RWMutex
-	lock     *os.File
-	inverses []string
+	mu   sync.RWMutex
+	lock *os.File
 }
 
 // IsAborted reports whether the run has been aborted (interrupt rollback
@@ -351,12 +350,10 @@ func Arm(logDir, runID string) (*Tx, error) {
 		_ = t.releaseLock()
 		return nil, fmt.Errorf("tx: run %s is awaiting its final decision", runID)
 	}
-	loaded, err := loadJournal(filepath.Join(t.RunDir, "journal"))
-	if err != nil {
+	if _, err := loadJournal(filepath.Join(t.RunDir, "journal")); err != nil {
 		_ = t.releaseLock()
 		return nil, err
 	}
-	t.inverses = loaded
 
 	if err := writeActive(logDir, runID); err != nil {
 		_ = t.releaseLock()
@@ -371,8 +368,8 @@ func Arm(logDir, runID string) (*Tx, error) {
 	return t, nil
 }
 
-// Load replays a persisted transaction without arming a new one. It is used
-// by the recovery path. The mutation lock is still acquired.
+// Load opens a persisted transaction under the mutation lock without arming
+// a new one. A finalized run can have no remaining recovery directory.
 func Load(logDir, runID string) (*Tx, error) {
 	if !ValidRunID(runID) {
 		return nil, fmt.Errorf("tx: invalid run id %q", runID)
@@ -414,134 +411,52 @@ func Load(logDir, runID string) (*Tx, error) {
 			active, InvokeFile, active, logDir, active)
 	}
 
-	dir := filepath.Join(logDir, "run-"+runID)
-	if _, err := os.Stat(filepath.Join(logDir, "accepted-"+runID)); err == nil {
-		dir = filepath.Join(logDir, "accepted-"+runID)
-	}
+	dir := filepath.Join(logDir, "accepted-"+runID)
 	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		dir = filepath.Join(logDir, "run-"+runID)
+		info, err = os.Lstat(dir)
+	}
+	if errors.Is(err, os.ErrNotExist) && t.Finalized && t.Decision == DecisionAccepted {
+		held = t
+		return t, nil
+	}
 	if err != nil {
 		_ = t.releaseLock()
-		return nil, fmt.Errorf("tx: run directory %s not found", dir)
+		return nil, fmt.Errorf("tx: open run directory %s: %w", dir, err)
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		_ = t.releaseLock()
 		return nil, fmt.Errorf("tx: run directory %s is a symlink", dir)
 	}
+	if !info.IsDir() {
+		_ = t.releaseLock()
+		return nil, fmt.Errorf("tx: run path %s is not a directory", dir)
+	}
 	t.RunDir = dir
-	loaded, err := loadJournal(filepath.Join(dir, "journal"))
-	if err != nil {
+	if _, err := loadJournal(filepath.Join(dir, "journal")); err != nil {
 		_ = t.releaseLock()
 		return nil, err
 	}
-	t.inverses = loaded
 	t.LogFile = filepath.Join(logDir, "recovery-"+runID+".log")
 	held = t
 	return t, nil
-}
-
-// SourceContext returns the recorded context content.
-func (t *Tx) SourceContext() []byte {
-	if t == nil {
-		return []byte{}
-	}
-	raw, err := os.ReadFile(filepath.Join(t.RunDir, "context"))
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return []byte{}
-		}
-		return []byte{}
-	}
-	return raw
-}
-
-// saveContext persists the run's context before the journal is appended.
-func (t *Tx) saveContext() error {
-	content := t.contextLines()
-	tmp, err := os.CreateTemp(t.RunDir, ".context.new.*")
-	if err != nil {
-		return fmt.Errorf("tx: create context temp file: %w", err)
-	}
-	name := tmp.Name()
-	defer func() { _ = os.Remove(name) }()
-	if err := os.Chmod(name, 0o600); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("tx: chmod context temp file: %w", err)
-	}
-	if _, err := tmp.WriteString(content); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("tx: write context: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("tx: fsync context: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("tx: close context: %w", err)
-	}
-	if err := os.Rename(name, filepath.Join(t.RunDir, "context")); err != nil {
-		return fmt.Errorf("tx: rename context: %w", err)
-	}
-	return syncDirForPublish(t.RunDir)
-}
-
-// contextLines renders the recorded context in the original implementation's declare -p
-// format, ready to be included in the replay script. Variables the original implementation's
-// run_context carries beyond these (netplan paths, state paths, ...) are
-// values only command implementations provide; Tx declares what it knows.
-func (t *Tx) contextLines() string {
-	var b strings.Builder
-	b.WriteString("declare -g RUN_ID=" + bashQuote(t.RunID) + "\n")
-	b.WriteString("declare -g RUN_DIR=" + bashQuote(t.RunDir) + "\n")
-	b.WriteString("declare -g LOG_DIR=" + bashQuote(t.LogDir) + "\n")
-	return b.String()
 }
 
 // syncDirForPublish fsyncs a directory so a rename into it is durable.
 func syncDirForPublish(dir string) error {
 	f, err := os.Open(dir)
 	if err != nil {
-		return fmt.Errorf("tx: open context parent directory: %w", err)
+		return fmt.Errorf("tx: open parent directory: %w", err)
 	}
 	defer func() { _ = f.Close() }()
 	if err := f.Sync(); err != nil {
-		return fmt.Errorf("tx: fsync context parent directory: %w", err)
+		return fmt.Errorf("tx: fsync parent directory: %w", err)
 	}
 	return nil
 }
 
-// Journal appends an inverse shell snippet to the journal. It mirrors the
-// original implementation's journal_cmd: persist the context, append to the journal file, then
-// record the inverse in memory. An aborted run refuses new inverses so a
-// post-abort mutation cannot add work the rollback already passed.
-func (t *Tx) Journal(inverse string) error {
-	if t == nil {
-		return fmt.Errorf("tx: no transaction")
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.Decision == DecisionAbort {
-		return fmt.Errorf("tx: run %s is already aborted", t.RunID)
-	}
-	if err := t.saveContext(); err != nil {
-		return err
-	}
-	f, err := os.OpenFile(filepath.Join(t.RunDir, "journal"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		return fmt.Errorf("tx: append journal entry: %w", err)
-	}
-	defer func() { _ = f.Close() }()
-	if _, err := fmt.Fprintf(f, "RB_STACK+=( %s )\n", bashQuote(inverse)); err != nil {
-		return fmt.Errorf("tx: append journal entry: %w", err)
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("tx: fsync journal: %w", err)
-	}
-	t.inverses = append(t.inverses, inverse)
-	return nil
-}
-
-// Accept publishes the run (run-<id> -> accepted-<id>) and writes the
-// decision record. It mirrors accept_run.
+// Accept publishes the run directory and records the accepted decision.
 func (t *Tx) Accept() error {
 	if t == nil {
 		return fmt.Errorf("tx: no transaction")
@@ -550,9 +465,6 @@ func (t *Tx) Accept() error {
 	defer t.mu.Unlock()
 	if t.Decision == DecisionAbort {
 		return fmt.Errorf("tx: run %s is already aborted", t.RunID)
-	}
-	if err := t.saveContext(); err != nil {
-		return err
 	}
 	dir := t.RunDir
 	if t.Decision == DecisionPending || (filepath.Base(dir) == "run-"+t.RunID && dir != "") {
@@ -589,6 +501,9 @@ func (t *Tx) CleanupAccepted() error {
 
 // cleanupAcceptedLocked is CleanupAccepted with the write lock held.
 func (t *Tx) cleanupAcceptedLocked() error {
+	if t.Decision != DecisionAccepted {
+		return fmt.Errorf("tx: cannot finalize an unaccepted run %s", t.RunID)
+	}
 	if err := recordDecision(t.LogDir, t.RunID, t.RunID+" accepted done"); err != nil {
 		return err
 	}
@@ -646,12 +561,15 @@ func (t *Tx) Rollback(logPath string, stderr io.Writer) error {
 
 	_, _ = fmt.Fprintln(stderr, "")
 	_, _ = fmt.Fprintln(stderr, "Failure; rolling back this run's changes (newest first):")
-	inverses := t.undoList()
+	inverses, err := loadJournal(filepath.Join(t.RunDir, "journal"))
+	if err != nil {
+		return err
+	}
 	for i := len(inverses) - 1; i >= 0; i-- {
 		if _, err := os.Stat(filepath.Join(t.RunDir, "undone-"+strconv.Itoa(i))); err == nil {
 			continue
 		}
-		_, _ = fmt.Fprintf(stderr, "  undo: %s\n", inverses[i])
+		_, _ = fmt.Fprintf(stderr, "  undo: %s\n", inverses[i][0])
 		if err := t.runInverse(inverses[i], logPath); err != nil {
 			_, _ = fmt.Fprintf(stderr, "  Undo failed; see %s for recovery instructions.\n", logPath)
 			_, _ = fmt.Fprintf(stderr, "Rollback incomplete. Snapshots retained at %s. Log: %s\n", t.RunDir, logPath)
@@ -671,53 +589,9 @@ func (t *Tx) Rollback(logPath string, stderr io.Writer) error {
 	return nil
 }
 
-// inverses returns the journal in memory (or loads it from the file).
-func (t *Tx) undoList() []string {
-	if t == nil {
-		return nil
-	}
-	if t.inverses != nil {
-		return t.inverses
-	}
-	loaded, _ := loadJournal(filepath.Join(t.RunDir, "journal"))
-	return loaded
-}
-
-// touchMarker creates an empty marker file.
+// touchMarker records progress before rollback moves to another step.
 func touchMarker(path string) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
-	if err != nil {
-		return fmt.Errorf("tx: create marker %s: %w", path, err)
-	}
-	return f.Close()
-}
-
-// bashQuote quotes a string for inclusion in a bash script (mirrors %q).
-func bashQuote(s string) string {
-	if s == "" {
-		return "''"
-	}
-	if isSimple(s) {
-		return s
-	}
-	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
-}
-
-// isSimple reports whether s can be used verbatim in a bash script.
-func isSimple(s string) bool {
-	if s == "" {
-		return false
-	}
-	for _, r := range s {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9',
-			r == '_', r == '.', r == '/', r == '-', r == ':', r == '=', r == ',',
-			r == '+', r == '%', r == '@':
-		default:
-			return false
-		}
-	}
-	return true
+	return atomic.Publish(path, nil, "")
 }
 
 // PublishDir publishes a run directory (accept flow) to the destination.

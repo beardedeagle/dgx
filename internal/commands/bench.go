@@ -1,27 +1,38 @@
 package commands
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"crypto/rand"
 	"encoding/json"
 	"fmt"
 	"io"
+	"math/big"
 	"net"
+	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/beardedeagle/dgx/internal/atomic"
 	"github.com/beardedeagle/dgx/internal/bench"
 	"github.com/beardedeagle/dgx/internal/fabric"
+	"github.com/beardedeagle/dgx/internal/netlink"
 	"github.com/beardedeagle/dgx/internal/state"
 	"github.com/beardedeagle/dgx/internal/tx"
+	"golang.org/x/sys/unix"
 )
 
-// bench_peer peer-name validation mirrors cmd_bench's regex:
-// ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ with --full sharing it.
+var sweepTokenPattern = regexp.MustCompile(`^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$`)
+
+// Both benchmark modes use the same peer name rules.
 var benchPeerPattern = regexp.MustCompile(`^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$`)
 
 // benchArgs is the parsed form of `bench [peer...]` and `bench --full [peer...]`.
@@ -64,6 +75,122 @@ func Autotune(stdout, stderr io.Writer) int {
 	return autotuneCmd(realRunner{}, stdout, stderr)
 }
 
+// BenchEndpoint reports local fabric data or supervises a temporary benchmark process. It consumes
+// the coordinator's start byte, stops the process when control is lost,
+// and returns a nonzero status if the endpoint fails.
+func BenchEndpoint(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if slices.Equal(args, []string{"inventory"}) {
+		rows, err := readFullBenchInventory(realRunner{})
+		if err == nil {
+			err = json.NewEncoder(stdout).Encode(rows)
+		}
+		if err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
+	}
+	if len(args) == 4 && args[0] == "route" {
+		destination, destErr := netip.ParseAddr(args[1])
+		source, sourceErr := netip.ParseAddr(args[2])
+		if destErr != nil || sourceErr != nil || !destination.Is4() || !source.Is4() {
+			return requireFail(stderr, "invalid benchmark route addresses")
+		}
+		if err := requireDirectRoute(realRunner{}, destination, source, args[3]); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		return 0
+	}
+	if slices.Equal(args, []string{"nvcc-path"}) {
+		path, err := exec.LookPath("nvcc")
+		if err != nil {
+			return 1
+		}
+		_, _ = fmt.Fprintln(stdout, path)
+		return 0
+	}
+	if len(args) < 2 {
+		return 1
+	}
+	role, program := args[0], args[1]
+	tcpClient := role == "tcp-client"
+	rdmaClient := role == "rdma-client"
+	if role != "server" && !tcpClient && !rdmaClient {
+		return 1
+	}
+	if !benchProbePath.MatchString(program) && program != "iperf3" && program != "stdbuf" {
+		return 1
+	}
+	if program == "stdbuf" && (len(args) < 4 || args[2] != "-oL" || args[3] != "iperf3") {
+		return 1
+	}
+	input := bufio.NewReader(stdin)
+	if tcpClient {
+		if _, err := fmt.Fprintln(stdout, "READY"); err != nil {
+			return 1
+		}
+		if start, err := input.ReadByte(); err != nil || start != 'G' {
+			return 1
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, program, args[2:]...)
+	cmd.Stdout, cmd.Stderr = stdout, stderr
+	cmd.Env = append(os.Environ(), "LC_ALL=C", "CUDA_CACHE_DISABLE=1")
+	var childInput io.WriteCloser
+	if rdmaClient {
+		var err error
+		childInput, err = cmd.StdinPipe()
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return 1
+		}
+	}
+	var start unix.Timespec
+	if tcpClient {
+		if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &start); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return 1
+		}
+	}
+	if err := cmd.Start(); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+	go func() {
+		if childInput != nil {
+			start, err := input.ReadByte()
+			if err != nil || start != 'G' {
+				cancel()
+				return
+			}
+			if _, err := childInput.Write([]byte{start}); err != nil {
+				cancel()
+				return
+			}
+		}
+		_, _ = io.Copy(io.Discard, input)
+		cancel()
+	}()
+	if err := cmd.Wait(); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if tcpClient {
+		var stop unix.Timespec
+		if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &stop); err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return 1
+		}
+		if _, err := fmt.Fprintf(stdout, "\nTIMES %d.%09d %d.%09d\n", start.Sec, start.Nsec, stop.Sec, stop.Nsec); err != nil {
+			return 1
+		}
+	}
+	return 0
+}
+
+var benchProbePath = regexp.MustCompile(`^/tmp/spark-bench\.[a-zA-Z0-9]{8}/probe$`)
+
 func benchCmd(r runner, args []string, stdout, stderr io.Writer) int {
 	// Oracle: arm_transaction "bench" readonly — no mutation lock, no run id.
 	// The port mirrors that by not arming a transaction at all (HeldTx stays nil).
@@ -85,7 +212,7 @@ func benchCmd(r runner, args []string, stdout, stderr io.Writer) int {
 	_ = r.lookPath("timeout")
 	w := &printer{w: stdout}
 	if opts.Full {
-		return benchFull(r, opts, stdout, stderr, w)
+		return benchFull(r, opts, stderr, w)
 	}
 	if len(opts.Peers) > 0 {
 		return benchExplicitPeers(r, opts.Peers, w, stderr)
@@ -129,204 +256,660 @@ func clusterControlHost(peer, layout string) string {
 	return peer + "-cx0"
 }
 
-// benchFull mirrors bench_full: inventory, CUDA/RDMA probes, per-path
-// TCP aggregate and summary. An unreachable cluster fails; it never
-// reports success with headings only.
-func benchFull(r runner, opts benchArgs, stdout, stderr io.Writer, w *printer) int {
-	hosts := hostsFile()
-	hostname, _ := os.Hostname()
-	direct := fabric.DirectFabric(fabricLayout())
-	var peers []string
-	if len(opts.Peers) == 0 {
-		for _, p := range peerNames(hosts, hostname, direct) {
-			peers = append(peers, clusterControlHost(p, fabricLayout()))
-		}
-		if len(peers) == 0 {
-			return requireFail(stderr, "no paired peers; use 'bench --full <ssh-peer> ...'.")
-		}
-		for _, p := range peers {
-			if !benchPeerPattern.MatchString(p) {
-				return requireFail(stderr, fmt.Sprintf("invalid SSH peer '%s'", p))
-			}
-		}
-	} else {
-		peers = append([]string(nil), opts.Peers...)
-	}
-	inv, _, code, err := r.localRun("ip", []string{"-j", "-4", "addr", "show"}, nil, nil)
-	if err != nil || code != 0 || inv == "" {
-		_, _ = fmt.Fprintf(stderr, "Error: bench inventory failed\n")
-		return 1
-	}
-	cudaOK := r.lookPath("nvcc")
-	rdmaOK := r.lookPath("ibdev2netdev")
-	_ = stdout
-	w.Printf("Inventory: %d bytes; CUDA toolkit: %v; RDMA links: %v\n", len(inv), cudaOK, rdmaOK)
-	// CUDA/RDMA stages: record toolkit/version checks; bandwidth numbers
-	// need live GPUs/HCAs (hardware-verified separately).
-	if cudaOK {
-		out, _, code, err := r.localRun("nvcc", []string{"--version"}, nil, nil)
-		if err == nil && code == 0 && strings.TrimSpace(out) != "" {
-			w.Printf("CUDA: %s\n", strings.Fields(out)[3])
-		} else {
-			w.Printf("CUDA: version check failed\n")
-		}
-	}
-	if rdmaOK {
-		out, _, code, err := r.localRun("ibdev2netdev", []string{}, nil, nil)
-		if err == nil && code == 0 {
-			w.Printf("RDMA links: %d\n", len(strings.Fields(out)))
-		} else {
-			w.Printf("RDMA: version check failed\n")
-		}
-	}
-	var failed []string
-	for _, p := range peers {
-		target := p
-		if ip := hostsIP(hosts, p); ip != "" {
-			target = ip
-		}
-		if !benchReachable(r, peerUser(), target) {
-			failed = append(failed, p)
-		}
-	}
-	if len(failed) > 0 {
-		_, _ = fmt.Fprintf(stderr, "Failed benchmarks: %s\n", strings.Join(failed, " "))
-		return 1
-	}
-	ifaces, _ := detectIfaces()
-	// Start every server, then run clients simultaneously (oracle --full
-	// measures per-port throughput concurrently, not sequentially).
-	type task struct {
-		cfg  benchCfg
-		dst  string
-		port int
-	}
-	var tasks []task
-	for _, p := range peers {
-		base := strings.TrimSuffix(strings.TrimSuffix(p, "-mgmt"), "-cx0")
-		indices := peerFabricIndices(hosts, base, ifaces, fabric.ManagementFabric(fabricLayout()))
-		if len(indices) == 0 {
-			continue
-		}
-		for _, idx := range indices {
-			dst := hostsIP(hosts, base+"-cx"+idx)
-			if !ipv4Pattern.MatchString(dst) {
-				continue
-			}
-			cfg := benchCfgForPeer(base)
-			port, err := freePort()
-			if err != nil {
-				continue
-			}
-			tasks = append(tasks, task{cfg: cfg, dst: dst, port: port})
-		}
-	}
-	for _, tk := range tasks {
-		tk := tk
-		go func() {
-			_, _, _, _ = r.localRun("ssh", benchSSHArgs(tk.cfg.user, tk.cfg.target, benchServerCmd(tk.dst, tk.port)), nil, nil)
-		}()
-	}
-	time.Sleep(time.Second)
-	var aggregate float64
-	count := 0
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for _, tk := range tasks {
-		tk := tk
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			out, _, ccode, rerr := r.localRun("timeout", []string{"--kill-after=5", "30", "iperf3", "-c", tk.dst, "-p", strconv.Itoa(tk.port), "-P", "8", "-t", "10", "-J"}, nil, nil)
-			if rerr != nil || ccode != 0 {
-				return
-			}
-			if sc, err := bench.ParseScore([]byte(out), 10, false); err == nil {
-				mu.Lock()
-				aggregate += sc.ScoreGbit
-				count++
-				mu.Unlock()
-			}
-		}()
-	}
-	wg.Wait()
-	w.Printf("\nBenchmark summary (Gbit/s)\ndirection test source fabric IPs result\naggregate TCP: %s over %d path(s)\n", bench.FormatScore(aggregate), count)
-	if count == 0 {
-		_, _ = fmt.Fprintf(stderr, "Error: bench --full measured no paths\n")
-		return 1
-	}
-	if count != len(tasks) {
-		_, _ = fmt.Fprintf(stderr, "Error: bench --full measured %d of %d paths\n", count, len(tasks))
-		return 1
-	}
-	// All-pairs: ordered peer-to-peer paths so no fabric link is
-	// unmeasured behind a head-relative success.
-	var pairFailed []string
-	hosts2 := hosts
-	names := peerNames(hosts2, hostname, direct)
-	for _, src := range append([]string{hostname}, names...) {
-		for _, dstName := range append([]string{hostname}, names...) {
-			if src == dstName {
-				continue
-			}
-			for _, idx := range peerFabricIndices(hosts2, dstName, ifaces, fabric.ManagementFabric(fabricLayout())) {
-				dstIP := hostsIP(hosts2, dstName+"-cx"+idx)
-				if !ipv4Pattern.MatchString(dstIP) {
-					continue
-				}
-				_ = idx
-				srcIP := hostsIP(hosts2, src+"-cx0")
-				if src == hostname {
-					// Head-sourced pairs are covered by the concurrent aggregate.
-					continue
-				}
-				if srcIP == "" {
-					srcIP = hostsIP(hosts2, src+"-mgmt")
-				}
-				if srcIP == "" {
-					srcIP = src
-				}
-				dstCfg := benchCfgForPeer(dstName)
-				srcCfg := benchCfgForPeer(src)
-				if err := benchTransfer(r, transferSpec{
-					source: srcIP, destination: dstIP, mode: "", duration: 10, output: "report",
-					serverHost: dstCfg.target, serverUser: dstCfg.user, clientHost: srcCfg.target,
-				}, w, stderr); err != nil {
-					pairFailed = append(pairFailed, src+"->"+dstName)
-				}
-			}
-		}
-	}
-	if len(pairFailed) > 0 {
-		_, _ = fmt.Fprintf(stderr, "Failed benchmarks: %s\n", strings.Join(pairFailed, " "))
-		return 1
-	}
-	return 0
+type fullBenchNode struct {
+	alias, name, key string
+	scratch, helper  string
+	links            map[netip.Prefix]fullBenchLink
+	rdmaErr          error
 }
 
-// benchReachable probes one peer's control host over ssh.
-func benchReachable(r runner, user, host string) bool {
-	_, _, code, err := r.localRun("ssh", benchSSHArgs(user, host, "true"), nil, nil)
-	return err == nil && code == 0
+type fullBenchLink struct {
+	device, hca, port string
+	address           netip.Addr
+}
+
+type fullBenchLane struct {
+	source, destination fullBenchLink
+}
+
+type fullBenchGroup struct {
+	source, destination string
+	lanes               []fullBenchLane
+}
+
+var benchScratchPattern = regexp.MustCompile(`^/tmp/spark-bench\.[a-zA-Z0-9]{8}$`)
+var benchLinkName = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func fullBenchInvocation(node *fullBenchNode, command []string) []string {
+	if node.alias == "" {
+		return command
+	}
+	args := benchTransportArgs()
+	if node.key != "" {
+		args = append(args, "-i", node.key, "-o", "IdentitiesOnly=yes")
+	}
+	args = append(args, node.alias, shellJoinWords(command))
+	return append([]string{"ssh"}, args...)
+}
+
+func (node *fullBenchNode) run(r runner, duration int, stdin []byte, args ...string) (string, error) {
+	argv := []string{"--kill-after=3", strconv.Itoa(duration)}
+	argv = append(argv, fullBenchInvocation(node, args)...)
+	out, stderr, code, err := r.localRun("timeout", argv, nil, stdin)
+	if err != nil || code != 0 {
+		return "", fmt.Errorf("%s on %s (exit %d): %s %v", args[0], node.name, code, trimmedErr(stderr), err)
+	}
+	return out, nil
+}
+
+type fullBenchInventory struct {
+	Ports         []fabric.IfaceLink
+	Addresses     []ipv4InventoryDevice
+	PhysicalPorts map[string]string
+}
+
+func (node *fullBenchNode) identify(r runner) error {
+	name, err := node.run(r, 30, nil, "hostname")
+	if err != nil {
+		return err
+	}
+	name = strings.TrimSpace(name)
+	if !benchPeerPattern.MatchString(name) || strings.HasPrefix(name, "_") {
+		return fmt.Errorf("invalid hostname %q", name)
+	}
+	node.name = name
+	return nil
+}
+
+func readFullBenchInventory(r runner) (fullBenchInventory, error) {
+	var result fullBenchInventory
+	ports, err := ifaceScan()
+	if err != nil {
+		return result, err
+	}
+	result.Ports = ports.Links
+	result.Addresses, err = ipv4Inventory(r)
+	if err != nil {
+		return result, err
+	}
+	result.PhysicalPorts = make(map[string]string, len(ports.Links))
+	for _, port := range ports.Links {
+		if !benchLinkName.MatchString(port.Iface) || port.Iface == "." || port.Iface == ".." {
+			return result, fmt.Errorf("invalid RoCE link %q", port.Iface)
+		}
+		raw, err := r.readPath("/sys/class/net/"+port.Iface+"/phys_port_name", false)
+		if err == nil {
+			result.PhysicalPorts[port.Iface] = strings.TrimSpace(string(raw))
+		}
+	}
+	return result, nil
+}
+
+func (node *fullBenchNode) inventory(r runner) error {
+	var inventory fullBenchInventory
+	var err error
+	if node.alias == "" {
+		inventory, err = readFullBenchInventory(r)
+	} else {
+		var raw string
+		raw, err = node.run(r, 30, nil, node.helper, "_bench-endpoint", "inventory")
+		if err == nil {
+			err = json.Unmarshal([]byte(raw), &inventory)
+		}
+	}
+	if err != nil {
+		return err
+	}
+	node.links, err = fullBenchLinks(inventory)
+	return err
+}
+
+func fullBenchLinks(inventory fullBenchInventory) (map[netip.Prefix]fullBenchLink, error) {
+	devices := make(map[string]string)
+	for _, port := range inventory.Ports {
+		dev, hca := port.Iface, port.Dev
+		if !benchLinkName.MatchString(dev) || dev == "." || dev == ".." || !benchLinkName.MatchString(hca) {
+			return nil, fmt.Errorf("invalid RoCE link %q on HCA %q", dev, hca)
+		}
+		if previous, ok := devices[dev]; ok && previous != hca {
+			return nil, fmt.Errorf("ambiguous HCA for RoCE interface %s", dev)
+		}
+		devices[dev] = hca
+	}
+	if inventory.Addresses == nil {
+		return nil, fmt.Errorf("missing IPv4 inventory")
+	}
+	out := make(map[netip.Prefix]fullBenchLink)
+	for _, iface := range inventory.Addresses {
+		hca, found := devices[iface.Name]
+		if !found {
+			continue
+		}
+		for _, row := range iface.Addresses {
+			if row.Scope != "global" {
+				continue
+			}
+			address, err := netip.ParseAddr(row.Local)
+			if err != nil || !address.Is4() || row.PrefixLen < 0 || row.PrefixLen > 32 {
+				return nil, fmt.Errorf("invalid RoCE address %s/%d on %s", row.Local, row.PrefixLen, iface.Name)
+			}
+			network := netip.PrefixFrom(address, row.PrefixLen).Masked()
+			if _, duplicate := out[network]; duplicate {
+				return nil, fmt.Errorf("ambiguous RoCE addresses on %s", network)
+			}
+			port := inventory.PhysicalPorts[iface.Name]
+			if port == "" {
+				port = iface.Name
+			}
+			out[network] = fullBenchLink{iface.Name, hca, port, address}
+		}
+	}
+	return out, nil
+}
+
+func fullBenchGroups(a, b *fullBenchNode) ([]fullBenchGroup, error) {
+	var networks []netip.Prefix
+	for network := range a.links {
+		if _, ok := b.links[network]; ok {
+			networks = append(networks, network)
+		}
+	}
+	slices.SortFunc(networks, func(a, b netip.Prefix) int {
+		if order := a.Addr().Compare(b.Addr()); order != 0 {
+			return order
+		}
+		return a.Bits() - b.Bits()
+	})
+	var groups []fullBenchGroup
+	groupIndices := make(map[[2]string]int)
+	for _, network := range networks {
+		left, right := a.links[network], b.links[network]
+		if left.address == right.address {
+			return nil, fmt.Errorf("duplicate fabric address %s", left.address)
+		}
+		ports := [2]string{left.port, right.port}
+		index, ok := groupIndices[ports]
+		if !ok {
+			index = len(groups)
+			groupIndices[ports] = index
+			groups = append(groups, fullBenchGroup{source: left.port, destination: right.port})
+		}
+		group := &groups[index]
+		matched := false
+		for _, other := range group.lanes {
+			sameLeft, sameRight := other.source.device == left.device, other.destination.device == right.device
+			if sameLeft != sameRight {
+				return nil, fmt.Errorf("ambiguous mapping between fabric interfaces on %s -> %s", left.port, right.port)
+			}
+			matched = matched || sameLeft
+		}
+		if !matched {
+			group.lanes = append(group.lanes, fullBenchLane{source: left, destination: right})
+		}
+	}
+	return groups, nil
+}
+
+func (node *fullBenchNode) route(r runner, source, destination fullBenchLink) error {
+	if node.alias == "" {
+		return requireDirectRoute(r, destination.address, source.address, source.device)
+	}
+	_, err := node.run(r, 30, nil, node.helper, "_bench-endpoint", "route", destination.address.String(), source.address.String(), source.device)
+	return err
+}
+
+func (node *fullBenchNode) stage(r runner, self string, binary []byte) error {
+	node.helper = self
+	dir, err := node.run(r, 30, nil, "mktemp", "-d", "/tmp/spark-bench.XXXXXXXX")
+	if err != nil {
+		return err
+	}
+	dir = strings.TrimSpace(dir)
+	if !benchScratchPattern.MatchString(dir) {
+		return fmt.Errorf("invalid benchmark temporary directory %q", dir)
+	}
+	node.scratch = dir
+	if node.alias == "" {
+		return nil
+	}
+	helper := filepath.Join(dir, "dgx")
+	if _, err := node.run(r, 60, binary, "dd", "of="+helper, "conv=excl,fsync", "status=none"); err != nil {
+		return err
+	}
+	digest, err := node.run(r, 30, nil, "sha256sum", "--", helper)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(digest) != sha256Hex(binary)+"  "+helper {
+		return fmt.Errorf("benchmark helper checksum mismatch")
+	}
+	if _, err := node.run(r, 30, nil, "chmod", "700", "--", helper); err != nil {
+		return err
+	}
+	node.helper = helper
+	return nil
+}
+
+func (node *fullBenchNode) buildProbe(r runner) error {
+	source := filepath.Join(node.scratch, "probe.cu")
+	program := filepath.Join(node.scratch, "probe")
+	if _, err := node.run(r, 30, []byte(bench.CUDAProbe), "dd", "of="+source, "conv=excl,fsync", "status=none"); err != nil {
+		return err
+	}
+	path, _ := node.run(r, 30, nil, node.helper, "_bench-endpoint", "nvcc-path")
+	cuda := NCCLCUDAHome(strings.TrimSpace(path), func(path string) bool {
+		_, err := node.run(r, 30, nil, "test", "-x", path)
+		return err == nil
+	})
+	if cuda == "" {
+		return fmt.Errorf("CUDA toolkit (nvcc) missing")
+	}
+	_, err := node.run(r, 95, nil, "env", "CUDA_CACHE_DISABLE=1", "TMPDIR="+node.scratch,
+		filepath.Join(cuda, "bin", "nvcc"), "-O2", "-arch=native", "-o", program, source, "-lrdmacm", "-libverbs")
+	return err
+}
+
+func (node *fullBenchNode) cleanup() error {
+	if node.scratch == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, command := range [][]string{
+		{"rm", "-f", "--", filepath.Join(node.scratch, "dgx"), filepath.Join(node.scratch, "probe"), filepath.Join(node.scratch, "probe.cu")},
+		{"rmdir", "--", node.scratch},
+	} {
+		argv := fullBenchInvocation(node, command)
+		out, err := exec.CommandContext(ctx, argv[0], argv[1:]...).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("cleanup on %s for %s: %w: %s", node.name, node.scratch, err, strings.TrimSpace(string(out)))
+		}
+	}
+	return nil
+}
+
+func benchFull(r runner, opts benchArgs, stderr io.Writer, w *printer) int {
+	nodes := []*fullBenchNode{{name: "local"}}
+	if len(opts.Peers) == 0 {
+		host, err := os.Hostname()
+		if err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		layout := fabricLayout()
+		key, _ := SharedKeyPaths(os.Getenv("HOME"))
+		for _, p := range peerNames(hostsFile(), host, fabric.DirectFabric(layout)) {
+			alias := clusterControlHost(p, layout)
+			if !benchPeerPattern.MatchString(alias) {
+				return requireFail(stderr, fmt.Sprintf("invalid SSH peer '%s'", alias))
+			}
+			nodes = append(nodes, &fullBenchNode{alias: alias, name: alias, key: key})
+		}
+	} else {
+		for _, alias := range opts.Peers {
+			nodes = append(nodes, &fullBenchNode{alias: alias, name: alias})
+		}
+	}
+	if len(nodes) == 1 {
+		return requireFail(stderr, "no paired peers; use 'bench --full <ssh-peer> ...'.")
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	binary, err := os.ReadFile(self)
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	return fullBenchRun(r, nodes, self, binary, stderr, w)
+}
+
+func fullBenchRun(r runner, nodes []*fullBenchNode, self string, binary []byte, stderr io.Writer, w *printer) (status int) {
+	var table []string
+	record := func(pair, test, paths, result string) {
+		row := fmt.Sprintf("%-32s %-14s %-40s %s", pair, test, paths, result)
+		w.Printf("%s\n", row)
+		table = append(table, row)
+	}
+	defer func() {
+		for _, node := range nodes {
+			if err := node.cleanup(); err != nil {
+				_, _ = fmt.Fprintln(stderr, err)
+				status = 1
+			}
+		}
+		w.Printf("\nBenchmark summary (Gbit/s)\n%-32s %-14s %-40s Result\n", "Direction", "Test", "Source fabric IPs")
+		for _, row := range table {
+			w.Printf("%s\n", row)
+		}
+	}()
+	available := make([]*fullBenchNode, 0, len(nodes))
+	seen := make(map[string]bool)
+	for _, node := range nodes {
+		if err := node.identify(r); err != nil {
+			record(node.name, "INVENTORY", "-", "FAILED "+err.Error())
+			status = 1
+			continue
+		}
+		if seen[node.name] {
+			return requireFail(stderr, fmt.Sprintf("duplicate Spark hostname %s; supply each node once", node.name))
+		}
+		seen[node.name] = true
+		if err := node.stage(r, self, binary); err != nil {
+			record(node.name, "SETUP", "-", "FAILED "+err.Error())
+			status = 1
+			continue
+		}
+		if err := node.inventory(r); err != nil {
+			record(node.name, "INVENTORY", "-", "FAILED "+err.Error())
+			status = 1
+			continue
+		}
+		available = append(available, node)
+		node.rdmaErr = node.buildProbe(r)
+		if node.rdmaErr != nil {
+			record(node.name, "RDMA setup", "-", "FAILED "+node.rdmaErr.Error())
+			status = 1
+		}
+	}
+	trial := func(src, dst *fullBenchNode, rails []fullBenchLane, test string, duration int) {
+		direction := src.name + " -> " + dst.name
+		addresses := make([]string, 0, len(rails))
+		for _, rail := range rails {
+			addresses = append(addresses, rail.source.address.String())
+		}
+		ips := strings.Join(addresses, ",")
+		rdma := test == "RDMA write"
+		if rdma && (src.rdmaErr != nil || dst.rdmaErr != nil) {
+			record(direction, test, ips, "unavailable (RDMA setup failed)")
+			return
+		}
+		results, combined, err := runFullBenchTrial(src, dst, rails, rdma, duration)
+		if err != nil {
+			record(direction, test, ips, "FAILED "+err.Error())
+			status = 1
+			return
+		}
+		rates := make([]string, 0, len(results))
+		for _, result := range results {
+			rates = append(rates, fmt.Sprintf("%.2f", result.RateGbit))
+		}
+		detail := strings.Join(rates, ", ")
+		if test != "TCP baseline" {
+			detail = fmt.Sprintf("%.2f (rails %s)", combined, detail)
+		}
+		if rdma {
+			detail += " GPU verified"
+		}
+		record(direction, test, ips, detail)
+	}
+	connected := make(map[*fullBenchNode]bool)
+	for i, a := range available {
+		for _, b := range available[i+1:] {
+			pair := a.name + " -> " + b.name
+			groups, err := fullBenchGroups(a, b)
+			if err != nil {
+				record(pair, "DISCOVERY", "-", "FAILED "+err.Error())
+				status = 1
+				continue
+			}
+			if len(groups) == 0 {
+				record(pair, "TOPOLOGY", "-", "no shared active RoCE subnet")
+			}
+			for _, group := range groups {
+				w.Printf("\n%s (%s -> %s)\n", pair, group.source, group.destination)
+				var lanes, reverse []fullBenchLane
+				for _, lane := range group.lanes {
+					if err := a.route(r, lane.source, lane.destination); err != nil {
+						record(pair, "ROUTE", lane.source.address.String(), "FAILED "+err.Error())
+						status = 1
+						continue
+					}
+					if err := b.route(r, lane.destination, lane.source); err != nil {
+						record(pair, "ROUTE", lane.destination.address.String(), "FAILED "+err.Error())
+						status = 1
+						continue
+					}
+					lanes = append(lanes, lane)
+					reverse = append(reverse, fullBenchLane{lane.destination, lane.source})
+				}
+				if len(lanes) == 0 {
+					continue
+				}
+				connected[a], connected[b] = true, true
+				for _, lane := range lanes {
+					trial(a, b, []fullBenchLane{lane}, "TCP baseline", 10)
+				}
+				if len(lanes) != len(group.lanes) {
+					record(pair, group.source+"/"+group.destination, "-", "incomplete port; combined tests skipped")
+					continue
+				}
+				trial(a, b, lanes, "TCP combined", 20)
+				trial(a, b, lanes, "RDMA write", 12)
+				trial(b, a, reverse, "TCP combined", 20)
+				trial(b, a, reverse, "RDMA write", 12)
+			}
+		}
+	}
+	for _, node := range available {
+		if !connected[node] {
+			record(node.name, "TOPOLOGY", "-", "no testable fabric peer")
+			status = 1
+		}
+	}
+	return status
+}
+
+type fullBenchProcess struct {
+	command *exec.Cmd
+	input   io.WriteCloser
+	output  *bufio.Reader
+	stderr  bytes.Buffer
+	waited  bool
+}
+
+func startFullBenchProcess(ctx context.Context, node *fullBenchNode, role string, argv []string) (*fullBenchProcess, error) {
+	child := append([]string{node.helper, "_bench-endpoint", role}, argv...)
+	full := fullBenchInvocation(node, child)
+	cmd := exec.CommandContext(ctx, full[0], full[1:]...)
+	cmd.WaitDelay = 2 * time.Second
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, err
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = in.Close()
+		return nil, err
+	}
+	proc := &fullBenchProcess{command: cmd, input: in, output: bufio.NewReader(out)}
+	cmd.Stderr = &proc.stderr
+	if err := cmd.Start(); err != nil {
+		_ = in.Close()
+		_ = out.Close()
+		return nil, err
+	}
+	return proc, nil
+}
+
+func (p *fullBenchProcess) ready(prefix string) error {
+	for {
+		line, err := p.output.ReadSlice('\n')
+		if err != nil {
+			return fmt.Errorf("endpoint exited before %s: %w", prefix, err)
+		}
+		if strings.HasPrefix(strings.TrimSpace(string(line)), prefix) {
+			return nil
+		}
+	}
+}
+
+func runFullBenchTrial(a, b *fullBenchNode, lanes []fullBenchLane, rdma bool, duration int) ([]bench.Lane, float64, error) {
+	ctx, cancel := context.WithTimeout(commandContext(), 65*time.Second)
+	var processes, clients, servers []*fullBenchProcess
+	defer func() {
+		for _, p := range processes {
+			_ = p.input.Close()
+		}
+		cancel()
+		for _, p := range processes {
+			if !p.waited {
+				_ = p.command.Wait()
+			}
+		}
+	}()
+	for _, lane := range lanes {
+		n, err := rand.Int(rand.Reader, big.NewInt(40001))
+		if err != nil {
+			return nil, 0, err
+		}
+		port := strconv.FormatInt(20000+n.Int64(), 10)
+		source, destination := lane.source.address.String(), lane.destination.address.String()
+		server := []string{"stdbuf", "-oL", "iperf3", "-s", "-1", "-B", destination, "-p", port, "-i", "0"}
+		client := []string{"iperf3", "-c", destination, "-B", source, "-p", port, "-P", "8", "-t", strconv.Itoa(duration), "-i", "0", "-J"}
+		role, ready := "tcp-client", "Server listening on "+port
+		if rdma {
+			n, err := rand.Int(rand.Reader, big.NewInt(1<<31-1))
+			if err != nil {
+				return nil, 0, err
+			}
+			seed := strconv.FormatInt(1+n.Int64(), 10)
+			server = []string{filepath.Join(b.scratch, "probe"), "recv", destination, source, port, seed}
+			client = []string{filepath.Join(a.scratch, "probe"), "send", source, destination, port, seed}
+			role, ready = "rdma-client", "LISTEN "+destination
+		}
+		p, err := startFullBenchProcess(ctx, b, "server", server)
+		if err != nil {
+			return nil, 0, err
+		}
+		processes, servers = append(processes, p), append(servers, p)
+		if err := p.ready(ready); err != nil {
+			return nil, 0, err
+		}
+		p, err = startFullBenchProcess(ctx, a, role, client)
+		if err != nil {
+			return nil, 0, err
+		}
+		processes, clients = append(processes, p), append(clients, p)
+	}
+	for _, client := range clients {
+		if err := client.ready("READY"); err != nil {
+			return nil, 0, err
+		}
+	}
+	for _, client := range clients {
+		if _, err := io.WriteString(client.input, "G"); err != nil {
+			return nil, 0, err
+		}
+	}
+	ordered := append(clients, servers...)
+	outputs := make([][]byte, len(ordered))
+	errs := make([]error, len(ordered))
+	var wg sync.WaitGroup
+	for i, proc := range ordered {
+		wg.Go(func() {
+			const maxCapture = 16 << 20
+			data, err := io.ReadAll(io.LimitReader(proc.output, maxCapture+1))
+			if len(data) > maxCapture {
+				err = fmt.Errorf("benchmark output exceeds %d bytes", maxCapture)
+			}
+			if err != nil {
+				cancel()
+			}
+			waitErr := proc.command.Wait()
+			proc.waited = true
+			if err != nil || waitErr != nil {
+				errs[i] = fmt.Errorf("endpoint failed: %v %v: %s", err, waitErr, trimmedErr(proc.stderr.String()))
+				return
+			}
+			outputs[i] = data
+		})
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, 0, err
+		}
+	}
+	measured := make([]bench.Lane, 0, len(lanes))
+	for i, lane := range lanes {
+		result, err := parseFullBenchLane(lane, rdma, duration, outputs[i], outputs[i+len(lanes)])
+		if err != nil {
+			return nil, 0, err
+		}
+		measured = append(measured, result)
+	}
+	combined, err := bench.CombinedRate(measured, duration)
+	return measured, combined, err
+}
+
+func parseFullBenchLane(lane fullBenchLane, rdma bool, duration int, client, server []byte) (bench.Lane, error) {
+	var measured bench.Lane
+	fields := strings.Fields(strings.TrimSpace(string(client)))
+	if rdma {
+		check := fmt.Sprintf("CHECK %s %s words=8388608 mismatches=0", lane.destination.address, lane.destination.hca)
+		if !slices.Contains(strings.Split(string(server), "\n"), check) {
+			return measured, fmt.Errorf("receiving GPU did not verify its final buffer")
+		}
+		if len(fields) != 6 || fields[0] != "RESULT" || fields[1] != lane.source.address.String() || fields[2] != lane.source.hca {
+			return measured, fmt.Errorf("unexpected RDMA endpoint")
+		}
+		var err error
+		measured.Bytes, err = strconv.ParseInt(fields[3], 10, 64)
+		if err != nil {
+			return measured, fmt.Errorf("invalid RDMA byte count: %w", err)
+		}
+		fields = fields[4:]
+	} else {
+		output := strings.TrimSpace(string(client))
+		end := strings.LastIndexByte(output, '\n')
+		if end < 0 {
+			return measured, fmt.Errorf("missing client timestamps")
+		}
+		fields = strings.Fields(output[end+1:])
+		if len(fields) != 3 || fields[0] != "TIMES" {
+			return measured, fmt.Errorf("missing client timestamps")
+		}
+		score, err := bench.ParseFull([]byte(output[:end]), duration, lane.source.address.String(), lane.destination.address.String())
+		if err != nil {
+			return measured, err
+		}
+		measured.Bytes, measured.RateGbit = score.Bytes, score.ScoreGbit
+		fields = fields[1:]
+	}
+	var err error
+	measured.Start, err = strconv.ParseFloat(fields[0], 64)
+	if err != nil {
+		return measured, err
+	}
+	measured.Stop, err = strconv.ParseFloat(fields[1], 64)
+	if err != nil {
+		return measured, err
+	}
+	if rdma {
+		measured.RateGbit = float64(measured.Bytes) * 8 / (measured.Stop - measured.Start) / 1e9
+	}
+	return measured, bench.ValidateLane(measured, duration)
 }
 
 // benchExplicitPeers measures an explicit peer list via inventory discovery.
 func benchExplicitPeers(r runner, peers []string, w *printer, stderr io.Writer) int {
-	inventory, _, code, err := r.localRun("ip", []string{"-j", "-4", "addr", "show"}, nil, nil)
-	if err != nil || code != 0 {
+	inventory, err := networkInventoryJSON(r)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	var failed []string
 	for _, p := range peers {
-		paths := benchPathsPlan(r, p, inventory)
+		paths := benchPathsPlan(r, p, string(inventory))
 		if len(paths) == 0 {
 			failed = append(failed, p)
 			continue
 		}
 		for _, path := range paths {
 			w.Printf("%s, subnet via %s (%s -> %s)\n", p, path.Iface, path.Source, path.Destination)
-			route, _, rcode, rerr := r.localRun("ip", []string{"-o", "-4", "route", "get", path.Destination, "from", path.Source}, nil, nil)
-			if rerr != nil || rcode != 0 || !strings.Contains(" "+route+" ", " dev "+path.Iface+" ") || strings.Contains(route, " via ") || strings.HasPrefix(strings.TrimSpace(route), "local") {
+			source, sourceErr := netip.ParseAddr(path.Source)
+			destination, destErr := netip.ParseAddr(path.Destination)
+			if sourceErr != nil || destErr != nil || requireDirectRoute(r, destination, source, path.Iface) != nil {
 				_, _ = fmt.Fprintf(stderr, "No direct route from %s to %s on %s\n", path.Source, path.Destination, path.Iface)
 				failed = append(failed, p+"/"+path.Destination)
 				continue
@@ -375,17 +958,11 @@ func benchPathsFromInventory(local, remote string) []benchPath {
 		Address string
 	}
 	parse := func(data string) map[string]ipNetwork {
-		var entries []struct {
-			Ifname   string `json:"ifname"`
-			AddrInfo []struct {
-				Local     string `json:"local"`
-				Prefixlen int    `json:"prefixlen"`
-			} `json:"addr_info"`
-		}
+		var entries []ipv4InventoryDevice
 		_ = json.Unmarshal([]byte(data), &entries)
 		out := map[string]ipNetwork{}
 		for _, e := range entries {
-			for _, a := range e.AddrInfo {
+			for _, a := range e.Addresses {
 				ip := net.ParseIP(a.Local)
 				if ip == nil {
 					continue
@@ -395,13 +972,13 @@ func benchPathsFromInventory(local, remote string) []benchPath {
 					continue
 				}
 				var key string
-				if a.Prefixlen >= 0 && a.Prefixlen <= 32 {
-					key = net.IP(ip4.Mask(net.CIDRMask(a.Prefixlen, 32))).String() + "/" + fmt.Sprint(a.Prefixlen)
+				if a.PrefixLen >= 0 && a.PrefixLen <= 32 {
+					key = net.IP(ip4.Mask(net.CIDRMask(a.PrefixLen, 32))).String() + "/" + fmt.Sprint(a.PrefixLen)
 				} else {
 					key = fmt.Sprintf("%d.%d.%d", ip4[0], ip4[1], ip4[2])
 				}
 				existing := out[key]
-				existing.Ifaces = append(existing.Ifaces, e.Ifname)
+				existing.Ifaces = append(existing.Ifaces, e.Name)
 				existing.Address = a.Local
 				out[key] = existing
 			}
@@ -445,21 +1022,13 @@ func benchPeerReport(r runner, peer, index string, w *printer, stderr io.Writer)
 	}
 	source := ""
 	if fabric.DirectFabric(fabricLayout()) {
-		route, _, code, err := r.localRun("ip", []string{"-o", "-4", "route", "get", dst}, nil, nil)
-		if err != nil || code != 0 {
+		address, parseErr := netip.ParseAddr(dst)
+		route, link, err := routeOutput(r, address, netip.Addr{})
+		if parseErr != nil || err != nil || route.ViaGateway || !route.PreferredSource.Is4() || !roceUpFor(link) {
 			_, _ = fmt.Fprintf(stderr, "%s/cx%s has no direct route on an active RoCE interface\n", peer, index)
 			return fmt.Errorf("no direct route %s/cx%s", peer, index)
 		}
-		link := routeDev(route)
-		source = routeSrc(route)
-		if link == "" || !ipv4Pattern.MatchString(source) || strings.Contains(route, " via ") {
-			_, _ = fmt.Fprintf(stderr, "%s/cx%s has no direct route on an active RoCE interface\n", peer, index)
-			return fmt.Errorf("no direct route %s/cx%s", peer, index)
-		}
-		if !roceUpFor(r, link) {
-			_, _ = fmt.Fprintf(stderr, "%s/cx%s has no direct route on an active RoCE interface\n", peer, index)
-			return fmt.Errorf("no direct route %s/cx%s", peer, index)
-		}
+		source = route.PreferredSource.String()
 	}
 	link := "cx" + index
 	w.Printf("%s, subnet via %s (%s)\n", peer, link, dst)
@@ -599,14 +1168,18 @@ type transferSpec struct {
 }
 
 // benchSSHArgs builds the BENCH_TRANSPORT ssh argv head for one hop.
-func benchSSHArgs(user, host, remote string) []string {
-	args := []string{
+func benchTransportArgs() []string {
+	return []string{
 		"-T", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes",
 		"-o", "UpdateHostKeys=no", "-o", "ClearAllForwardings=yes",
 		"-o", "ForwardAgent=no", "-o", "ConnectTimeout=8",
 		"-o", "ServerAliveInterval=5", "-o", "ServerAliveCountMax=3",
 		"-o", "ControlMaster=no", "-o", "ControlPath=none",
 	}
+}
+
+func benchSSHArgs(user, host, remote string) []string {
+	args := benchTransportArgs()
 	if priv, _ := SharedKeyPaths(os.Getenv("HOME")); priv != "" {
 		if _, err := os.Stat(priv); err == nil {
 			args = append(args, "-i", priv, "-o", "IdentitiesOnly=yes")
@@ -647,41 +1220,10 @@ func freePort() (int, error) {
 // ipv4Pattern validates a dotted quad.
 var ipv4Pattern = regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$`)
 
-// routeDev extracts the dev field from `ip -o route get` output.
-func routeDev(route string) string {
-	fields := strings.Fields(route)
-	for i, f := range fields {
-		if f == "dev" && i+1 < len(fields) {
-			return fields[i+1]
-		}
-	}
-	return ""
-}
-
-// routeSrc extracts the src field from `ip -o route get` output.
-func routeSrc(route string) string {
-	fields := strings.Fields(route)
-	for i, f := range fields {
-		if f == "src" && i+1 < len(fields) {
-			return fields[i+1]
-		}
-	}
-	return ""
-}
-
 // roceUpFor reports whether link is an Up RoCE interface.
-func roceUpFor(r runner, link string) bool {
-	out, _, code, err := r.localRun("ibdev2netdev", nil, nil, nil)
-	if err != nil || code != 0 {
-		return false
-	}
-	for _, line := range strings.Split(out, "\n") {
-		f := strings.Fields(line)
-		if len(f) >= 6 && f[4] == link && f[len(f)-1] == "(Up)" {
-			return true
-		}
-	}
-	return false
+func roceUpFor(link string) bool {
+	parsed, err := ifaceScan()
+	return err == nil && slices.Contains(parsed.Ifaces, link)
 }
 
 // trialReportPath is the per-trial report file used by non-full bench.
@@ -742,8 +1284,8 @@ func autotuneCmd(r runner, stdout, stderr io.Writer) int {
 	if len(peers) == 0 {
 		return requireFail(stderr, "no pair peers found in /etc/hosts; run 'pair' first.")
 	}
-	if !r.fileExists("/usr/local/sbin/spark-apply-mtu") {
-		return requireFail(stderr, "autotune needs the sudo helpers; run: bash dgx harden-sudo")
+	if !r.fileExists("/usr/local/sbin/dgx-apply-mtu") {
+		return requireFail(stderr, "autotune needs the sudo helpers; run: dgx harden-sudo")
 	}
 	lanFor := map[string]string{}
 	for _, p := range peers {
@@ -825,30 +1367,30 @@ func checkMtuHelperVersionWithLAN(r runner, peer, lan string, direct bool) error
 	}
 	var out string
 	if peer == "local" {
-		args := append([]string{"-n", "/usr/local/sbin/spark-apply-mtu"}, versionArgs...)
+		args := append([]string{"-n", "/usr/local/sbin/dgx-apply-mtu"}, versionArgs...)
 		o, _, c, err := r.localRun("sudo", args, nil, nil)
 		if err != nil || c != 0 {
-			return fmt.Errorf("refresh the local MTU helper: bash dgx harden-sudo")
+			return fmt.Errorf("refresh the local MTU helper: dgx harden-sudo")
 		}
 		out = strings.TrimSpace(o)
 	} else {
 		sshArgs := mtuSSHArgs(peer, lan)
-		remote := "sudo -n /usr/local/sbin/spark-apply-mtu " + strings.Join(versionArgs, " ")
+		remote := "sudo -n /usr/local/sbin/dgx-apply-mtu " + strings.Join(versionArgs, " ")
 		sshArgs = append(sshArgs, remote)
 		o, _, c, err := r.localRun("ssh", sshArgs, nil, nil)
 		if err != nil || c != 0 {
-			return fmt.Errorf("refresh the MTU helper on %s: bash dgx harden-sudo", peer)
+			return fmt.Errorf("refresh the MTU helper on %s: dgx harden-sudo", peer)
 		}
 		out = strings.TrimSpace(o)
 	}
 	if out != want {
 		if peer == "local" {
-			return fmt.Errorf("refresh the local MTU helper: bash dgx harden-sudo")
+			return fmt.Errorf("refresh the local MTU helper: dgx harden-sudo")
 		}
-		return fmt.Errorf("refresh the MTU helper on %s: bash dgx harden-sudo", peer)
+		return fmt.Errorf("refresh the MTU helper on %s: dgx harden-sudo", peer)
 	}
 	if direct && peer != "local" && !directMarkerOK(r, peer, lan) {
-		return fmt.Errorf("refresh the MTU helper on %s: bash dgx harden-sudo", peer)
+		return fmt.Errorf("refresh the MTU helper on %s: dgx harden-sudo", peer)
 	}
 	return nil
 }
@@ -905,13 +1447,13 @@ func guardMtuManagement(r runner, peer string, ifaces []string) error {
 	if address == "" {
 		address = lan
 	}
-	route, _, code, err := r.localRun("ip", []string{"-o", "route", "get", address}, nil, nil)
-	if err != nil || code != 0 {
-		return fmt.Errorf("no management route to %s", peer)
+	destination, err := netip.ParseAddr(address)
+	if err != nil {
+		return fmt.Errorf("no management route to %s: %w", peer, err)
 	}
-	dev := routeDev(route)
-	if dev == "" {
-		return fmt.Errorf("no management route to %s", peer)
+	_, dev, err := routeOutput(r, destination, netip.Addr{})
+	if err != nil {
+		return fmt.Errorf("no management route to %s: %w", peer, err)
 	}
 	for _, iface := range ifaces {
 		if dev == iface {
@@ -924,9 +1466,26 @@ func guardMtuManagement(r runner, peer string, ifaces []string) error {
 // checkDirectRoutes requires every direct fabric interface to carry a
 // route, so the sweep never measures a link without one.
 func checkDirectRoutes(r runner, ifaces []string) error {
+	links, err := r.networkLinks()
+	if err != nil {
+		return err
+	}
+	routes, err := r.networkRoutes(false)
+	if err != nil {
+		return err
+	}
+	devices := make(map[int32]bool)
+	for _, route := range routes {
+		if route.Table != netlink.TableMain {
+			continue
+		}
+		devices[route.Output] = true
+		for _, index := range route.Nexthops {
+			devices[index] = true
+		}
+	}
 	for _, iface := range ifaces {
-		out, _, code, err := r.localRun("ip", []string{"-o", "-4", "route", "show", "dev", iface}, nil, nil)
-		if err != nil || code != 0 || strings.TrimSpace(out) == "" {
+		if !slices.ContainsFunc(links, func(link netlink.Link) bool { return link.Name == iface && devices[link.Index] }) {
 			return fmt.Errorf("no route via fabric interface %s", iface)
 		}
 	}
@@ -940,9 +1499,9 @@ func checkBidirTimeout(r runner, peer string) error {
 		lan = benchPeerTarget(peer)
 	}
 	args := mtuSSHArgs(peer, lan)
-	args = append(args, "command -v timeout >/dev/null && iperf3 --help | grep -q -- --bidir")
-	_, _, code, err := r.localRun("ssh", args, nil, nil)
-	if err != nil || code != 0 {
+	args = append(args, "timeout 5 iperf3 --help")
+	out, _, code, err := r.localRun("ssh", args, nil, nil)
+	if err != nil || code != 0 || !strings.Contains(out, "--bidir") {
 		return fmt.Errorf("iperf3 with --bidir and timeout required on %s", peer)
 	}
 	return nil
@@ -1015,7 +1574,7 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 	// Prepare peers so MTU helper calls take the peer lock via _run-command.
 	if tr != nil {
 		for _, peer := range peers {
-			target := benchPeerTarget(peer)
+			target := mtuManagementHost(peer)
 			if _, ok := peerStaged[target]; !ok {
 				dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
 				if err != nil {
@@ -1027,17 +1586,16 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 		}
 	}
 	for _, node := range append(peers, "local") {
-		if err := mtuControlBegin(r, tr, node, token); err != nil {
-			_, _ = fmt.Fprintln(stderr, err.Error())
-			return 1
-		}
-		// Journal only after this node was contacted, so recovery never
-		// restores a node that was never begun.
+		// A lost reply can hide a successful begin.
 		if tr != nil {
-			if err := tr.Journal(mtuRestoreInverse(r, node, token)); err != nil {
+			if err := tr.Journal("restore_mtu", node, token); err != nil {
 				_, _ = fmt.Fprintln(stderr, err.Error())
 				return 1
 			}
+		}
+		if err := mtuControlBegin(r, tr, node, token); err != nil {
+			_, _ = fmt.Fprintln(stderr, err.Error())
+			return 1
 		}
 	}
 	restored := false
@@ -1157,7 +1715,7 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 	// Persist the sweep token for the post-accept commit; helpers stay
 	// armed until the run is accepted so recovery can still restore.
 	if tr != nil {
-		if err := persistSweepToken(tr, token, append(peers, "local")); err != nil {
+		if err := persistSweepToken(tr, token, []string{"local"}); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 			return 1
 		}
@@ -1172,7 +1730,7 @@ func persistSweepToken(tr *tx.Tx, token string, nodes []string) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(tr.RunDir, "mtu-sweep.json"), raw, 0o600)
+	return atomic.Publish(filepath.Join(tr.RunDir, "mtu-sweep.json"), raw, "")
 }
 
 // MtuSweepCommit commits the sweep helpers after acceptance. It is a
@@ -1183,14 +1741,18 @@ func MtuSweepCommit(tr *tx.Tx, stderr io.Writer) int {
 		return 0
 	}
 	raw, err := os.ReadFile(filepath.Join(tr.RunDir, "mtu-sweep.json"))
-	if err != nil {
+	if os.IsNotExist(err) {
 		return 0
+	}
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "dgx: mtu commit: read sweep record: %v\n", err)
+		return 1
 	}
 	var saved struct {
 		Token string   `json:"token"`
 		Nodes []string `json:"nodes"`
 	}
-	if err := json.Unmarshal(raw, &saved); err != nil || saved.Token == "" {
+	if err := json.Unmarshal(raw, &saved); err != nil || !sweepTokenPattern.MatchString(saved.Token) {
 		_, _ = fmt.Fprintf(stderr, "dgx: mtu commit: invalid sweep token\n")
 		return 1
 	}
@@ -1201,7 +1763,10 @@ func MtuSweepCommit(tr *tx.Tx, stderr io.Writer) int {
 			return 1
 		}
 	}
-	_ = os.Remove(filepath.Join(tr.RunDir, "mtu-sweep.json"))
+	if err := os.Remove(filepath.Join(tr.RunDir, "mtu-sweep.json")); err != nil && !os.IsNotExist(err) {
+		_, _ = fmt.Fprintf(stderr, "dgx: mtu commit: clear sweep record: %v\n", err)
+		return 1
+	}
 	return 0
 }
 
@@ -1277,16 +1842,10 @@ func measurePathScore(r runner, tr *tx.Tx, source, peer, dst, mode string, durat
 		if dgxPath == "" {
 			return 0, fmt.Errorf("bench: peer %s not prepared", source)
 		}
-		quoted := make([]string, len(clientArgs))
-		for i, a := range clientArgs {
-			quoted[i] = serveQuote(a)
-		}
-		script := "timeout " + strings.Join(quoted, " ")
 		var buf bytes.Buffer
-		code, runErr = func() (int, error) {
-			c, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, &buf, io.Discard, dgxPath, "_run-command", "provisional", "bash", "-c", script)
-			return c, err
-		}()
+		code, runErr = peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
+			nil, &buf, io.Discard, dgxPath, "_run-command", "provisional", "bench_iperf",
+			dst, strconv.Itoa(port), strconv.Itoa(duration), mode)
 		out = buf.String()
 	} else {
 		sshArgs := benchSSHArgs(peerUser(), source, "timeout "+strings.Join(clientArgs, " "))
@@ -1330,37 +1889,6 @@ func writeTrialJSON(logDir, dst, mode string, duration int, data []byte) error {
 	return os.WriteFile(path, data, 0o644)
 }
 
-// mtuRestoreInverse is the runnable journal inverse for one node.
-func mtuRestoreInverse(r runner, node, token string) string {
-	_ = r
-	if node == "local" {
-		return "sudo -n /usr/local/sbin/spark-apply-mtu restore " + token
-	}
-	lan := stateGet("mtu_lan_" + node)
-	if lan == "" {
-		lan = benchPeerTarget(node)
-	}
-	var b bytes.Buffer
-	b.WriteString("ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=8")
-	b.WriteString(" -o ServerAliveInterval=5 -o ServerAliveCountMax=3")
-	b.WriteString(" -o ControlMaster=no -o ControlPath=none")
-	if priv, _ := SharedKeyPaths(os.Getenv("HOME")); priv != "" {
-		if _, err := os.Stat(priv); err == nil {
-			b.WriteString(" -i " + priv + " -o IdentitiesOnly=yes")
-		}
-	}
-	if lan != "" {
-		b.WriteString(" -o HostKeyAlias=" + lan)
-	}
-	host := lan
-	if ip := hostsIP(hostsFile(), lan); ip != "" {
-		host = ip
-	}
-	b.WriteString(" " + peerUser() + "@" + host)
-	b.WriteString(" sudo -n /usr/local/sbin/spark-apply-mtu restore " + token)
-	return b.String()
-}
-
 // restoreSweepNodes restores the helper on every contacted node.
 func restoreSweepNodes(r runner, tr *tx.Tx, nodes []string, token string, stderr io.Writer) error {
 	for _, node := range nodes {
@@ -1377,15 +1905,12 @@ func mtuPeerRun(tr *tx.Tx, node, mode string, helperArgs ...string) (string, err
 	if tr == nil {
 		return "", fmt.Errorf("MTU peer %s: no transaction", node)
 	}
-	target := benchPeerTarget(node)
-	if lan := stateGet("mtu_lan_" + node); lan != "" {
-		target = lan
-	}
+	target := mtuManagementHost(node)
 	dgxPath := peerStaged[target]
 	if dgxPath == "" {
 		return "", fmt.Errorf("MTU peer %s: not prepared", node)
 	}
-	args := append([]string{"_run-command", mode, "sudo", "-n", "/usr/local/sbin/spark-apply-mtu"}, helperArgs...)
+	args := append([]string{"_run-command", mode, "mtu_helper"}, helperArgs...)
 	var out bytes.Buffer
 	code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, &out, io.Discard, dgxPath, args...)
 	if err != nil || code != 0 {
@@ -1394,10 +1919,17 @@ func mtuPeerRun(tr *tx.Tx, node, mode string, helperArgs ...string) (string, err
 	return out.String(), nil
 }
 
+func mtuManagementHost(node string) string {
+	if lan := stateGet("mtu_lan_" + node); lan != "" {
+		return lan
+	}
+	return benchPeerTarget(node)
+}
+
 // mtuControlBegin invokes the helper's snapshot begin step.
 func mtuControlBegin(r runner, tr *tx.Tx, node, token string) error {
 	if node == "local" {
-		_, stderr, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/spark-apply-mtu", "begin", token}, nil, nil)
+		_, stderr, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/dgx-apply-mtu", "begin", token}, nil, nil)
 		if err != nil || code != 0 {
 			if stderr != "" {
 				return fmt.Errorf("MTU snapshot failed on %s: %s", node, strings.TrimSpace(stderr))
@@ -1414,8 +1946,11 @@ func mtuControlBegin(r runner, tr *tx.Tx, node, token string) error {
 
 // mtuControlRestore restores the helper on one node.
 func mtuControlRestore(r runner, tr *tx.Tx, node, token string) error {
+	if !sweepTokenPattern.MatchString(token) {
+		return fmt.Errorf("invalid MTU restoration token")
+	}
 	if node == "local" {
-		_, _, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/spark-apply-mtu", "restore", token}, nil, nil)
+		_, _, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/dgx-apply-mtu", "restore", token}, nil, nil)
 		if err != nil || code != 0 {
 			return fmt.Errorf("MTU recovery failed on %s", node)
 		}
@@ -1428,7 +1963,7 @@ func mtuControlRestore(r runner, tr *tx.Tx, node, token string) error {
 			lan = benchPeerTarget(node)
 		}
 		args := mtuSSHArgs(node, lan)
-		args = append(args, "sudo -n /usr/local/sbin/spark-apply-mtu restore "+token)
+		args = append(args, shellJoinWords([]string{"sudo", "-n", sparkMTUHelperPath, "restore", token}))
 		_, _, code, err := r.localRun("ssh", args, nil, nil)
 		if err != nil || code != 0 {
 			return fmt.Errorf("MTU recovery failed on %s", node)
@@ -1444,7 +1979,7 @@ func mtuControlRestore(r runner, tr *tx.Tx, node, token string) error {
 // mtuControlCommit marks the helper snapshot committed on one node.
 func mtuControlCommit(r runner, tr *tx.Tx, node, token string) error {
 	if node == "local" {
-		_, _, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/spark-apply-mtu", "commit", token}, nil, nil)
+		_, _, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/dgx-apply-mtu", "commit", token}, nil, nil)
 		if err != nil || code != 0 {
 			return fmt.Errorf("MTU commit failed on %s", node)
 		}
@@ -1459,7 +1994,7 @@ func mtuControlCommit(r runner, tr *tx.Tx, node, token string) error {
 // mtuControlApply invokes the helper's apply (live + optional persist).
 func mtuControlApply(r runner, tr *tx.Tx, node, token string, mtu int, persist bool) error {
 	if node == "local" {
-		_, stderr, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/spark-apply-mtu", "apply", token, strconv.Itoa(mtu)}, nil, nil)
+		_, stderr, code, err := r.localRun("sudo", []string{"-n", "/usr/local/sbin/dgx-apply-mtu", "apply", token, strconv.Itoa(mtu)}, nil, nil)
 		if err != nil || code != 0 {
 			if stderr != "" {
 				return fmt.Errorf("failed to set MTU %d on %s: %s", mtu, node, strings.TrimSpace(stderr))
@@ -1517,24 +2052,13 @@ func hostTimestamp() string {
 }
 
 func randToken() (string, error) {
-	// 32-hex token mirrors MTU_TOKEN=$(cat /proc/sys/kernel/random/uuid) length.
-	// The helper accepts the uuid form; here we generate a short hex token
-	// for journal readability. Hash both forms share the 36-char uuid charset.
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", 0, 0, 0, 0, 0)[:0] + fmt.Sprintf("%032x", 0)[:0] + newUUID(), nil
-}
-
-func newUUID() string {
-	b := make([]byte, 16)
-	// crypto/rand without importing crypto/rand in this file's set; use a
-	// dependency-light source: read from /dev/urandom.
-	f, err := os.Open("/dev/urandom")
-	if err != nil {
-		// Fallback deterministic; tokens only need uniqueness within a run.
-		return "00000000-0000-4000-8000-000000000000"
+	var value [16]byte
+	if _, err := rand.Read(value[:]); err != nil {
+		return "", fmt.Errorf("generate MTU token: %w", err)
 	}
-	_, _ = io.ReadFull(f, b)
-	_ = f.Close()
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+	value[6] = (value[6] & 0x0f) | 0x40
+	value[8] = (value[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%x-%x-%x-%x-%x", value[:4], value[4:6], value[6:8], value[8:10], value[10:]), nil
 }
 
 // benchScoresText joins verdicts as the state ledger records them.

@@ -22,8 +22,8 @@ import (
 // exits 0 on success, and anything else rolls back into the recovery log
 // and exits 1.
 //
-// SIGHUP (dropped SSH) rolls back into the log file and exits 1, keeping
-// the log writable after stdin/stdout are gone.
+// The dispatcher cancels input on SIGHUP. A dropped SSH channel rolls back
+// into the recovery log, which remains writable after the pipe closes.
 //
 // Args: args are the arguments after _client-serve (token, engine,
 // model/flags); stdin carries the coordinator's decision line.
@@ -33,34 +33,6 @@ func ClientServe(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	// A dropped Mac channel must not SIGPIPE-kill the process (141);
 	// writes fail with EPIPE instead and rollback goes to the log file.
 	signal.Ignore(syscall.SIGPIPE)
-	done := make(chan struct{})
-	defer close(done)
-	sigCh := make(chan os.Signal, 1)
-	signal.Notify(sigCh, syscall.SIGHUP)
-	defer signal.Stop(sigCh)
-	go func() {
-		select {
-		case <-sigCh:
-			signal.Stop(sigCh)
-			if held := tx.HeldTx(); held != nil {
-				if held.LogFile != "" {
-					f, err := os.OpenFile(held.LogFile, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-					if err == nil {
-						_ = held.Rollback(held.LogFile, f)
-						_ = f.Close()
-					} else {
-						_ = held.Rollback(held.LogFile, stderr)
-					}
-				} else {
-					_ = held.Rollback(held.LogFile, stderr)
-				}
-				held.Release()
-			}
-			os.Exit(129)
-		case <-done:
-			return
-		}
-	}()
 	if len(args) == 0 {
 		return requireFail(stderr, "invalid client transaction")
 	}

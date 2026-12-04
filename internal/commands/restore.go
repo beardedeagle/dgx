@@ -7,13 +7,8 @@ import (
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
-// RestoreSnapshot implements the internal `_restore-snapshot` command: the
-// rollback inverse target that re-applies one snapshot without arming a
-// transaction. Rollback replays journal entries through fresh shells, and
-// the inverse is a self-exec of the binary (no shell helper), so the
-// restore has no implicit transaction or lock semantics. It never arms,
-// which is why dispatch also lists it among the tail opt-outs.
-//
+// RestoreSnapshot implements _restore-snapshot for privileged rollback.
+// The parent holds the transaction lock while applying the saved snapshot.
 // Args: args are [runDir, name] (both required); stderr receives errors.
 //
 // Returns: 0 on success; 1 otherwise.

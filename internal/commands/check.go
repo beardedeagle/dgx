@@ -5,7 +5,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"syscall"
 
 	"github.com/beardedeagle/dgx/internal/doctor"
@@ -130,17 +129,13 @@ func Check(peersArg []string, stdout, stderr io.Writer) int {
 	return rc
 }
 
-// countUpInterfaces counts the ibdev2netdev Up lines the original implementation's
-// grep -c 'Up)' tallies (probe failure counts as zero).
+// countUpInterfaces reports the number of active RoCE interfaces.
 func countUpInterfaces() int {
-	out, _ := runLocal("ibdev2netdev")
-	n := 0
-	for _, line := range strings.Split(out, "\n") {
-		if strings.Contains(line, "Up)") {
-			n++
-		}
+	parsed, err := ifaceScan()
+	if err != nil {
+		return 0
 	}
-	return n
+	return len(parsed.Ifaces)
 }
 
 // cudaHome mirrors nccl_cuda_home: nvcc on PATH (or /usr/local/cuda) with

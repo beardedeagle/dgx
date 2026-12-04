@@ -8,6 +8,7 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -15,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 
+	"github.com/beardedeagle/dgx/internal/fabric"
+	"github.com/beardedeagle/dgx/internal/netlink"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
@@ -55,11 +58,51 @@ type fakeRunner struct {
 	writeErr error
 
 	statCalls int
+
+	linksFound []netlink.Link
+	addresses  []netlink.Addr
+	routes     map[bool][]netlink.Route
+	routeErr   error
+	rdmaPorts  []fabric.IfaceLink
+	gids       map[string]map[string]bool
 }
 
 // IsFake marks test fakes so production code with test-only fallbacks
 // never references the test type directly.
 func (f *fakeRunner) IsFake() bool { return true }
+
+func (f *fakeRunner) serviceState(unit string) (string, string, error) {
+	enabled, _, _, err := f.localRun("systemctl", []string{"is-enabled", unit}, nil, nil)
+	if err != nil {
+		return "", "", err
+	}
+	active, _, _, err := f.localRun("systemctl", []string{"is-active", unit}, nil, nil)
+	return strings.TrimSpace(enabled), strings.TrimSpace(active), err
+}
+
+func (f *fakeRunner) unitFileExists(unit string) (bool, error) {
+	_, _, code, err := f.localRun("systemctl", []string{"cat", unit}, nil, nil)
+	return code == 0, err
+}
+
+func (f *fakeRunner) serviceActive(unit string) (bool, error) {
+	_, _, code, err := f.localRun("systemctl", []string{"is-active", "--quiet", unit}, nil, nil)
+	return code == 0, err
+}
+
+func (f *fakeRunner) networkLinks() ([]netlink.Link, error) { return f.linksFound, nil }
+
+func (f *fakeRunner) networkAddresses(bool) ([]netlink.Addr, error) { return f.addresses, nil }
+
+func (f *fakeRunner) networkRoutes(ipv6 bool) ([]netlink.Route, error) {
+	return f.routes[ipv6], f.routeErr
+}
+
+func (f *fakeRunner) roceV4GIDs(_, iface string) (map[string]bool, error) {
+	return f.gids[iface], nil
+}
+
+func (f *fakeRunner) rocePorts() ([]fabric.IfaceLink, error) { return f.rdmaPorts, nil }
 
 func (f *fakeRunner) isRoot() bool { return f.isRootVal }
 
@@ -185,6 +228,30 @@ func TestRealRunnerLocalRun(t *testing.T) {
 	}
 	if _, _, _, err := r.localRun("", nil, nil, nil); err == nil {
 		t.Error("empty command accepted, want error")
+	}
+}
+
+func TestRealRunnerTraceOmitsProcessData(t *testing.T) {
+	var trace bytes.Buffer
+	defer SetCommandContext(context.Background(), &trace)()
+	const (
+		argument    = "private-argument"
+		environment = "private-environment"
+		input       = "private-stdin"
+		diagnostic  = "private-child-stderr"
+	)
+	out, stderr, code, err := (realRunner{}).localRun("/bin/sh", []string{
+		"-c", `printf '%s|%s|' "$1" "$DGX_SECRET"; /bin/cat; printf '%s' "$2" >&2; exit 7`, "fixture", argument, diagnostic,
+	}, map[string]string{"DGX_SECRET": environment}, []byte(input))
+	if err != nil || code != 7 || out != argument+"|"+environment+"|"+input || stderr != diagnostic {
+		t.Fatal("diagnostic mode changed process input, output, or status")
+	}
+	if _, _, _, err := (realRunner{}).localRun(filepath.Join(t.TempDir(), "private-executable"), nil, nil, nil); err == nil {
+		t.Fatal("missing executable succeeded")
+	}
+	want := "+ exec external command\n+ exec external command: exit 7\n+ exec external command\n+ exec external command: exit -1\n"
+	if trace.String() != want {
+		t.Error("process trace did not contain only the expected executable labels and exit codes")
 	}
 }
 
@@ -359,7 +426,7 @@ func TestSnapshotAbsent(t *testing.T) {
 		t.Errorf("mode = %o, want 644", mode)
 	}
 	journal := journalText(t, tr)
-	if !strings.Contains(journal, "_restore-snapshot") || !strings.Contains(journal, "/etc/sysctl.d/90-spark-pair.conf") {
+	if !strings.Contains(journal, "restore_snapshot") || !strings.Contains(journal, tx.SnapshotName("/etc/sysctl.d/90-spark-pair.conf")) {
 		t.Errorf("journal = %q, want _restore-snapshot inverse", journal)
 	}
 }
@@ -414,7 +481,7 @@ func TestSnapshotSkipsSecondCapture(t *testing.T) {
 	if _, err := snapshotAndJournal(f, tr, path, true); err != nil {
 		t.Fatalf("second: %v", err)
 	}
-	if n := strings.Count(journalText(t, tr), "_restore-snapshot"); n != 1 {
+	if n := strings.Count(journalText(t, tr), "restore_snapshot"); n != 1 {
 		t.Errorf("journal inverses = %d, want 1", n)
 	}
 }
@@ -444,7 +511,7 @@ func TestSnapshotDirectory(t *testing.T) {
 		t.Errorf("mode = %o, want 700", mode)
 	}
 	journal := journalText(t, tr)
-	if !strings.Contains(journal, "_restore-snapshot") || !strings.Contains(journal, "/home/user/.ssh") {
+	if !strings.Contains(journal, "restore_snapshot") || !strings.Contains(journal, tx.SnapshotName(path)) {
 		t.Errorf("journal = %q, want _restore-snapshot inverse", journal)
 	}
 }
@@ -539,4 +606,13 @@ type textWriter struct{ s string }
 func (w *textWriter) Write(p []byte) (int, error) {
 	w.s += string(p)
 	return len(p), nil
+}
+
+func assertServiceArgv(t *testing.T, f *fakeRunner, invocation int, args ...string) {
+	t.Helper()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertArgv(t, f, "sudo", invocation, append([]string{executable, "_service-control"}, args...)...)
 }

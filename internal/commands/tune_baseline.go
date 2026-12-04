@@ -150,7 +150,7 @@ func fileBaselineCapture(r runner, tr *tx.Tx, logDir, name, path string) error {
 		return fmt.Errorf("commands: baseline %s: mktemp: %w", baseline, err)
 	}
 	defer func() { _ = os.RemoveAll(staged) }()
-	if err := tr.Journal(fmt.Sprintf("sudo rm -rf -- '%s' '%s'", staged, baseline)); err != nil {
+	if err := tr.Journal("remove_baseline", filepath.Base(staged), filepath.Base(baseline)); err != nil {
 		return fmt.Errorf("commands: baseline %s: journal: %w", baseline, err)
 	}
 	if err := copySnapshotDir(snapDir, staged); err != nil {
@@ -214,20 +214,11 @@ func capturePolicyState(r runner, tr *tx.Tx, policy string) ([]byte, error) {
 }
 
 func queryUnitVerdicts(r runner, unit string) (string, string, error) {
-	enabledOut, _, _, err := r.localRun("systemctl", []string{"is-enabled", unit}, nil, nil)
+	enabled, active, err := r.serviceState(unit)
 	if err != nil {
-		return "", "", fmt.Errorf("commands: policy state %s: is-enabled: %w", unit, err)
+		return "", "", fmt.Errorf("commands: policy state %s: %w", unit, err)
 	}
-	enabled := strings.TrimSpace(enabledOut)
-	if enabled == "" {
-		return "", "", fmt.Errorf("commands: policy state %s: no output", unit)
-	}
-	activeOut, _, _, err := r.localRun("systemctl", []string{"is-active", unit}, nil, nil)
-	if err != nil {
-		return "", "", fmt.Errorf("commands: policy state %s: is-active: %w", unit, err)
-	}
-	active := strings.TrimSpace(activeOut)
-	if active == "" {
+	if enabled == "" || active == "" {
 		return "", "", fmt.Errorf("commands: policy state %s: no output", unit)
 	}
 	return enabled, active, nil
@@ -294,7 +285,7 @@ func capturePolicyBaseline(r runner, tr *tx.Tx, logDir, policy string) error {
 		return fmt.Errorf("commands: baseline %s: mktemp: %w", baseline, err)
 	}
 	defer func() { _ = os.RemoveAll(staged) }()
-	if err := tr.Journal(fmt.Sprintf("sudo rm -rf -- '%s' '%s'", staged, baseline)); err != nil {
+	if err := tr.Journal("remove_baseline", filepath.Base(staged), filepath.Base(baseline)); err != nil {
 		return fmt.Errorf("commands: baseline %s: journal: %w", baseline, err)
 	}
 	for i, p := range paths {
@@ -399,11 +390,14 @@ func restoreSnapshotDir(r runner, snapDir, target string) error {
 }
 
 // restoreFileBaseline restores one single-file baseline (fstab/docker).
-// A missing baseline is a no-op (legacy .spark-bak handling covers it).
 func restoreFileBaseline(r runner, logDir, name, target string) error {
 	dir := tune.FileBaselineDir(logDir, name)
-	if _, err := os.Lstat(dir); err != nil {
-		return nil
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("invalid baseline %s", dir)
 	}
 	return restoreSnapshotDir(r, dir, target)
 }

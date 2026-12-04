@@ -8,85 +8,59 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/beardedeagle/dgx/internal/fabric"
+	"github.com/beardedeagle/dgx/internal/netlink"
 	"github.com/beardedeagle/dgx/internal/state"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
-func routeRunner(routes string, fail bool) *fakeRunner {
-	f := &fakeRunner{}
-	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-		if name == "ip" {
-			if fail {
-				return "", "boom", 1, nil
-			}
-			return routes, "", 0, nil
-		}
-		return "", "", 0, nil
-	}
-	return f
-}
-
-const clearRoutes = `[{"dst":"default","dev":"eth0"},{"dst":"172.20.0.0/16","dev":"eth0"}]`
-
-const conflictRoutes = `[{"dst":"192.168.100.0/24","dev":"eth0"}]`
-
-func TestRouteConflictClear(t *testing.T) {
-	conflict, err := routeConflict(routeRunner(clearRoutes, false), "192.168.100.0/24", []string{"enP1p2s0"})
-	if err != nil || conflict {
-		t.Errorf("conflict = %v, err = %v, want clear", conflict, err)
-	}
-}
-
-func TestRouteConflictBlocking(t *testing.T) {
-	conflict, err := routeConflict(routeRunner(conflictRoutes, false), "192.168.100.0/24", []string{"enP1p2s0"})
-	if err != nil || !conflict {
-		t.Errorf("conflict = %v, err = %v, want blocking", conflict, err)
-	}
-}
-
-func TestRouteConflictQSFPOnly(t *testing.T) {
-	routes := `[{"dst":"192.168.100.0/24","dev":"enP1p2s0"}]`
-	conflict, err := routeConflict(routeRunner(routes, false), "192.168.100.0/24", []string{"enP1p2s0"})
-	if err != nil || conflict {
-		t.Errorf("conflict = %v, err = %v, want clear (QSFP-owned route)", conflict, err)
-	}
-}
-
-func TestRouteConflictInspectFailure(t *testing.T) {
-	if _, err := routeConflict(routeRunner("", true), "192.168.100.0/24", []string{"enP1p2s0"}); err == nil {
-		t.Error("want inspection error")
-	}
-}
-
 func TestCheckSubnetConflicts(t *testing.T) {
-	f := routeRunner(conflictRoutes, false)
-	if err := checkSubnetConflicts(f, "192.168", []string{"enP1p2s0"}); err == nil ||
-		!strings.Contains(err.Error(), "overlaps an existing non-QSFP or blocking route") {
-		t.Errorf("err = %v, want overlap die", err)
+	subnet := netip.MustParsePrefix("192.168.100.0/24")
+	for _, tc := range []struct {
+		name     string
+		route    netlink.Route
+		conflict bool
+	}{
+		{"default", netlink.Route{Destination: netip.MustParsePrefix("0.0.0.0/0"), Output: 1, Type: netlink.RouteUnicast}, false},
+		{"management overlap", netlink.Route{Destination: subnet, Output: 1, Type: netlink.RouteUnicast}, true},
+		{"owned local route", netlink.Route{Destination: subnet, Output: 2, Type: netlink.RouteLocal}, false},
+		{"fabric multipath", netlink.Route{Destination: subnet, Nexthops: []int32{2, 3}, Type: netlink.RouteUnicast}, false},
+		{"mixed multipath", netlink.Route{Destination: subnet, Nexthops: []int32{2, 1}, Type: netlink.RouteUnicast}, true},
+		{"unknown nexthop", netlink.Route{Destination: subnet, Nexthops: []int32{2, 99}, Type: netlink.RouteUnicast}, true},
+		{"blocking route", netlink.Route{Destination: subnet, Type: 6}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{
+				linksFound: []netlink.Link{{Index: 1, Name: "eth0"}, {Index: 2, Name: "rail0"}, {Index: 3, Name: "rail1"}},
+				routes:     map[bool][]netlink.Route{false: {tc.route}},
+			}
+			err := checkSubnetConflicts(f, "192.168", []string{"rail0", "rail1"})
+			if tc.conflict {
+				if err == nil || !strings.Contains(err.Error(), "overlaps an existing non-QSFP or blocking route") {
+					t.Fatalf("expected route conflict, got %v", err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	f := &fakeRunner{routeErr: fmt.Errorf("route dump interrupted")}
+	if err := checkSubnetConflicts(f, "192.168", []string{"rail0"}); err == nil || !strings.Contains(err.Error(), "refusing subnet selection") {
+		t.Fatalf("expected refusal after failed inspection, got %v", err)
 	}
 }
 
 func TestPickRfc1918Base(t *testing.T) {
-	f := &fakeRunner{}
-	calls := 0
-	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-		if name != "ip" {
-			return "", "", 0, nil
-		}
-		// First probe (10.200.x) is blocked; later bases are clear.
-		calls++
-		if calls == 1 {
-			return `[{"dst":"10.200.100.0/24","dev":"eth0"}]`, "", 0, nil
-		}
-		return clearRoutes, "", 0, nil
+	f := &fakeRunner{
+		routes: map[bool][]netlink.Route{false: {{Destination: netip.MustParsePrefix("10.200.100.0/24"), Output: 1, Type: netlink.RouteUnicast}}},
 	}
-	base, err := pickRfc1918Base(f, []string{"enP1p2s0"})
+	base, err := pickRfc1918Base(f, []string{"rail0"})
 	if err != nil || base != "10.201" {
 		t.Errorf("base = %q, err = %v, want 10.201", base, err)
 	}
@@ -136,14 +110,14 @@ func TestWriteNetplanOrdering(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { tr.Release() })
-	f := routeRunner(clearRoutes, false)
+	f := &fakeRunner{}
 	var out, serr bytes.Buffer
 	if err := writeNetplan(f, tr, "192.168", 2, []string{"enP1p2s0"}, "9000", &out); err != nil {
 		t.Fatalf("writeNetplan: %v", err)
 	}
 	// Journal-before-write: the netplan-apply inverse is journaled.
 	journal := journalText(t, tr)
-	if !strings.Contains(journal, "sudo netplan apply") {
+	if !strings.Contains(journal, "apply_netplan") {
 		t.Errorf("journal = %q, want sudo netplan apply journaled", journal)
 	}
 	// Published through the elevated path with mode 600.
@@ -187,7 +161,7 @@ func TestBuildFabricTrust(t *testing.T) {
 }
 
 func TestVerifyPeersHappy(t *testing.T) {
-	f := routeRunner(clearRoutes, false)
+	f := &fakeRunner{}
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
 		switch name {
 		case "ping":
@@ -227,7 +201,7 @@ func TestVerifyPeersPingFailure(t *testing.T) {
 }
 
 func TestVerifyPeersIdentityMismatch(t *testing.T) {
-	f := routeRunner(clearRoutes, false)
+	f := &fakeRunner{}
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
 		if name == "ping" {
 			return "", "", 0, nil
@@ -291,6 +265,97 @@ func TestPairSelfExtraArgs(t *testing.T) {
 	}
 }
 
+func TestPairPreflightRetiresStagedPeers(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USER", "spark-test")
+	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("SPARK_BASE", "")
+	tr, err := tx.Arm(tx.LogDirFor(home), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(tr.Release)
+
+	remoteHomes := map[string]string{
+		"worker-a": filepath.Join(t.TempDir(), "remote home"),
+		"worker-b": filepath.Join(t.TempDir(), "remote home"),
+	}
+	for _, home := range remoteHomes {
+		if err := os.Mkdir(home, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stages := make(map[string]string)
+	previousStaged, previousSSH := peerStaged, sshRun
+	peerStaged = map[string]string{}
+	t.Cleanup(func() {
+		peerStaged, sshRun = previousStaged, previousSSH
+	})
+	sshRun = func(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+		command := args[len(args)-1]
+		target := strings.TrimPrefix(args[len(args)-2], "spark-test@")
+		switch {
+		case command == "hostname":
+			_, err := fmt.Fprintln(stdout, target+"-fixture")
+			return 0, err
+		case command == "printenv SSH_CONNECTION":
+			_, err := fmt.Fprintln(stdout, "192.0.2.1 58344 192.0.2.2 22")
+			return 0, err
+		case strings.HasPrefix(command, "find /etc/ssh "):
+			_, err := fmt.Fprint(stdout, "/etc/ssh/ssh_host_ed25519_key.pub\x00")
+			return 0, err
+		case strings.HasPrefix(command, "cat -- /etc/ssh/"):
+			_, err := fmt.Fprintln(stdout, "fixture host key")
+			return 0, err
+		case strings.Contains(command, "_check-pair-network"):
+			matches, err := filepath.Glob(filepath.Join(remoteHomes[target], ".spark-pair-logs", "peer.*"))
+			if err != nil || len(matches) != 1 {
+				t.Fatalf("%s remote stages = %v, %v", target, matches, err)
+			}
+			stages[target] = matches[0]
+			if target == "worker-b" {
+				return 1, nil
+			}
+			return 0, nil
+		case strings.HasPrefix(command, "env LC_ALL=C "):
+			return runPeerFixture(t, remoteHomes[target], peerFixtureArgs(t, command), stdin, stdout, stderr)
+		default:
+			t.Errorf("unexpected peer command: %s", command)
+			return 1, nil
+		}
+	}
+	f := &fakeRunner{runFn: func(name string, _ []string, _ map[string]string, _ []byte) (string, string, int, error) {
+		if name == "ibdev2netdev" {
+			return "mlx5_0 port 1 ==> rail0 (Up)\n", "", 0, nil
+		}
+		return "", "", 0, nil
+	}}
+	var stderr bytes.Buffer
+	flags := PairFlags{Positional: []string{"worker-a", "worker-b"}}
+	if code := pairOrchestrate(f, flags, tr, fabric.ParsedIfaces{Ifaces: []string{"eno1"}, Devs: []string{"mlx5_0"}}, io.Discard, &stderr); code != 1 {
+		t.Fatalf("pair exit = %d, stderr = %q", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "cannot use switched pairing on worker-b") ||
+		strings.Contains(stderr.String(), "Could not remove all preflight") {
+		t.Fatalf("stderr = %q", stderr.String())
+	}
+	if len(stages) != 2 {
+		t.Fatalf("created stages = %v, want one on each peer", stages)
+	}
+	sshRun = func(_ []string, _ io.Reader, _, _ io.Writer) (int, error) {
+		return 1, fmt.Errorf("peer disconnected after preflight")
+	}
+	for target, dir := range stages {
+		if _, err := os.Stat(dir); !os.IsNotExist(err) {
+			t.Errorf("%s stage remains after preflight: %v", target, err)
+		}
+		if err := cleanupRecordedPeerStage(tr.RunDir, target, filepath.Join(dir, "dgx"), io.Discard); err != nil {
+			t.Errorf("retry cleanup on %s: %v", target, err)
+		}
+	}
+}
+
 func TestSelfOrchestrateHappy(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -301,13 +366,10 @@ func TestSelfOrchestrateHappy(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { tr.Release() })
-	f := routeRunner(clearRoutes, false)
+	f := &fakeRunner{}
 	f.look = map[string]bool{"show_gids": true}
 	f.reads = map[string][]byte{"/etc/hosts": []byte("127.0.0.1 localhost\n")}
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
-		if name == "ip" {
-			return clearRoutes, "", 0, nil
-		}
 		if name == "show_gids" {
 			return "mlx5_0 0 5 v2 0\n", "", 0, nil
 		}
@@ -337,5 +399,36 @@ func TestSelfOrchestrateHappy(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "This box is now node 2.") {
 		t.Errorf("stdout = %q, want completion line", out.String())
+	}
+}
+func TestExistingInventoryFeedsFreshRegistration(t *testing.T) {
+	const local = "192.0.2.1"
+	const localAddress = `[{"ifname":"eth0","addr_info":[{"local":"192.0.2.1","prefixlen":24,"scope":"global"}]},{"ifname":"rail0","addr_info":[{"local":"10.10.0.1","prefixlen":24,"scope":"global"}]}]`
+	withScan(t, fabric.ParsedIfaces{Links: []fabric.IfaceLink{{Dev: "mlx5_0", Iface: "rail0"}}}, nil)
+	f := &fakeRunner{
+		linksFound: []netlink.Link{{Index: 1, Name: "eth0"}, {Index: 2, Name: "rail0"}},
+		addresses:  []netlink.Addr{{Index: 1, IPv4: local, PrefixLen: 24}, {Index: 2, IPv4: "10.10.0.1", PrefixLen: 24}},
+	}
+	data, err := captureExistingInventory(f, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "inventory-1"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	peer := local + " 42000 192.0.2.2 22\nmlx5_0=rail0\n" +
+		strings.NewReplacer(local, "192.0.2.2", "10.10.0.1", "10.10.0.2").Replace(localAddress)
+	if err := os.WriteFile(filepath.Join(dir, "inventory-2"), []byte(peer), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	control, err := fabric.PlanExistingFabric(dir, "head=1 worker=2")
+	if err != nil || control != "eth0" {
+		t.Fatalf("control interface = %q, %v", control, err)
+	}
+	hosts, err := os.ReadFile(filepath.Join(dir, "existing-hosts-1"))
+	const want = "# spark-pair-begin\n192.0.2.1 head-mgmt\n192.0.2.2 worker-mgmt\n10.10.0.2 worker-cx0\n# spark-pair-end\n"
+	if err != nil || string(hosts) != want {
+		t.Fatalf("planned head hosts = %q, %v", hosts, err)
 	}
 }

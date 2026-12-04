@@ -24,12 +24,6 @@
 //     home path (the oracle's unquoted heredoc expands $HOME at write time;
 //     systemd EnvironmentFile does not expand $HOME again, so the rendered
 //     path must already be absolute).
-//   - The ollama service snapshot queries run through the runner seam
-//     (systemctl is-enabled/is-active) rather than the D-Bus captureService
-//     helper, so tests drive them with fakeRunner; the journal inverse is
-//     still tune.ServiceInverse, with the unit spelled "ollama.service" so
-//     its allowlist accepts it (the oracle queries bare "ollama"; systemctl
-//     resolves both names identically).
 //   - The drop-in directory snapshot uses snapshotDirAware (the tune-oom
 //     helper): exec.go's snapshotAndJournal rejects non-file kinds, and the
 //     oracle snapshots the directory (metadata only).
@@ -42,7 +36,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/beardedeagle/dgx/internal/tune"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
@@ -156,49 +149,13 @@ func ollamaDropInContent(host, home string) []byte {
 	return []byte(b.String())
 }
 
-// ollamaDetected reports whether ollama is installed: the binary on PATH, or
-// an ollama.service unit present (the oracle's `command -v ollama || systemctl
-// cat ollama.service` short-circuit).
+// ollamaDetected checks the binary first, then the systemd unit file.
 func ollamaDetected(r runner) bool {
 	if r.lookPath("ollama") {
 		return true
 	}
-	_, _, code, err := r.localRun("systemctl", []string{"cat", "ollama.service"}, nil, nil)
-	return err == nil && code == 0
-}
-
-// captureOllamaService records the ollama unit's is-enabled/is-active verdicts
-// via the runner seam and journals the restore_service inverse before the
-// drop-in write (the oracle's snapshot_service, journaled via
-// tune.ServiceInverse as journal_cmd would).
-//
-// Returns an error naming the failure (start failure, empty output, invalid
-// verdict, or journal failure); nothing is journaled when capture fails.
-func captureOllamaService(r runner, tr *tx.Tx) error {
-	enabledOut, _, _, err := r.localRun("systemctl", []string{"is-enabled", "ollama.service"}, nil, nil)
-	if err != nil {
-		return fmt.Errorf("commands: capture service ollama.service: %w", err)
-	}
-	enabled := strings.TrimSpace(enabledOut)
-	if enabled == "" {
-		return fmt.Errorf("commands: capture service ollama.service: no output")
-	}
-	activeOut, _, _, err := r.localRun("systemctl", []string{"is-active", "ollama.service"}, nil, nil)
-	if err != nil {
-		return fmt.Errorf("commands: capture service ollama.service: %w", err)
-	}
-	active := strings.TrimSpace(activeOut)
-	if active == "" {
-		return fmt.Errorf("commands: capture service ollama.service: no output")
-	}
-	inverse, err := tune.ServiceInverse("ollama.service", enabled, active)
-	if err != nil {
-		return fmt.Errorf("commands: capture service ollama.service: %w", err)
-	}
-	if err := tr.Journal(inverse); err != nil {
-		return fmt.Errorf("commands: capture service ollama.service: journal: %w", err)
-	}
-	return nil
+	found, err := r.unitFileExists("ollama.service")
+	return err == nil && found
 }
 
 // TuneInference implements tune-inference: install the ollama systemd drop-in
@@ -242,7 +199,7 @@ func tuneInference(r runner, args []string, stdout, stderr io.Writer) int {
 	w := &printer{w: stdout}
 	if ollamaDetected(r) {
 		w.Printf("ollama detected; installing systemd drop-in\n")
-		if err := captureOllamaService(r, tr); err != nil {
+		if _, _, err := captureServiceWith(r, tr, "ollama.service"); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
 			return 1
 		}
@@ -268,13 +225,8 @@ func tuneInference(r runner, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 		for _, step := range [][]string{{"daemon-reload"}, {"restart", "ollama"}} {
-			if _, serr, code, err := r.localRun("sudo", append([]string{"systemctl"}, step...), nil, nil); err != nil {
-				_, _ = fmt.Fprintln(stderr, err.Error())
-				return 1
-			} else if code != 0 {
-				if serr != "" {
-					_, _ = fmt.Fprint(stderr, serr)
-				}
+			if err := systemdChange(r, step...); err != nil {
+				_, _ = fmt.Fprintln(stderr, err)
 				return 1
 			}
 		}

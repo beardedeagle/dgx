@@ -7,6 +7,7 @@ package equiv
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/beardedeagle/dgx/internal/cli"
 	"github.com/beardedeagle/dgx/internal/commands"
@@ -168,48 +170,127 @@ func TestEquivAcceptedRecovery(t *testing.T) {
 	}
 }
 
-// TestOracleStatePublishDiff runs the oracle and the Go binary on the same
-// fixture and reports any ledger/exit-code diff. It runs only when
-// DGX_ORACLE names the oracle script (Linux CI); otherwise it skips.
+// TestOracleStatePublishDiff runs the same ledger cases against both entry
+// points in separate temporary homes.
 func TestOracleStatePublishDiff(t *testing.T) {
+	commands := compileOraclePair(t)
+	const payload = "key=value=with=equals\n"
+	const old = "old=1\n"
+	const interruptedRun = "1234567890abcdef1234567890abcdef"
+	tests := []struct {
+		name, initial, digest, runID, ledger, decision string
+		exit                                           int
+	}{
+		{name: "fresh", digest: digestOf([]byte(payload)), ledger: payload, decision: "accepted done"},
+		{name: "replace", initial: old, digest: digestOf([]byte(payload)), ledger: payload, decision: "accepted done"},
+		{name: "checksum mismatch", initial: old, digest: digestOf([]byte("different\n")), ledger: old, exit: 1, decision: "abort"},
+		{name: "pending publish and repeated recovery", initial: old, digest: digestOf([]byte(payload)), runID: interruptedRun, ledger: old, decision: "abort"},
+	}
+	for _, tc := range tests {
+		for _, entry := range commands {
+			t.Run(tc.name+"/"+entry.name, func(t *testing.T) {
+				home := t.TempDir()
+				logDir := tx.LogDirFor(home)
+				ledger := filepath.Join(home, ".spark-pair-state")
+				if tc.initial != "" {
+					if err := os.WriteFile(ledger, []byte(tc.initial), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				entry.run(t, home, tc.runID, payload, tc.exit, "_state-publish", tc.digest)
+				if tc.runID != "" {
+					got, err := os.ReadFile(ledger)
+					if err != nil || string(got) != payload {
+						t.Fatalf("provisional ledger = %q, %v", got, err)
+					}
+					assertFileContents(t, filepath.Join(logDir, "active"), tc.runID+"\n")
+					assertFileContents(t, filepath.Join(logDir, "decision-"+tc.runID), tc.runID+" pending\n")
+					if info, err := os.Stat(filepath.Join(logDir, "run-"+tc.runID, "journal")); err != nil || info.Size() == 0 {
+						t.Fatalf("missing provisional journal: %v", err)
+					}
+					entry.run(t, home, "", "", 0, "_rollback-local", tc.runID)
+					entry.run(t, home, "", "", 0, "_rollback-local", tc.runID)
+				}
+				assertFileContents(t, ledger, tc.ledger)
+				if _, err := os.Lstat(filepath.Join(logDir, "active")); !os.IsNotExist(err) {
+					t.Fatalf("active pointer still present: %v", err)
+				}
+				decisions, err := filepath.Glob(filepath.Join(logDir, "decision-*"))
+				if err != nil || len(decisions) != 1 {
+					t.Fatalf("decision records = %v, %v", decisions, err)
+				}
+				runID := strings.TrimPrefix(filepath.Base(decisions[0]), "decision-")
+				assertFileContents(t, decisions[0], runID+" "+tc.decision+"\n")
+				if tc.decision == "accepted done" {
+					if _, err := os.Lstat(filepath.Join(logDir, "run-"+runID)); !os.IsNotExist(err) {
+						t.Fatalf("accepted recovery directory still present: %v", err)
+					}
+				} else {
+					if _, err := os.Stat(filepath.Join(logDir, "run-"+runID, "rolled-back")); err != nil {
+						t.Fatalf("rolled-back marker: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+type fixtureCLI struct {
+	name, executable string
+	args             []string
+}
+
+func compileOraclePair(t *testing.T) []fixtureCLI {
+	t.Helper()
+	requireLinux(t)
 	oracle := os.Getenv("DGX_ORACLE")
 	if oracle == "" {
 		t.Skip("DGX_ORACLE unset: Go-side offline expectations only")
 	}
 	if _, err := os.Stat(oracle); err != nil {
-		t.Skip("oracle absent")
+		t.Fatal(err)
 	}
-	payload := "key=value\n"
-	_ = digestOf([]byte(payload))
-	run := func(script string, args []string, stdin string) (string, int) {
-		home, err := os.MkdirTemp("", "equiv-oracle-*")
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer func() { _ = os.RemoveAll(home) }()
-		cmd := exec.Command(script, args...)
-		cmd.Env = append(os.Environ(), "HOME="+home)
-		cmd.Stdin = strings.NewReader(stdin)
-		var out bytes.Buffer
-		cmd.Stdout = &out
-		cmd.Stderr = &out
-		err = cmd.Run()
-		code := 0
-		if err != nil {
-			if exitErr, ok := err.(*exec.ExitError); ok {
-				code = exitErr.ExitCode()
-			} else {
-				t.Fatalf("%s: %v", script, err)
-			}
-		}
-		ledger, _ := os.ReadFile(filepath.Join(home, ".spark-pair-state"))
-		return string(ledger), code
+	binary := filepath.Join(t.TempDir(), "dgx")
+	build := exec.Command("go", "build", "-o", binary, "./cmd/dgx")
+	build.Dir = "../.."
+	if output, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build CLI: %v\n%s", err, output)
 	}
-	ledger, _ := run("bash", []string{"-c", "true"}, payload)
-	_ = ledger
-	// The oracle fixture needs the TEST_HOME guard rewriting from
-	// tests/test_regressions.py, which this offline harness does not
-	// replicate; report the paths so the Linux CI can run the full
-	// Python harness for the byte diff.
-	t.Logf("oracle comparison needs the Linux TEST_HOME harness; Go-side ledger verified inline")
+	return []fixtureCLI{
+		{name: "oracle", executable: "bash", args: []string{oracle}},
+		{name: "go", executable: binary},
+	}
+}
+
+func (entry fixtureCLI) run(t *testing.T, home, runID, input string, want int, args ...string) string {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	cmd := entry.command(ctx, home, runID, args...)
+	cmd.Stdin = strings.NewReader(input)
+	output, err := cmd.CombinedOutput()
+	if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != want {
+		t.Fatalf("%v: want exit %d, got %v\n%s", args, want, err, output)
+	}
+	return string(output)
+}
+
+func (entry fixtureCLI) command(ctx context.Context, home, runID string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, entry.executable, append(append([]string{}, entry.args...), args...)...)
+	cmd.WaitDelay = time.Second
+	cmd.Env = []string{
+		"HOME=" + home,
+		"PATH=" + filepath.Join(home, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"USER=dgx-fixture",
+		"SPARK_RUN_ID=" + runID,
+	}
+	return cmd
+}
+
+func assertFileContents(t *testing.T, path, want string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
+	if err != nil || string(got) != want {
+		t.Fatalf("%s = %q, %v; want %q", path, got, err, want)
+	}
 }

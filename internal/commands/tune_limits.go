@@ -115,12 +115,12 @@ func tuneSwap(r runner, stdout, stderr io.Writer) int {
 		}
 		values = append(values, tune.LiveValue{Key: lk.Key, Value: value})
 	}
-	liveInverse, err := tune.LiveSysctlInverse(values)
+	liveArgs, err := tune.LiveSysctlArgs(values)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	if err := tr.Journal(liveInverse); err != nil {
+	if err := tr.Journal("restore_sysctls", liveArgs...); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}

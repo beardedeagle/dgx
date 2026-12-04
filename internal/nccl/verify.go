@@ -50,6 +50,9 @@ type VerifyInput struct {
 	// When empty the loader-binding check is skipped, so a full check
 	// requires the caller to supply the probe.
 	LDOutput string
+	// ProbeLoader checks the resolved executable with the selected library
+	// directory. A supplied probe must return a binding to that library.
+	ProbeLoader func(binary, libDir string) (string, error)
 	// ManifestBytes is the raw content of <build-root>/.spark-manifest.
 	// Required for managed builds, ignored for legacy.
 	ManifestBytes []byte
@@ -180,6 +183,9 @@ func checkLoader(loaderOutput, lib, binary string) error {
 	return nil
 }
 
+// BuildOwnerPrefix identifies the ownership record for a DGX NCCL build.
+const BuildOwnerPrefix = "spark-pair-nccl-v1 "
+
 // validateOwner mirrors the managed-build ownership guard: the build
 // root is owned by the caller, not world-accessible, and carries the
 // exact marker the seal/ reserve step wrote.
@@ -209,16 +215,15 @@ func validateOwner(root, buildID string) error {
 	if err != nil {
 		return fmt.Errorf("nccl: verify: Unrecognized NCCL build directory: %s", root)
 	}
-	if mInfo.Mode()&os.ModeSymlink != 0 {
+	if !mInfo.Mode().IsRegular() {
 		return fmt.Errorf("nccl: verify: Unrecognized NCCL build directory: %s", root)
 	}
 	content, err := os.ReadFile(marker)
 	if err != nil {
 		return fmt.Errorf("nccl: verify: Unrecognized NCCL build directory: %s", root)
 	}
-	// New builds stamp "dgx-nccl-v1"; oracle-written builds carry
-	// "spark-pair-nccl-v1" and must still verify.
-	if c := string(content); c != "dgx-nccl-v1 "+buildID+"\n" && c != "spark-pair-nccl-v1 "+buildID+"\n" {
+	// Accept the port's earlier ownership marker during upgrades.
+	if string(content) != BuildOwnerPrefix+buildID+"\n" {
 		return fmt.Errorf("nccl: verify: Unrecognized NCCL build directory: %s", root)
 	}
 	return nil
@@ -245,6 +250,20 @@ func VerifyBuild(in VerifyInput) (VerifyResult, error) {
 	}
 	if in.NCCLTestsSource == "" {
 		return VerifyResult{}, fmt.Errorf("nccl: verify: missing NCCL tests source for build %q", in.BuildID)
+	}
+	var manifest Manifest
+	if in.BuildID != "legacy" {
+		if len(in.ManifestBytes) == 0 {
+			return VerifyResult{}, fmt.Errorf("nccl: verify: Missing NCCL build manifest for %s", in.BuildID)
+		}
+		var err error
+		manifest, err = ParseManifest(in.ManifestBytes)
+		if err != nil {
+			return VerifyResult{}, err
+		}
+		if manifest.ID != in.BuildID {
+			return VerifyResult{}, fmt.Errorf("nccl: verify: NCCL manifest mismatch for %s", in.BuildID)
+		}
 	}
 
 	// Resolve the runtime artifacts: lib must live directly in
@@ -314,12 +333,6 @@ func VerifyBuild(in VerifyInput) (VerifyResult, error) {
 		return VerifyResult{}, fmt.Errorf("nccl: verify: NCCL artifact resolves outside the selected build or is unusable: %s", binary)
 	}
 
-	if in.LDOutput != "" {
-		if err := checkLoader(in.LDOutput, lib, binary); err != nil {
-			return VerifyResult{}, err
-		}
-	}
-
 	fingerprint, err := Fingerprint(lib, binary)
 	if err != nil {
 		return VerifyResult{}, err
@@ -330,18 +343,22 @@ func VerifyBuild(in VerifyInput) (VerifyResult, error) {
 	}
 
 	if in.BuildID != "legacy" {
-		if len(in.ManifestBytes) == 0 {
-			return VerifyResult{}, fmt.Errorf("nccl: verify: Missing NCCL build manifest for %s", in.BuildID)
+		if manifest.Digest != fingerprint {
+			return VerifyResult{}, fmt.Errorf("nccl: verify: NCCL manifest mismatch for %s", in.BuildID)
 		}
-		manifest, err := ParseManifest(in.ManifestBytes)
+		if err := validateOwner(filepath.Dir(in.NCCLSource), in.BuildID); err != nil {
+			return VerifyResult{}, err
+		}
+	}
+	loader := in.LDOutput
+	if in.ProbeLoader != nil {
+		loader, err = in.ProbeLoader(binary, libdirResolved)
 		if err != nil {
 			return VerifyResult{}, err
 		}
-		if manifest.Version != 1 || manifest.ID != in.BuildID || manifest.Digest != fingerprint {
-			return VerifyResult{}, fmt.Errorf("nccl: verify: NCCL manifest mismatch for %s", in.BuildID)
-		}
-		root := filepath.Dir(in.NCCLSource)
-		if err := validateOwner(root, in.BuildID); err != nil {
+	}
+	if loader != "" || in.ProbeLoader != nil {
+		if err := checkLoader(loader, lib, binary); err != nil {
 			return VerifyResult{}, err
 		}
 	}

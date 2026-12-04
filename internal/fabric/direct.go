@@ -3,11 +3,14 @@ package fabric
 import (
 	"bytes"
 	"fmt"
+	"io"
 	"net"
 	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+
+	"go.yaml.in/yaml/v3"
 )
 
 // Direct-netplan and direct-fabric planning helpers. Every function is pure
@@ -71,183 +74,85 @@ type DirectPrior struct {
 	Ethenets        map[string]PriorEth
 }
 
-// unquote removes one layer of matching quotes from a YAML scalar.
-func unquote(s string) string {
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			return s[1 : len(s)-1]
-		}
-	}
-	return s
-}
-
-// ParseDirectPrior parses the minimal YAML subset the guard accepted for the
-// prior netplan: a top-level network mapping with version, renderer and
-// ethernets. It extracts the renderer and the per-interface NetworkManager
-// UUIDs and flags the outside-fabric and per-interface violations the guard
-// reported as ValueError, so the renderer can fail closed on the same
-// inputs. Anything the parser cannot classify as inside that subset is
-// flagged as Malformed rather than silently defaulted.
-//
-// Args: data is the prior file bytes, or nil when no file exists.
-//
-// Returns: the structured preimage, or an error naming the first construct
-// outside the direct-fabric subset.
+// ParseDirectPrior reads a single Netplan document and reports the
+// renderer, NetworkManager UUIDs, and settings the direct renderer cannot
+// preserve. A nil input represents an absent file.
 func ParseDirectPrior(data []byte) (DirectPrior, error) {
+	prior := DirectPrior{Present: data != nil, Ethenets: map[string]PriorEth{}}
 	if data == nil {
-		return DirectPrior{Present: false, Ethenets: map[string]PriorEth{}}, nil
+		return prior, nil
 	}
-	prior := DirectPrior{Present: true, Ethenets: map[string]PriorEth{}}
-	lines := strings.Split(string(data), "\n")
-	var cur string
-	var lastKey string
-	hasVersion := false
-	for _, raw := range lines {
-		trimmedRight := strings.TrimRight(raw, " \t\r")
-		if trimmedRight == "" {
-			continue
-		}
-		trimLeft := strings.TrimLeft(trimmedRight, " ")
-		if strings.HasPrefix(trimLeft, "#") {
-			continue
-		}
-		indent := len(trimmedRight) - len(trimLeft)
-		content := strings.TrimRight(trimLeft, " \t")
-		switch indent {
-		case 0:
-			if !strings.HasPrefix(content, "network:") {
-				prior.Malformed = true
-				return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
-			}
-			rest := strings.TrimSpace(content[len("network:"):])
-			if rest != "" && rest != "{}" {
-				prior.Malformed = true
-				return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
-			}
-			lastKey = ""
-		case 2:
-			if strings.HasPrefix(content, "version:") {
-				val := strings.TrimSpace(content[len("version:"):])
-				hasVersion = true
-				if val != "2" {
-					prior.Malformed = true
-					return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
-				}
-				lastKey = "version"
-			} else if strings.HasPrefix(content, "renderer:") {
-				val := strings.TrimSpace(content[len("renderer:"):])
-				if val == "" {
-					prior.RendererPresent = true
-					prior.Renderer = ""
-				} else {
-					prior.RendererPresent = true
-					prior.Renderer = unquote(val)
-				}
-				lastKey = "renderer"
-			} else if strings.HasPrefix(content, "ethernets:") {
-				rest := strings.TrimSpace(content[len("ethernets:"):])
-				if rest != "" && rest != "{}" {
-					prior.Malformed = true
-					return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
-				}
-				lastKey = "ethernets"
-			} else {
-				prior.Malformed = true
-				return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
-			}
-		case 4:
-			name := strings.TrimSpace(content)
-			if !strings.HasSuffix(name, ":") {
-				prior.Malformed = true
-				return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
-			}
-			name = strings.TrimSpace(name[:len(name)-1])
-			if name == "" {
-				prior.Malformed = true
-				return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
-			}
-			cur = name
-			if _, ok := prior.Ethenets[cur]; !ok {
-				prior.Ethenets[cur] = PriorEth{}
-			}
-			lastKey = ""
-		case 6:
-			if cur == "" {
-				prior.Malformed = true
-				return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
-			}
-			eth := prior.Ethenets[cur]
-			switch {
-			case strings.HasPrefix(content, "dhcp4:"):
-				val := strings.TrimSpace(content[len("dhcp4:"):])
-				// YAML booleans false/no cover the guard's false test.
-				lower := strings.ToLower(val)
-				eth.DHCP4Present = true
-				eth.DHCP4IsFalse = (lower == "false" || lower == "no")
-				// dhcp4 with a comment after the value still resolves to the value token.
-				// Keep the simple token comparison the guard's yaml load would give.
-				prior.Ethenets[cur] = eth
-				lastKey = "dhcp4"
-			case strings.HasPrefix(content, "mtu:"):
-				lastKey = "mtu"
-			case strings.HasPrefix(content, "addresses:"):
-				lastKey = "addresses"
-			case strings.HasPrefix(content, "networkmanager:"):
-				eth.HasNM = true
-				prior.Ethenets[cur] = eth
-				lastKey = "networkmanager"
-			default:
-				eth.HasUnknown = true
-				prior.Ethenets[cur] = eth
-				lastKey = ""
-			}
-		case 8:
-			if cur == "" {
-				prior.Malformed = true
-				return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
-			}
-			if lastKey == "networkmanager" {
-				eth := prior.Ethenets[cur]
-				if strings.HasPrefix(content, "uuid:") {
-					val := strings.TrimSpace(content[len("uuid:"):])
-					eth.NMUUID = unquote(val)
-				} else {
-					eth.NMHasExtra = true
-				}
-				prior.Ethenets[cur] = eth
-			} else if lastKey == "addresses" {
-				// List items under addresses are expected and ignored.
-				continue
-			} else {
-				// An 8-space key under an unrecognized parent is still unknown at the
-				// parent level; keep it visible as unknown on the interface.
-				eth := prior.Ethenets[cur]
-				eth.HasUnknown = true
-				prior.Ethenets[cur] = eth
-			}
-		default:
-			if indent > 8 {
-				// Nested passthrough content under networkmanager.* is an extra key.
-				if lastKey == "networkmanager" {
-					eth := prior.Ethenets[cur]
-					eth.NMHasExtra = true
-					prior.Ethenets[cur] = eth
-					continue
-				}
-				if lastKey == "addresses" {
-					continue
-				}
-			}
-			prior.Malformed = true
-			return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
-		}
-	}
-	if !hasVersion {
+	invalid := func() (DirectPrior, error) {
 		prior.Malformed = true
 		return prior, fmt.Errorf("fabric: parse direct prior: existing file includes settings outside the direct fabric")
 	}
-	// A prior that loaded cleanly still reports unknown/dhcp state via the
-	// per-interface record; RenderDirectNetplan is the fail-closed gate.
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	var spec map[string]map[string]yaml.Node
+	if err := decoder.Decode(&spec); err != nil || len(spec) != 1 || spec["network"] == nil {
+		return invalid()
+	}
+	var extra yaml.Node
+	if err := decoder.Decode(&extra); err != io.EOF {
+		return invalid()
+	}
+	network := spec["network"]
+	version := network["version"]
+	var v any
+	if err := version.Decode(&v); err != nil || v != 2 && v != 2.0 {
+		return invalid()
+	}
+	var links map[string]map[string]yaml.Node
+	for name, value := range network {
+		switch name {
+		case "version":
+		case "renderer":
+			prior.RendererPresent = true
+			if err := value.Decode(&prior.Renderer); err != nil {
+				return invalid()
+			}
+		case "ethernets":
+			if err := value.Decode(&links); err != nil {
+				return invalid()
+			}
+		default:
+			return invalid()
+		}
+	}
+	for iface, settings := range links {
+		eth := PriorEth{HasUnknown: settings == nil}
+		for name, value := range settings {
+			switch name {
+			case "dhcp4":
+				eth.DHCP4Present = true
+				node := &value
+				for node.Kind == yaml.AliasNode {
+					node = node.Alias
+				}
+				text := strings.ToLower(node.Value)
+				// Netplan accepts the YAML 1.1 false spellings used by Sync.
+				eth.DHCP4IsFalse = node.ShortTag() == "!!bool" && text == "false" ||
+					node.Style == 0 && (text == "no" || text == "off")
+			case "networkmanager":
+				var nm map[string]yaml.Node
+				if err := value.Decode(&nm); err != nil {
+					eth.HasNM, eth.NMHasExtra = true, true
+					continue
+				}
+				if len(nm) != 0 {
+					eth.HasNM = true
+					uuid, hasUUID := nm["uuid"]
+					eth.NMHasExtra = len(nm) != 1 || !hasUUID
+					if err := uuid.Decode(&eth.NMUUID); err != nil {
+						eth.NMHasExtra = true
+					}
+				}
+			case "addresses", "mtu":
+			default:
+				eth.HasUnknown = true
+			}
+		}
+		prior.Ethenets[iface] = eth
+	}
 	return prior, nil
 }
 

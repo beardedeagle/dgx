@@ -321,7 +321,20 @@ func (f *fakeBus) dispatch(method string, _ dbus.ObjectPath, args []any) ([]any,
 			})
 		}
 		return []any{changes}, nil
-	case managerInterface + ".StartUnit":
+	case managerInterface + ".MaskUnitFiles", managerInterface + ".UnmaskUnitFiles":
+		files, _ := args[0].([]string)
+		runtime, _ := args[1].(bool)
+		for _, unit := range files {
+			if method == managerInterface+".UnmaskUnitFiles" {
+				f.enabled[unit] = "disabled"
+			} else if runtime {
+				f.enabled[unit] = "masked-runtime"
+			} else {
+				f.enabled[unit] = "masked"
+			}
+		}
+		return []any{[]fileChange{}}, nil
+	case managerInterface + ".StartUnit", managerInterface + ".StartTransientUnit":
 		name, _ := args[0].(string)
 		result := f.jobFor("start", name)
 		id, job := f.nextJobPath()
@@ -331,6 +344,16 @@ func (f *fakeBus) dispatch(method string, _ dbus.ObjectPath, args []any) ([]any,
 	case managerInterface + ".StopUnit":
 		name, _ := args[0].(string)
 		result := f.jobFor("stop", name)
+		id, job := f.nextJobPath()
+		f.emitExtras()
+		f.emitJob(id, name, job, result)
+		return []any{job}, nil
+	case managerInterface + ".ReloadUnit":
+		name, _ := args[0].(string)
+		result := f.jobResult
+		if result == "" && f.active[name] == "active" {
+			result = "done"
+		}
 		id, job := f.nextJobPath()
 		f.emitExtras()
 		f.emitJob(id, name, job, result)
@@ -756,5 +779,28 @@ func TestRelease(t *testing.T) {
 	var zero Client
 	if err := zero.Release(); err != nil {
 		t.Errorf("zero Client Release error: %v", err)
+	}
+}
+
+func TestRuntimeMaskAndUnitReload(t *testing.T) {
+	f, client := newFakeBus()
+	f.enabled["ssh.service"] = "enabled"
+	f.active["ssh.service"] = "active"
+	if err := client.ChangeUnitFile("ssh", "mask", true); err != nil {
+		t.Fatal(err)
+	}
+	got, err := client.IsEnabled("ssh")
+	if err != nil || got != "masked-runtime" {
+		t.Fatalf("enablement = %q, %v", got, err)
+	}
+	if err := client.ChangeUnitFile("ssh", "unmask", true); err != nil {
+		t.Fatal(err)
+	}
+	if err := client.ReloadUnit("ssh"); err != nil {
+		t.Fatal(err)
+	}
+	f.jobResult = "failed"
+	if err := client.ReloadUnit("ssh"); err == nil {
+		t.Fatal("a failed reload job reported success")
 	}
 }

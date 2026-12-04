@@ -9,8 +9,12 @@ import (
 	"os"
 
 	"github.com/beardedeagle/dgx/internal/cli"
+	"github.com/beardedeagle/dgx/internal/commands"
 )
 
 func main() {
+	if code, handled := commands.RunInstalledHelper(os.Args, os.Stdout, os.Stderr); handled {
+		os.Exit(code)
+	}
 	os.Exit(cli.Run(os.Args[1:], os.Stdout, os.Stderr))
 }

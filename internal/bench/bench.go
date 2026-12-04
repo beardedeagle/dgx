@@ -11,6 +11,7 @@ package bench
 
 import (
 	"bytes"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,12 @@ import (
 	"strconv"
 	"strings"
 )
+
+// CUDAProbe is the RDMA writes workload compiled on each benchmark node.
+// The receiver checks the final mapped buffer with a CUDA kernel.
+//
+//go:embed probe.cu
+var CUDAProbe string
 
 // NumStreams is the fixed stream count the benchmark requires on every
 // trial; the validation rejects any capture that does not use it.

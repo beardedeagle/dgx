@@ -1,18 +1,18 @@
-// Pure tests for the pair/self orchestration surface: no ssh, no mutation,
-// no live hosts. Host-state tests use the recording fakeRunner and a
-// temporary HOME (tx arm creates its run dir there); no test arms a
-// transaction for a valid pair/self provisioning path, which would need a
-// DGX (ibdev2netdev, sudo) — those paths are intentionally untested here.
+// Pair and self fixtures use temporary homes and replace host mutations
+// and SSH calls so the tests run without Spark hardware.
 package commands
 
 import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/beardedeagle/dgx/internal/fabric"
@@ -228,44 +228,7 @@ func TestValidateSparkBaseAndRunID(t *testing.T) {
 	}
 }
 
-func TestDetectIdev2Netdev(t *testing.T) {
-	if _, _, err := DetectIdev2Netdev("mlx5_0 port 1 ==> cx0 (Up)\n", false); err == nil || err.Error() != "ibdev2netdev missing; run 'install-deps' on the DGX Spark." {
-		t.Errorf("missing tool err = %v", err)
-	}
-	if _, _, err := DetectIdev2Netdev("mlx5_0 port 1 ==> cx0 (Down)\n", true); err == nil || err.Error() != "no interfaces Up per ibdev2netdev. Check the QSFP cable, reboot, retry." {
-		t.Errorf("no up err = %v", err)
-	}
-	ifaces, devs, err := DetectIdev2Netdev("mlx5_1 port 1 ==> cx1 (Up)\nmlx5_0 port 1 ==> cx0 (Up)\n", true)
-	if err != nil {
-		t.Fatalf("err = %v", err)
-	}
-	if !slices.Equal(ifaces, []string{"cx0", "cx1"}) {
-		t.Errorf("ifaces = %v, want [cx0 cx1]", ifaces)
-	}
-	if !slices.Equal(devs, []string{"mlx5_0", "mlx5_1"}) {
-		t.Errorf("devs = %v, want [mlx5_0 mlx5_1]", devs)
-	}
-}
-
-func TestNetplanPaths(t *testing.T) {
-	if got := NetplanKindForPair(PairFlags{Direct: true}); got != NetplanDirect {
-		t.Errorf("direct kind = %q", got)
-	}
-	if got := NetplanKindForPair(PairFlags{ExistingFabric: true}); got != NetplanExisting {
-		t.Errorf("existing kind = %q", got)
-	}
-	if got := NetplanKindForPair(PairFlags{}); got != NetplanSwitched {
-		t.Errorf("switched kind = %q", got)
-	}
-	if got := MeshGuardSequence(NetplanDirect); !slices.Equal(got, []string{"stage", "apply", "prepare", "commit"}) {
-		t.Errorf("direct seq = %v", got)
-	}
-	if got := MeshGuardSequence(NetplanSwitched); !slices.Equal(got, []string{"install", "apply"}) {
-		t.Errorf("switched seq = %v", got)
-	}
-	if got := MeshGuardSequence(NetplanExisting); got != nil {
-		t.Errorf("existing seq = %v, want nil", got)
-	}
+func TestNetplanRenderPaths(t *testing.T) {
 	switched, err := PlanSwitchedNetplan("192.168", 2, []string{"enp1s0f0"}, "9000")
 	if err != nil {
 		t.Fatalf("switched err = %v", err)
@@ -515,6 +478,84 @@ func TestRollbackPlans(t *testing.T) {
 	}
 }
 
+func TestManualPairRollbackHoldsLockAndRetiresStage(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		exit       int
+		transport  error
+		wantRetain bool
+	}{
+		{name: "success"},
+		{name: "confirmed command failure", exit: 1},
+		{name: "connection lost before exit", exit: -1, transport: fmt.Errorf("connection lost"), wantRetain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USER", "spark-test")
+			remoteHome := t.TempDir()
+			lockPath := filepath.Join(tx.LogDirFor(home), "mutation.lock")
+			tryLock := func() error {
+				f, err := os.OpenFile(lockPath, os.O_WRONLY, 0)
+				if err != nil {
+					return err
+				}
+				defer func() { _ = f.Close() }()
+				return syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+			}
+			originalSSH := sshRun
+			t.Cleanup(func() { sshRun = originalSSH })
+			var staged string
+			sshRun = func(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+				command := args[len(args)-1]
+				if err := tryLock(); err != syscall.EWOULDBLOCK {
+					t.Fatalf("mutation lock should block a second invocation during %q: %v", command, err)
+				}
+				switch {
+				case strings.HasSuffix(command, "self --rollback"):
+					matches, err := filepath.Glob(filepath.Join(remoteHome, ".spark-pair-logs", "peer.*", "dgx"))
+					if err != nil || len(matches) != 1 {
+						t.Fatalf("rollback stage = %v, %v", matches, err)
+					}
+					staged = matches[0]
+					if _, err := os.Stat(staged); err != nil {
+						t.Fatalf("stage unavailable while rolling back: %v", err)
+					}
+					return tc.exit, tc.transport
+				case strings.HasPrefix(command, "env LC_ALL=C "):
+					if tc.wantRetain && staged != "" {
+						t.Fatal("cleanup attempted without a confirmed remote exit")
+					}
+					return runPeerFixture(t, remoteHome, peerFixtureArgs(t, command), stdin, stdout, stderr)
+				default:
+					t.Fatalf("unexpected remote command %q", command)
+					return -1, nil
+				}
+			}
+			f := &fakeRunner{reads: map[string][]byte{hostsPathFile: []byte("127.0.0.1 localhost\n")}}
+			var stderr bytes.Buffer
+			want := 0
+			if tc.exit != 0 {
+				want = 1
+			}
+			if code := pair(f, []string{"--rollback", "worker"}, io.Discard, &stderr); code != want {
+				t.Fatalf("pair --rollback exit = %d, want %d; stderr: %s", code, want, &stderr)
+			}
+			if err := tryLock(); err != nil {
+				t.Fatalf("mutation lock should be released after pair --rollback: %v", err)
+			}
+			_, err := os.Stat(staged)
+			if tc.wantRetain {
+				if err != nil || !strings.Contains(stderr.String(), staged) {
+					t.Fatalf("stage = %q, stat = %v, stderr = %s", staged, err, &stderr)
+				}
+			} else if !os.IsNotExist(err) {
+				t.Fatalf("stage %q remains after remote exit: %v", staged, err)
+			}
+		})
+	}
+}
+
 func TestRollbackLocalLeavesNoRun(t *testing.T) {
 	releaseHeld(t)
 	home := t.TempDir()
@@ -549,15 +590,15 @@ func TestRollbackLocalHelperFailureDoesNotFallback(t *testing.T) {
 	t.Setenv("HOME", home)
 	f := &fakeRunner{
 		stats: map[string]statInfo{
-			"/usr/local/sbin/spark-net-reset": {kind: "file", mode: 0o755, uid: 0, gid: 0},
-			hostsPathFile:                     {kind: "file", mode: 0o644, uid: 0, gid: 0},
+			"/usr/local/sbin/dgx-net-reset": {kind: "file", mode: 0o755, uid: 0, gid: 0},
+			hostsPathFile:                   {kind: "file", mode: 0o644, uid: 0, gid: 0},
 		},
 		reads: map[string][]byte{hostsPathFile: []byte("127.0.0.1 localhost\n")},
 	}
 	f.runFn = func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
 		if name == "sudo" {
 			for _, a := range args {
-				if a == "/usr/local/sbin/spark-net-reset" {
+				if a == "/usr/local/sbin/dgx-net-reset" {
 					return "", "helper failed", 1, nil
 				}
 			}

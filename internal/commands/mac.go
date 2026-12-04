@@ -33,6 +33,7 @@ package commands
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -171,6 +172,17 @@ func macSSHEnv() map[string]string {
 	return env
 }
 
+func macSSHProcessEnv() []string {
+	env := []string{}
+	for _, kv := range os.Environ() {
+		k, _, _ := strings.Cut(kv, "=")
+		if !strings.HasPrefix(k, "SPARK_MAC_") {
+			env = append(env, kv)
+		}
+	}
+	return env
+}
+
 // headBinary reports the head-side entry point. The head runs dgx from a
 // stable location so Mac launches work without PATH guessing; the remote
 // shell expands $HOME on the head.
@@ -228,24 +240,31 @@ func deployRemote(argv []string, headCert, headKey string) string {
 	return prefix + headBinary() + " " + shellJoinWords(argv)
 }
 
-// controlRequest sends one byte to the tunnel control socket and returns
-// the reply (or "" when no socket answers). "?" asks the port, "X" stops.
-func controlRequest(path, request string) string {
-	conn, err := net.DialUnix("unix", nil, &net.UnixAddr{Name: path, Net: "unix"})
+// controlRequest returns an empty reply only if no daemon is listening.
+func controlRequest(path, request string) (string, error) {
+	deadline := time.Now().Add(20 * time.Second)
+	conn, err := net.DialTimeout("unix", path, time.Until(deadline))
 	if err != nil {
-		return ""
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ECONNREFUSED) {
+			return "", nil
+		}
+		return "", fmt.Errorf("connect to tunnel control %s: %w", path, err)
 	}
 	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
+	if err := conn.SetDeadline(deadline); err != nil {
+		return "", err
+	}
 	if _, err := conn.Write([]byte(request)); err != nil {
-		return ""
+		return "", fmt.Errorf("send tunnel control request: %w", err)
 	}
-	buf := make([]byte, 32)
-	n, err := conn.Read(buf)
+	reply, err := io.ReadAll(io.LimitReader(conn, 33))
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("read tunnel control reply: %w", err)
 	}
-	return string(buf[:n])
+	if len(reply) == 0 || len(reply) > 32 {
+		return "", fmt.Errorf("invalid tunnel control reply")
+	}
+	return string(reply), nil
 }
 
 // macDaemon launches the tunnel forwarder. The real implementation execs
@@ -255,21 +274,26 @@ func controlRequest(path, request string) string {
 // forks them into the child; a test fake accepts on them directly).
 var macDaemon = func(tcp, ctl net.Listener, daemonArgs []string) error {
 	cmd := osexec.Command(daemonArgs[0], daemonArgs[1:]...)
-	env := make([]string, 0, len(os.Environ()))
-	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "SPARK_MAC_") {
-			continue
-		}
-		env = append(env, kv)
-	}
-	cmd.Env = env
+	cmd.Env = macSSHProcessEnv()
 	cmd.Stdin = nil
 	cmd.Stdout = nil
 	cmd.Stderr = nil
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
-	cmd.ExtraFiles = []*os.File{tcpFile(tcp), ctlFile(ctl)}
-	return cmd.Start()
+	tcpFD, ctlFD := tcpFile(tcp), ctlFile(ctl)
+	for _, file := range []*os.File{tcpFD, ctlFD} {
+		if file != nil {
+			defer func() { _ = file.Close() }()
+		}
+	}
+	if tcpFD == nil || ctlFD == nil {
+		return fmt.Errorf("duplicate tunnel listeners")
+	}
+	cmd.ExtraFiles = []*os.File{tcpFD, ctlFD}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	go func() { _ = cmd.Wait() }()
+	return nil
 }
 
 // macSSHRun runs one ssh argv with SPARK_MAC_* variables stripped so Mac
@@ -277,16 +301,8 @@ var macDaemon = func(tcp, ctl net.Listener, daemonArgs []string) error {
 // filtered environment; fakes receive the filtered map for assertion.
 func macSSHRun(r runner, args []string, stdin []byte) (string, string, int, error) {
 	if _, ok := r.(realRunner); ok {
-		env := make([]string, 0, len(os.Environ()))
-		for _, kv := range os.Environ() {
-			k, _, _ := strings.Cut(kv, "=")
-			if strings.HasPrefix(k, "SPARK_MAC_") {
-				continue
-			}
-			env = append(env, kv)
-		}
 		cmd := osexec.Command("ssh", args...)
-		cmd.Env = env
+		cmd.Env = macSSHProcessEnv()
 		if stdin != nil {
 			cmd.Stdin = bytes.NewReader(stdin)
 		}
@@ -352,11 +368,13 @@ func masterExit(r runner, head, master string) {
 // port (or a free one when none is pinned and the default is taken),
 // establishes the SSH master, then starts the forwarder. created reports
 // whether this call started the tunnel (callers close it on failure).
-// The listeners stay with the launcher on success; on error this function
-// owns and closes them.
 func tunnelOpen(r runner, ws macWorkspace, args serving.MacArgs) (int, bool, error) {
 	control, master := tunnelPaths(ws, args.Head, args.RemotePort)
-	if found := controlRequest(control, "?"); found != "" {
+	found, err := controlRequest(control, "?")
+	if err != nil {
+		return 0, false, err
+	}
+	if found != "" {
 		port, err := strconv.Atoi(found)
 		if err != nil {
 			return 0, false, fmt.Errorf("serving: tunnel control reply %q is not a port", found)
@@ -376,6 +394,7 @@ func tunnelOpen(r runner, ws macWorkspace, args serving.MacArgs) (int, bool, err
 		_ = tcp.Close()
 		return 0, false, fmt.Errorf("serving: tunnel control bind %s: %w", control, err)
 	}
+	ctl.SetUnlinkOnClose(false)
 	cleanup := func() {
 		_ = tcp.Close()
 		_ = ctl.Close()
@@ -397,7 +416,10 @@ func tunnelOpen(r runner, ws macWorkspace, args serving.MacArgs) (int, bool, err
 		return 0, false, fmt.Errorf("tunnel failed to start: %w", err)
 	}
 	port := tcp.Addr().(*net.TCPAddr).Port
-	if found := controlRequest(control, "?"); found != strconv.Itoa(port) {
+	_ = tcp.Close()
+	_ = ctl.Close()
+	if found, err := controlRequest(control, "?"); err != nil || found != strconv.Itoa(port) {
+		_, _ = controlRequest(control, "X")
 		masterExit(r, args.Head, master)
 		cleanup()
 		return 0, false, fmt.Errorf("tunnel failed to start")
@@ -428,13 +450,19 @@ func bindTunnelPort(args serving.MacArgs) (net.Listener, error) {
 // acknowledgment the way spark-mac does.
 func tunnelClose(r runner, ws macWorkspace, args serving.MacArgs) error {
 	control, _ := tunnelPaths(ws, args.Head, args.RemotePort)
-	if reply := controlRequest(control, "X"); reply != "" && reply != "closed" {
+	reply, err := controlRequest(control, "X")
+	if err != nil {
+		return err
+	}
+	if reply != "" && reply != "closed" {
 		return fmt.Errorf("tunnel shutdown was not acknowledged")
 	}
 	return nil
 }
 
-// Forward implements `_forward`: the tunnel daemon's TCP + control forwarder.
+// Forward runs the tunnel daemon using the head, remote port, master path
+// and inherited TCP and control descriptors in args. It returns 0 after a
+// clean shutdown and writes failures to stderr before returning 1.
 func Forward(args []string, stdout, stderr io.Writer) int {
 	if len(args) != 5 {
 		_, _ = fmt.Fprintf(stderr, "serving: forward: want head, remote-port, master, tcp-fd, control-fd\n")
@@ -475,150 +503,121 @@ func serveTunnel(head string, remotePort int, master string, tcpFD, ctlFD uintpt
 		return fmt.Errorf("invalid inherited fds")
 	}
 	tcpListener, err := net.FileListener(tcpFile)
+	_ = tcpFile.Close()
 	if err != nil {
+		_ = ctlFile.Close()
 		return fmt.Errorf("tcp listener: %w", err)
 	}
-	defer func() { _ = tcpListener.Close() }()
 	ctlListener, err := net.FileListener(ctlFile)
+	_ = ctlFile.Close()
 	if err != nil {
+		_ = tcpListener.Close()
 		return fmt.Errorf("control listener: %w", err)
 	}
-	defer func() { _ = ctlListener.Close() }()
-	controlPath := ""
-	if ua, ok := ctlListener.Addr().(*net.UnixAddr); ok {
-		controlPath = ua.Name
-	}
-	var mu sync.Mutex
-	var children []*osexec.Cmd
-	addChild := func(c *osexec.Cmd) func() {
-		mu.Lock()
-		children = append(children, c)
-		mu.Unlock()
-		return func() {
-			mu.Lock()
-			defer mu.Unlock()
-			for i, e := range children {
-				if e == c {
-					children = append(children[:i], children[i+1:]...)
-					break
-				}
-			}
-		}
-	}
-	killChildren := func() {
-		mu.Lock()
-		defer mu.Unlock()
-		for _, c := range children {
-			if c.Process != nil {
-				_ = c.Process.Signal(syscall.SIGTERM)
-			}
-		}
-	}
-	done := make(chan struct{})
-	var doneOnce sync.Once
-	closeDone := func() { doneOnce.Do(func() { close(done) }) }
+	return runTunnel(commandContext(), head, remotePort, master, tcpListener, ctlListener)
+}
+
+func runTunnel(ctx context.Context, head string, remotePort int, master string, tcpListener, ctlListener net.Listener) error {
+	controlPath := ctlListener.Addr().String()
+	stopAccepting := context.AfterFunc(ctx, func() {
+		_ = tcpListener.Close()
+		_ = ctlListener.Close()
+	})
+	defer stopAccepting()
+
+	children, stopChildren := context.WithCancel(ctx)
+	defer stopChildren()
+	forwardsDone := make(chan struct{})
 	go func() {
+		defer close(forwardsDone)
+		var pending sync.WaitGroup
+		defer pending.Wait()
 		for {
-			conn, err := ctlListener.Accept()
+			conn, err := tcpListener.Accept()
 			if err != nil {
 				return
 			}
-			go handleControlConn(conn, tcpListener, controlPath, closeDone, done)
+			pending.Go(func() {
+				forwardTCP(children, conn, head, master, remotePort)
+			})
 		}
 	}()
-	for {
-		select {
-		case <-done:
-			killChildren()
-			env := []string{}
-			for _, kv := range os.Environ() {
-				k, _, _ := strings.Cut(kv, "=")
-				if strings.HasPrefix(k, "SPARK_MAC_") {
-					continue
-				}
-				env = append(env, kv)
-			}
-			cmd := osexec.Command("ssh", macSSHArgs(head, "-S", master, "-O", "exit")...)
-			cmd.Env = env
-			cmd.Stdin, cmd.Stdout, cmd.Stderr = nil, nil, nil
-			_ = cmd.Run()
-			if controlPath != "" {
-				_ = os.Remove(controlPath)
-			}
-			return nil
-		default:
-		}
-		conn, err := tcpListener.Accept()
+
+	var stopReply net.Conn
+	var controlErr error
+	for stopReply == nil {
+		conn, err := ctlListener.Accept()
 		if err != nil {
-			select {
-			case <-done:
-				continue
-			default:
+			if ctx.Err() == nil {
+				controlErr = fmt.Errorf("accept tunnel control request: %w", err)
 			}
-			if isClosed(err) {
-				continue
-			}
-			return fmt.Errorf("tcp accept: %w", err)
+			break
 		}
-		go forwardTCP(conn, head, master, remotePort, addChild)
-	}
-}
-
-func isClosed(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "closed")
-}
-
-func handleControlConn(conn net.Conn, tcpListener net.Listener, controlPath string, closeDone func(), done chan struct{}) {
-	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(2 * time.Second))
-	buf := make([]byte, 1)
-	n, err := conn.Read(buf)
-	if err != nil || n == 0 {
-		return
-	}
-	switch string(buf[:n]) {
-	case "?":
-		var port int
-		if addr, ok := tcpListener.Addr().(*net.TCPAddr); ok {
-			port = addr.Port
-		} else if addr := tcpListener.Addr(); addr != nil {
-			_, p, _ := net.SplitHostPort(addr.String())
-			port, _ = strconv.Atoi(p)
-		}
-		_, _ = fmt.Fprintf(conn, "%d", port)
-	case "X":
-		_, _ = conn.Write([]byte("closed"))
-		_ = tcpListener.Close()
-		closeDone()
-	default:
-	}
-}
-
-func forwardTCP(conn net.Conn, head, master string, remotePort int, addChild func(*osexec.Cmd) func()) {
-	defer func() { _ = conn.Close() }()
-	args := macSSHArgs(head, "-S", master, "-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-W", fmt.Sprintf("127.0.0.1:%d", remotePort))
-	cmd := osexec.Command("ssh", args...)
-	env := []string{}
-	for _, kv := range os.Environ() {
-		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "SPARK_MAC_") {
+		if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			_ = conn.Close()
 			continue
 		}
-		env = append(env, kv)
+		var request [1]byte
+		if _, err := io.ReadFull(conn, request[:]); err == nil {
+			switch request[0] {
+			case '?':
+				_, _ = fmt.Fprint(conn, tcpListener.Addr().(*net.TCPAddr).Port)
+			case 'X':
+				stopReply = conn
+				continue
+			}
+		}
+		_ = conn.Close()
 	}
-	cmd.Env = env
-	tcpConn, ok := conn.(*net.TCPConn)
-	if !ok {
+	if stopReply != nil {
+		defer func() { _ = stopReply.Close() }()
+	}
+
+	_ = tcpListener.Close()
+	_ = ctlListener.Close()
+	stopChildren()
+	<-forwardsDone
+	exitCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	cmd := osexec.CommandContext(exitCtx, "ssh", masterExitArgs(head, master)...)
+	cmd.Env = macSSHProcessEnv()
+	err := cmd.Run()
+	var exitErr *osexec.ExitError
+	if exitCtx.Err() != nil || err != nil && !errors.As(err, &exitErr) {
+		return fmt.Errorf("close SSH master: %w", err)
+	}
+	if err := os.Remove(controlPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove tunnel control socket: %w", err)
+	}
+	if controlErr != nil {
+		return controlErr
+	}
+	if stopReply != nil {
+		if err := stopReply.SetWriteDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			return err
+		}
+		if _, err := io.WriteString(stopReply, "closed"); err != nil {
+			return fmt.Errorf("acknowledge tunnel shutdown: %w", err)
+		}
+	}
+	return nil
+}
+
+func forwardTCP(ctx context.Context, conn net.Conn, head, master string, remotePort int) {
+	defer func() { _ = conn.Close() }()
+	args := macSSHArgs(head, "-S", master, "-o", "ControlMaster=auto", "-o", "ControlPersist=60", "-W", fmt.Sprintf("127.0.0.1:%d", remotePort))
+	cmd := osexec.CommandContext(ctx, "ssh", args...)
+	cmd.Env = macSSHProcessEnv()
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 2 * time.Second
+	tcp := conn.(*net.TCPConn)
+	fd, err := tcp.File()
+	if err != nil {
 		return
 	}
-	cmd.Stdin = tcpConn
-	cmd.Stdout = tcpConn
-	cmd.Stderr = nil
-	_ = cmd.Start()
-	if cmd.Process != nil {
-		defer addChild(cmd)()
-	}
-	_ = cmd.Wait()
+	defer func() { _ = fd.Close() }()
+	cmd.Stdin, cmd.Stdout = fd, fd
+	_ = cmd.Run()
 }
 
 // endpointURL mirrors spark-mac's Endpoint.url: scheme (TLS only when the

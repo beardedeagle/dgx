@@ -108,6 +108,46 @@ func TestSyncRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSyncPreservesExactNamesInReadOnlyDirectory(t *testing.T) {
+	releaseHeldTx(t)
+	src, dest := syncFixture(t)
+	t.Setenv("HOME", t.TempDir())
+	dir := filepath.Join(src, "read  only")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	name := "two  spaces\nand a line break"
+	if err := os.WriteFile(filepath.Join(dir, name), []byte("model"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(filepath.Join(dir, name), filepath.Join(dir, "linked  copy")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = os.Chmod(dir, 0o700)
+		_ = os.Chmod(filepath.Join(dest, "read  only"), 0o700)
+	})
+	var stderr bytes.Buffer
+	if code := syncReceive(dest, bytes.NewReader(streamTree(t, src)), io.Discard, &stderr); code != 0 {
+		t.Fatalf("sync exited %d: %s", code, &stderr)
+	}
+	first, err := os.Stat(filepath.Join(dest, "read  only", name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := os.Stat(filepath.Join(dest, "read  only", "linked  copy"))
+	if err != nil || !os.SameFile(first, second) {
+		t.Fatalf("hard link not preserved: %v", err)
+	}
+	info, err := os.Stat(filepath.Join(dest, "read  only"))
+	if err != nil || info.Mode().Perm() != 0o500 {
+		t.Fatalf("read-only mode not preserved: %v, %v", info, err)
+	}
+}
+
 func releaseHeldTx(t *testing.T) {
 	t.Helper()
 	t.Cleanup(func() {

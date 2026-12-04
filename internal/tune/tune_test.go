@@ -496,27 +496,27 @@ func TestDockerMergeOrderedPrecision(t *testing.T) {
 	}
 }
 
-func TestLiveSysctlInverseTabs(t *testing.T) {
+func TestLiveSysctlArgsTabs(t *testing.T) {
 	// The kernel separates tcp_rmem/tcp_wmem tuples with tabs; the inverse
 	// must accept them.
 	values := []LiveValue{
 		{Key: "net.ipv4.tcp_rmem", Value: "4096\t87380\t536870912"},
 		{Key: "net.ipv4.tcp_wmem", Value: "4096  65536\t536870912"},
 	}
-	got, err := LiveSysctlInverse(values)
+	got, err := LiveSysctlArgs(values)
 	if err != nil {
-		t.Fatalf("LiveSysctlInverse(tabs): %v", err)
+		t.Fatalf("LiveSysctlArgs(tabs): %v", err)
 	}
-	if !strings.Contains(got, "'4096\t87380\t536870912'") {
+	if len(got) != 2 || got[0] != "net.ipv4.tcp_rmem=4096\t87380\t536870912" {
 		t.Errorf("tab value not journaled verbatim: %q", got)
 	}
 	// Leading/trailing tab stays rejected (stray surrounding space).
-	if _, err := LiveSysctlInverse([]LiveValue{{Key: "net.ipv4.tcp_rmem", Value: "\t4096"}}); err == nil {
+	if _, err := LiveSysctlArgs([]LiveValue{{Key: "net.ipv4.tcp_rmem", Value: "\t4096"}}); err == nil {
 		t.Error("leading-tab value accepted, want rejection")
 	}
 }
 
-func TestGovernorRestoreInversePolicyN(t *testing.T) {
+func TestValidateGovernorStatePolicyN(t *testing.T) {
 	// readlink -f resolves .../cpuN/cpufreq/scaling_governor to
 	// .../cpuN/cpufreq/policyN/scaling_governor on the normal layout.
 	for _, path := range []string{
@@ -524,8 +524,8 @@ func TestGovernorRestoreInversePolicyN(t *testing.T) {
 		"/sys/devices/system/cpu/cpu3/cpufreq/policy3/scaling_governor",
 		"/sys/devices/system/cpu/cpu12/cpufreq/policy12/scaling_governor",
 	} {
-		if _, err := GovernorRestoreInverse(path, "powersave"); err != nil {
-			t.Errorf("GovernorRestoreInverse(%q) = %v, want nil", path, err)
+		if err := ValidateGovernorState(path, "powersave"); err != nil {
+			t.Errorf("ValidateGovernorState(%q) = %v, want nil", path, err)
 		}
 	}
 	for _, path := range []string{
@@ -533,8 +533,8 @@ func TestGovernorRestoreInversePolicyN(t *testing.T) {
 		"/sys/devices/system/cpu/cpu0/scaling_governor",
 		"/sys/devices/system/cpu/cpu0/cpufreq/policy0",
 	} {
-		if _, err := GovernorRestoreInverse(path, "powersave"); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
-			t.Errorf("GovernorRestoreInverse(%q) err = %v, want tune: rejection", path, err)
+		if err := ValidateGovernorState(path, "powersave"); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
+			t.Errorf("ValidateGovernorState(%q) err = %v, want tune: rejection", path, err)
 		}
 	}
 }
@@ -630,7 +630,7 @@ func TestFstabPlanCombos(t *testing.T) {
 	if plan.Writes[0].PublishCheck != PublishCheckFindmntVerify {
 		t.Errorf("PublishCheck = %q", plan.Writes[0].PublishCheck)
 	}
-	if len(plan.Snapshots) != 2 || plan.Snapshots[1].Path != FstabBackupPath {
+	if len(plan.Snapshots) != 1 || plan.Snapshots[0].Path != FstabPath {
 		t.Errorf("write snapshots = %+v", plan.Snapshots)
 	}
 	if err := plan.Validate(); err != nil {
@@ -684,34 +684,14 @@ func TestRemountInverseOptions(t *testing.T) {
 	}
 }
 
-func assertShellSafe(t *testing.T, s string) {
-	t.Helper()
-	if strings.Contains(s, "\n") || strings.Contains(s, "\r") {
-		t.Errorf("inverse has newline: %q", s)
-	}
-	if strings.Contains(s, "$(") || strings.Contains(s, "`") {
-		t.Errorf("inverse has substitution: %q", s)
-	}
-	if !strings.HasPrefix(s, "file_snapshot restore '") && !strings.HasPrefix(s, "restore_service '") && !strings.HasPrefix(s, "restore_governor '") && !strings.HasPrefix(s, "sudo sysctl -w ") {
-		t.Errorf("inverse has unexpected shape: %q", s)
-	}
-}
-
-func TestServiceInverse(t *testing.T) {
-	got, err := ServiceInverse("spark-gpu-persistence.service", "disabled", "inactive")
-	if err != nil {
-		t.Fatalf("ServiceInverse: %v", err)
-	}
-	if got != "restore_service 'spark-gpu-persistence.service' 'disabled' 'inactive'" {
-		t.Errorf("ServiceInverse() = %q", got)
-	}
-	assertShellSafe(t, got)
-	got, err = ServiceInverse("docker", "enabled", "active")
-	if err != nil {
-		t.Fatalf("ServiceInverse(docker): %v", err)
-	}
-	if got != "restore_service 'docker' 'enabled' 'active'" {
-		t.Errorf("ServiceInverse(docker) = %q", got)
+func TestValidateServiceState(t *testing.T) {
+	for _, tc := range [][3]string{
+		{"spark-gpu-persistence.service", "disabled", "inactive"},
+		{"docker", "enabled", "active"},
+	} {
+		if err := ValidateServiceState(tc[0], tc[1], tc[2]); err != nil {
+			t.Errorf("ValidateServiceState(%v): %v", tc, err)
+		}
 	}
 	for _, tc := range []struct{ unit, enabled, active string }{
 		{"bad; rm", "disabled", "inactive"},
@@ -720,32 +700,33 @@ func TestServiceInverse(t *testing.T) {
 		{"docker.service", "disabled", "bogus"},
 		{"docker.service", "disabled'; rm", "inactive"},
 	} {
-		if _, err := ServiceInverse(tc.unit, tc.enabled, tc.active); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
-			t.Errorf("ServiceInverse(%+v) err = %v, want tune: rejection", tc, err)
+		if err := ValidateServiceState(tc.unit, tc.enabled, tc.active); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
+			t.Errorf("ValidateServiceState(%+v) err = %v, want tune: rejection", tc, err)
 		}
 	}
 }
 
-func TestLiveSysctlInverse(t *testing.T) {
+func TestLiveSysctlArgs(t *testing.T) {
 	values := []LiveValue{
 		{Key: "net.core.rmem_max", Value: "536870912"},
 		{Key: "net.ipv4.tcp_rmem", Value: "4096 87380 536870912"},
 		{Key: "net.core.default_qdisc", Value: "fq"},
 	}
-	got, err := LiveSysctlInverse(values)
+	got, err := LiveSysctlArgs(values)
 	if err != nil {
-		t.Fatalf("LiveSysctlInverse: %v", err)
+		t.Fatalf("LiveSysctlArgs: %v", err)
 	}
-	want := "sudo sysctl -w net.core.rmem_max='536870912' > /dev/null; " +
-		"sudo sysctl -w net.ipv4.tcp_rmem='4096 87380 536870912' > /dev/null; " +
-		"sudo sysctl -w net.core.default_qdisc='fq' > /dev/null; "
-	if got != want {
-		t.Errorf("LiveSysctlInverse()\ngot:\n%q\nwant:\n%q", got, want)
+	want := []string{
+		"net.core.rmem_max=536870912",
+		"net.ipv4.tcp_rmem=4096 87380 536870912",
+		"net.core.default_qdisc=fq",
 	}
-	assertShellSafe(t, got)
-	got, err = LiveSysctlInverse(nil)
-	if err != nil || got != "" {
-		t.Errorf("LiveSysctlInverse(nil) = %q, %v, want empty", got, err)
+	if !slices.Equal(got, want) {
+		t.Errorf("LiveSysctlArgs() = %q, want %q", got, want)
+	}
+	got, err = LiveSysctlArgs(nil)
+	if err != nil || len(got) != 0 {
+		t.Errorf("LiveSysctlArgs(nil) = %q, %v, want empty", got, err)
 	}
 	for _, values := range [][]LiveValue{
 		{{Key: "bogus.key", Value: "1"}},
@@ -758,8 +739,8 @@ func TestLiveSysctlInverse(t *testing.T) {
 			{Key: "net.core.rmem_max", Value: "2"},
 		},
 	} {
-		if _, err := LiveSysctlInverse(values); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
-			t.Errorf("LiveSysctlInverse(%+v) err = %v, want tune: rejection", values, err)
+		if _, err := LiveSysctlArgs(values); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
+			t.Errorf("LiveSysctlArgs(%+v) err = %v, want tune: rejection", values, err)
 		}
 	}
 }
@@ -789,16 +770,8 @@ func TestGPUDeviceRestoreArgs(t *testing.T) {
 	}
 }
 
-func TestGovernorRestoreInverse(t *testing.T) {
+func TestValidateGovernorState(t *testing.T) {
 	path := "/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"
-	got, err := GovernorRestoreInverse(path, "powersave")
-	if err != nil {
-		t.Fatalf("GovernorRestoreInverse: %v", err)
-	}
-	if got != "restore_governor '/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor' 'powersave'" {
-		t.Errorf("GovernorRestoreInverse() = %q", got)
-	}
-	assertShellSafe(t, got)
 	for _, tc := range [][2]string{
 		{"/sys/devices/system/cpu/cpuX/cpufreq/scaling_governor", "powersave"},
 		{"/etc/passwd", "powersave"},
@@ -806,8 +779,8 @@ func TestGovernorRestoreInverse(t *testing.T) {
 		{path, "powersave; rm"},
 		{path, "power save"},
 	} {
-		if _, err := GovernorRestoreInverse(tc[0], tc[1]); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
-			t.Errorf("GovernorRestoreInverse(%+v) err = %v, want tune: rejection", tc, err)
+		if err := ValidateGovernorState(tc[0], tc[1]); err == nil || !strings.HasPrefix(err.Error(), "tune: ") {
+			t.Errorf("ValidateGovernorState(%+v) err = %v, want tune: rejection", tc, err)
 		}
 	}
 }

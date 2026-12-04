@@ -52,16 +52,65 @@ package commands
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	syncatomic "sync/atomic"
 	"time"
 
 	"github.com/beardedeagle/dgx/internal/atomic"
+	"github.com/beardedeagle/dgx/internal/fabric"
+	"github.com/beardedeagle/dgx/internal/netlink"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
+
+type commandInvocation struct {
+	ctx   context.Context
+	trace io.Writer
+}
+
+var invocation syncatomic.Pointer[commandInvocation]
+
+// SetCommandContext scopes cancellation and optional diagnostic tracing to
+// the current dispatch. A nil trace disables tracing. The returned function
+// restores the previous invocation before rollback.
+func SetCommandContext(ctx context.Context, trace io.Writer) func() {
+	previous := invocation.Swap(&commandInvocation{ctx: ctx, trace: trace})
+	return func() { invocation.Store(previous) }
+}
+
+func commandContext() context.Context {
+	if current := invocation.Load(); current != nil {
+		return current.ctx
+	}
+	return context.Background()
+}
+
+func traceExternal(name string) func(int) {
+	current := invocation.Load()
+	if current == nil || current.trace == nil {
+		return nil
+	}
+	program := filepath.Base(name)
+	// Even the executable can be user-supplied. Only known program names
+	// are safe to copy into a trace.
+	switch program {
+	case "apt-get", "cat", "chmod", "docker", "ethtool", "findmnt", "fio", "getent", "git", "hostname",
+		"ibdev2netdev", "id", "ip", "iperf3", "make", "mkdir", "mktemp", "mpirun", "mv", "netplan", "nvcc",
+		"nvidia-smi", "rdma", "readlink", "rm", "rsync", "ssh", "stat", "sudo", "sync", "sysctl",
+		"tar", "tee", "timeout":
+	default:
+		program = "external command"
+	}
+	_, _ = fmt.Fprintf(current.trace, "+ exec %s\n", program)
+	return func(code int) {
+		_, _ = fmt.Fprintf(current.trace, "+ exec %s: exit %d\n", program, code)
+	}
+}
 
 // statInfo is one lstat capture: kind is absent, file, link, directory,
 // or other, with the raw octal mode and nanosecond atime/mtime.
@@ -75,6 +124,14 @@ type statInfo struct {
 
 // runner is the host seam for mutating commands; see the file comment.
 type runner interface {
+	serviceState(unit string) (enabled, active string, err error)
+	unitFileExists(unit string) (bool, error)
+	serviceActive(unit string) (bool, error)
+	networkLinks() ([]netlink.Link, error)
+	networkAddresses(ipv6 bool) ([]netlink.Addr, error)
+	networkRoutes(ipv6 bool) ([]netlink.Route, error)
+	rocePorts() ([]fabric.IfaceLink, error)
+	roceV4GIDs(hca, iface string) (map[string]bool, error)
 	isRoot() bool
 	lookPath(name string) bool
 	fileExists(path string) bool
@@ -88,7 +145,26 @@ type runner interface {
 }
 
 // realRunner executes the seam with os/exec argv vectors (never a shell).
-type realRunner struct{}
+type realRunner struct {
+	probeContext context.Context
+}
+
+func (realRunner) networkLinks() ([]netlink.Link, error) { return netlink.Links() }
+
+func (realRunner) networkAddresses(ipv6 bool) ([]netlink.Addr, error) {
+	if ipv6 {
+		return netlink.AllAddresses()
+	}
+	return netlink.Addresses()
+}
+
+func (realRunner) networkRoutes(ipv6 bool) ([]netlink.Route, error) { return netlink.Routes(ipv6) }
+
+func (realRunner) roceV4GIDs(hca, iface string) (map[string]bool, error) {
+	return netlink.RoCEv2IPv4("/sys", hca, iface)
+}
+
+func (realRunner) rocePorts() ([]fabric.IfaceLink, error) { return netlink.RoCEPorts(false) }
 
 func (realRunner) isRoot() bool { return !requireNotRoot() }
 
@@ -122,14 +198,24 @@ func validateExec(name string, args []string, env map[string]string) error {
 	return nil
 }
 
-func (r realRunner) localRun(name string, args []string, env map[string]string, stdin []byte) (string, string, int, error) {
+func (r realRunner) localRun(name string, args []string, env map[string]string, stdin []byte) (stdout, stderr string, code int, err error) {
+	if err := commandContext().Err(); err != nil {
+		return "", "", -1, err
+	}
 	if tx.HeldTx().IsAborted() {
 		return "", "", -1, fmt.Errorf("commands: %s: run is already aborted", name)
 	}
 	if err := validateExec(name, args, env); err != nil {
 		return "", "", -1, err
 	}
+	if finish := traceExternal(name); finish != nil {
+		defer func() { finish(code) }()
+	}
 	cmd := exec.Command(name, args...)
+	if r.probeContext != nil {
+		cmd = exec.CommandContext(r.probeContext, name, args...)
+		cmd.WaitDelay = 100 * time.Millisecond
+	}
 	if env != nil {
 		full := os.Environ()
 		for k, v := range env {
@@ -308,6 +394,9 @@ func trimmedErr(stderr string) string {
 // when requested. It errors as `commands: write <path>: <detail>`. The
 // held run's abort wins: no publish may start after rollback began.
 func (r realRunner) writeTarget(path string, content []byte, mode os.FileMode, elevated bool) error {
+	if err := commandContext().Err(); err != nil {
+		return err
+	}
 	if tx.HeldTx().IsAborted() {
 		return fmt.Errorf("commands: write %s: run is already aborted", path)
 	}

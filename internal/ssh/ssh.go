@@ -81,39 +81,6 @@ func ConnectArgs(trust, controlPath string) ([]string, error) {
 	}, nil
 }
 
-// StageBinaryCommand builds the remote staging command for the Go port's
-// peer_stage: write the dgx binary payload to <dir>/dgx and make it
-// executable. It mirrors StageSetupCommand with the binary name; the port
-// stages the running binary itself where the oracle stages the script.
-//
-// Args: dir is the peer log directory (absolute, e.g. the mktemp result).
-//
-// Returns: the command string, or an error when dir is empty, relative, or
-// contains a forbidden byte.
-func StageBinaryCommand(dir string) (string, error) {
-	if dir == "" {
-		return "", fmt.Errorf("ssh: stage binary command: directory is empty")
-	}
-	if !strings.HasPrefix(dir, "/") {
-		return "", fmt.Errorf("ssh: stage binary command: directory is not absolute")
-	}
-	if strings.ContainsAny(dir, "\x00\n") {
-		return "", fmt.Errorf("ssh: stage binary command: directory contains a forbidden byte")
-	}
-	path := dir + "/dgx"
-	tmp := dir + "/dgx.tmp"
-	q, err := shellQuote(path)
-	if err != nil {
-		return "", fmt.Errorf("ssh: stage binary command: %w", err)
-	}
-	qt, err := shellQuote(tmp)
-	if err != nil {
-		return "", fmt.Errorf("ssh: stage binary command: %w", err)
-	}
-	// X8: write the value to a temp file, chmod, then atomic rename.
-	return "set -e; cat > " + qt + "; chmod 700 " + qt + "; mv -f " + qt + " " + q, nil
-}
-
 // ExecutorCommand builds the remote command for peer_run against a staged
 // binary: the SPARK_RUN_ID and SPARK_BASE assignments plus the binary path,
 // followed by each argument (%q-quoted, trailing space after each). It
@@ -359,6 +326,15 @@ type Config struct {
 	// one (for example sync-spark-1); the transport resolves the dial
 	// host through ssh_config at connect time.
 	Host string
+	// LocalAddress binds the TCP connection to this literal IPv4 address.
+	// An empty address lets the OS select the source.
+	LocalAddress string
+	// HostKeyAlias replaces the dial host in the known_hosts lookup.
+	// An empty alias verifies the resolved destination as usual.
+	HostKeyAlias string
+	// IgnoreConfig skips user and system SSH configuration. Explicit
+	// options and known_hosts verification remain in effect.
+	IgnoreConfig bool
 	// Port is the remote port (22 unless -p or -o Port= overrides it).
 	Port int
 	// PortExplicit reports whether -p / -o Port= was given explicitly.
@@ -369,6 +345,9 @@ type Config struct {
 	// then unions any ssh_config IdentityFiles and, when that is
 	// still empty, falls back to the default ~/.ssh/id_* files.
 	IdentityFiles []string
+	// IdentitiesOnly restricts authentication keys to the configured
+	// identities and disables automatic default keys and agent keys.
+	IdentitiesOnly bool
 	// StrictHostKeyChecking is the raw -o policy, lower-cased: "yes",
 	// "accept-new", "no", "off" or "ask" ("" when unset). The
 	// transport maps "" and "ask" to the strict yes policy (BatchMode
@@ -422,7 +401,7 @@ type Config struct {
 	// exec string, exactly as the ssh binary joins them before the
 	// remote shell runs them. A single command string passed as
 	// one element is therefore preserved verbatim. A "bash -s" probe
-	// is ["bash", "-s"] joined to "bash -s" with stdin as the script.
+	// is serialized by the caller when arguments require quoting.
 	RemoteCommand []string
 }
 

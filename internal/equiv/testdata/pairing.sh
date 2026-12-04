@@ -1,0 +1,316 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+oracle=$1 go_binary=$2 layout=$3 vote=$4 bus_binary=$5
+tools=$(realpath "$(dirname "$0")/pairing-tools.py")
+
+if [[ ! -f /.dockerenv || $(id -u) != 0 || $(ip -o link show | wc -l) != 1 || -n $(ip route show) ]]; then
+	echo 'Pairing fixtures require a disposable privileged container with --network none.' >&2
+	exit 1
+fi
+
+root=$(mktemp -d)
+chmod 755 "$root"
+declare -a workers=()
+cleanup() {
+	local status=$?
+	for file in "$root"/*/*/{run/sshd.pid,run/dgx-fixture/bus.pid,run/dgx-fixture/daemon.pid,pid}; do
+		[[ ! -s "$file" ]] || kill "$(cat "$file")" 2>/dev/null || true
+	done
+	for pid in "${workers[@]}"; do kill "$pid" 2>/dev/null || true; done
+	if ((status)); then
+		for log in "$root"/*/pair.log "$root"/*/*/init.log "$root"/*/*/run/dgx-fixture/*.log; do
+			if [[ -f "$log" ]]; then
+				printf '\n%s\n' "$log"
+				if [[ "$log" == */pair.log ]]; then
+					sed -n '1,55p' "$log"
+				else
+					tail -n 30 "$log"
+				fi
+			fi
+		done
+	fi
+	rm -rf -- "$root"
+}
+trap cleanup EXIT
+trap 'printf "Fixture failed at line %d (%s)\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+
+mount --make-rprivate /
+install -m 755 "$tools" "$root/pairing-tools"
+tools=$root/pairing-tools
+install -m 755 "$tools" /usr/sbin/ibdev2netdev
+install -m 755 "$go_binary" "$root/dgx"
+install -m 755 "$bus_binary" "$root/pairing-bus"
+install -m 755 /usr/sbin/netplan /usr/share/netplan/dgx-fixture-netplan
+cat >"$root/pairing-bus.conf" <<'DBUS'
+<busconfig>
+  <type>system</type>
+  <listen>unix:path=/run/dbus/system_bus_socket</listen>
+  <policy context="default">
+    <allow user="root"/>
+    <allow own="io.netplan.Netplan"/>
+    <allow own="org.freedesktop.systemd1"/>
+    <allow send_destination="*"/>
+    <allow receive_sender="*"/>
+  </policy>
+</busconfig>
+DBUS
+
+in_node() {
+	local dir=$1
+	shift
+	nsenter --target "$(cat "$dir/pid")" --mount --net --uts -- "$@"
+}
+
+init_node() {
+	local dir=$1 name=$2
+	mkdir -p "$dir"/{etc,home,lib,run/sshd,run/dbus,run/dgx-fixture}
+	cp -a /etc/. "$dir/etc/"
+	mkdir -p "$dir/etc/ssh" "$dir/etc/netplan" "$dir/etc/systemd/system/timers.target.wants"
+	printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$name" >"$dir/etc/hosts"
+	printf 'dgx-test ALL=(ALL) NOPASSWD: ALL\n' >"$dir/etc/sudoers.d/dgx-fixture"
+	chmod 440 "$dir/etc/sudoers.d/dgx-fixture"
+	for key in "$dir"/etc/ssh/ssh_host_*; do [[ ! -e "$key" ]] || rm -- "$key"; done
+	ssh-keygen -q -t ed25519 -N '' -f "$dir/etc/ssh/ssh_host_ed25519_key"
+	mkdir -m 700 "$dir/home/.ssh"
+	ssh-keygen -q -t ed25519 -N '' -f "$dir/home/.ssh/id_ed25519"
+	printf 'retained=before-pair\n' >"$dir/home/.spark-pair-state"
+	chmod 640 "$dir/home/.spark-pair-state"
+	chown -R dgx-test:dgx-test "$dir/home"
+
+	unshare --mount --uts --net --fork --kill-child bash -euc '
+		dir=$1 name=$2 tools=$3 root=$4
+		mount --bind "$dir/etc" /etc
+		mount --bind "$dir/lib" /var/lib
+		mount --bind "$dir/run" /run
+		mount --bind "$dir/home" /home/dgx-test
+		mount -t sysfs sysfs /sys
+		for command in systemctl systemd-run netplan; do
+			mount --bind "$tools" "$(command -v "$command")"
+		done
+		hostname "$name"
+		sysctl -qw "net.ipv4.ping_group_range=0 2147483647"
+		passwd -d dgx-test >/dev/null
+		dbus-daemon --config-file="$root/pairing-bus.conf" --fork --nopidfile --print-pid=1 >/run/dgx-fixture/daemon.pid
+		"$root/pairing-bus" >/run/dgx-fixture/bus.log 2>&1 &
+		echo "$!" >/run/dgx-fixture/bus.pid
+		for ((i=0; i<50; i++)); do
+			[[ ! -e /run/dgx-fixture/bus-ready ]] || break
+			sleep .1
+		done
+		[[ -e /run/dgx-fixture/bus-ready ]]
+		echo "$$" >"$dir/pid"
+		exec sleep 180
+	' pairing "$dir" "$name" "$tools" "$root" >"$dir/init.log" 2>&1 &
+	workers+=("$!")
+	for ((i=0; i<100; i++)); do
+		[[ ! -s "$dir/pid" ]] || return 0
+		sleep .1
+	done
+	return 1
+}
+
+connect_nodes() {
+	local head=$1 peer=$2 name=$3
+	ip link add fixture-head type veth peer name fixture-peer
+	ip link set fixture-head netns "$(cat "$head/pid")"
+	ip link set fixture-peer netns "$(cat "$peer/pid")"
+	in_node "$head" ip link set fixture-head name "$name"
+	in_node "$peer" ip link set fixture-peer name "$name"
+	in_node "$head" ip link set "$name" up
+	in_node "$peer" ip link set "$name" up
+}
+
+add_roce_inventory() {
+	local dir=$1
+	mkdir -p "$dir/sys-rail/device/infiniband/mlx5_0"
+	# Keep packet and link state real while supplying the missing PCI inventory.
+	in_node "$dir" bash -euc '
+		device=$(readlink -f /sys/class/net/fixture-rail)
+		for field in address carrier flags mtu; do
+			touch "$1/$field"
+			mount --bind "$device/$field" "$1/$field"
+		done
+		mount --rbind "$1" "$device"
+	' pairing "$dir/sys-rail"
+}
+
+start_ssh() {
+	local dir=$1 remote=$2 remote_addr=$3
+	install -m 600 -o dgx-test -g dgx-test "$remote/home/.ssh/id_ed25519.pub" "$dir/home/.ssh/authorized_keys"
+	printf '%s %s\n' "$remote_addr" "$(cat "$remote/etc/ssh/ssh_host_ed25519_key.pub")" >"$dir/home/.ssh/known_hosts"
+	chown dgx-test:dgx-test "$dir/home/.ssh/known_hosts"
+	chmod 600 "$dir/home/.ssh/known_hosts"
+	cat >"$dir/etc/dgx-fixture-sshd" <<EOF
+ListenAddress 0.0.0.0
+HostKey /etc/ssh/ssh_host_ed25519_key
+PidFile /run/sshd.pid
+PasswordAuthentication no
+PermitRootLogin no
+UsePAM no
+SetEnv PATH=/opt/oracle/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ForceCommand /run/dgx-fixture/peer-command
+EOF
+	install -m 755 "$tools" "$dir/run/dgx-fixture/peer-command"
+	in_node "$dir" /usr/sbin/sshd -f /etc/dgx-fixture-sshd -E /run/dgx-fixture/sshd.log
+}
+
+artifact_summary() {
+	local dir=$1
+	# Versions, timestamps, newly generated keys and run IDs vary by execution.
+	sed -E '/^(paired_at|script_version)=/d' "$dir/home/.spark-pair-state" | sort
+	cat "$dir/etc/hosts"
+	if [[ "$layout" == direct ]]; then
+		# The two implementations identify their own generated file.
+		sed '1s/^# Managed by \(spark-pair-setup\|dgx\) direct mesh$/# Managed direct mesh/' "$dir/etc/netplan/40-spark-direct.yaml"
+	elif [[ "$layout" == switched ]]; then
+		cat "$dir/etc/netplan/40-cx7.yaml"
+	fi
+}
+
+retry_accepted_pair() {
+	local head=$1 peer=$2 log=$3 recovery=$4
+	shift 4
+	local logdir=$head/home/.spark-pair-logs
+	local record run decision status=0
+	record=$(find "$logdir" -maxdepth 1 -name 'decision-*')
+	read -r run decision <"$record"
+	[[ "$run" =~ ^[a-f0-9]{32}$ && "$decision" == accepted ]]
+	[[ -d "$logdir/accepted-$run" && -f "$peer/home/.spark-pair-logs/run-$run/prepared" ]]
+	if [[ "$layout" == direct ]]; then
+		[[ -f "$head/lib/spark-pair-mesh/accepted-$run" && ! -e "$head/lib/spark-pair-mesh/active" ]]
+	fi
+	printf '\nRecover while peer commit is unavailable\n' >>"$log"
+	in_node "$head" timeout 20s runuser -u dgx-test -- "$@" "$recovery" "$run" >>"$log" 2>&1 || status=$?
+	[[ "$status" == 1 && $(cat "$record") == "$run accepted" && -d "$logdir/accepted-$run" ]]
+	rm "$peer/run/dgx-fixture/reject-commit"
+	printf '\nRecover after the peer can commit\n' >>"$log"
+	in_node "$head" timeout 20s runuser -u dgx-test -- "$@" "$recovery" "$run" >>"$log" 2>&1
+	[[ ! -e "$logdir/accepted-$run" ]]
+}
+
+run_pair() {
+	local entry=$1
+	shift
+	local dir=$root/$entry head=$root/$entry/head peer=$root/$entry/peer
+	local head_addr=192.0.2.11 peer_addr=192.0.2.12 result=0 expected=0
+	local -a layout_flags=()
+	if [[ "$layout" != switched ]]; then layout_flags=("--$layout"); fi
+	mkdir "$dir"
+	init_node "$head" spark-one
+	init_node "$peer" spark-two
+	connect_nodes "$head" "$peer" fixture-lan
+	connect_nodes "$head" "$peer" fixture-rail
+	for node in "$head" "$peer"; do
+		in_node "$node" ip link set lo up
+		add_roce_inventory "$node"
+	done
+	in_node "$head" ip addr add "$head_addr/24" dev fixture-lan
+	in_node "$peer" ip addr add "$peer_addr/24" dev fixture-lan
+	if [[ "$layout" == existing-fabric ]]; then
+		in_node "$head" ip addr add 198.51.100.11/24 dev fixture-rail
+		in_node "$peer" ip addr add 198.51.100.12/24 dev fixture-rail
+	fi
+	start_ssh "$head" "$peer" "$peer_addr"
+	start_ssh "$peer" "$head" "$head_addr"
+	for node in "$head" "$peer"; do
+		cp -a "$node/home/.ssh" "$node/before-ssh"
+		cp -a "$node/home/.spark-pair-state" "$node/before-state"
+		cp "$node/etc/hosts" "$node/before-hosts"
+		in_node "$node" ip -o -4 address show dev fixture-rail >"$node/before-rail"
+		in_node "$node" cat /sys/class/net/fixture-rail/mtu >"$node/before-mtu"
+	done
+	if [[ "$vote" == reject ]]; then
+		touch "$peer/run/dgx-fixture/reject-vote"
+		expected=1
+	elif [[ "$vote" == commit-retry ]]; then
+		touch "$peer/run/dgx-fixture/reject-commit"
+		expected=1
+	fi
+	in_node "$head" timeout 70s runuser -u dgx-test -- env DGX_LIVE_SSH=0 \
+		PATH=/opt/oracle/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+		"$@" pair "$peer_addr" "${layout_flags[@]}" >"$dir/pair.log" 2>&1 || result=$?
+	[[ $result == "$expected" ]]
+	if [[ "$vote" == commit-retry ]]; then
+		local recovery=recover
+		if [[ "$entry" == oracle ]]; then recovery=_rollback-local; fi
+		retry_accepted_pair "$head" "$peer" "$dir/pair.log" "$recovery" "$@"
+	fi
+	local decision run record coordinator_run
+	local alias_suffix=mgmt
+	if [[ "$layout" == switched ]]; then alias_suffix=cx0; fi
+	for node in "$head" "$peer"; do
+		local logdir=$node/home/.spark-pair-logs
+		[[ ! -e "$logdir/active" ]]
+		# The reference leaves its script after a rejected vote. Go retires it once rollback succeeds.
+		if [[ "$entry" == go || "$vote" != reject ]]; then
+			[[ -z $(find "$logdir" -maxdepth 1 -name 'peer.*' -print -quit) ]]
+		fi
+		record=$(find "$logdir" -maxdepth 1 -name 'decision-*')
+		[[ -n "$record" ]]
+		read -r run decision <"$record"
+		[[ "$run" =~ ^[a-f0-9]{32}$ && "$record" == "$logdir/decision-$run" ]]
+		if [[ "$node" == "$head" ]]; then coordinator_run=$run; else [[ "$run" == "$coordinator_run" ]]; fi
+		if [[ "$vote" != reject ]]; then
+			[[ "$decision" == 'accepted done' ]]
+			grep -Fxq 'roster=spark-one=1 spark-two=2' "$node/home/.spark-pair-state"
+			grep -Fq "spark-one-$alias_suffix" "$node/home/.ssh/known_hosts"
+			grep -Fq "spark-two-$alias_suffix" "$node/home/.ssh/known_hosts"
+			artifact_summary "$node" >"$node/summary"
+		else
+			[[ "$decision" == abort ]]
+			cmp "$node/before-state" "$node/home/.spark-pair-state"
+			[[ $(stat -c %a "$node/home/.spark-pair-state") == 640 ]]
+			diff -r "$node/before-ssh" "$node/home/.ssh"
+			cmp "$node/before-hosts" "$node/etc/hosts"
+			[[ ! -e "$node/etc/netplan/40-spark-direct.yaml" ]]
+			[[ ! -e "$node/etc/netplan/40-cx7.yaml" ]]
+			[[ ! -e "$node/lib/spark-pair-mesh/active" ]]
+		fi
+		if [[ "$vote" == reject || "$layout" == existing-fabric ]]; then
+			in_node "$node" ip -o -4 address show dev fixture-rail | cmp "$node/before-rail" -
+			in_node "$node" cat /sys/class/net/fixture-rail/mtu | cmp "$node/before-mtu" -
+		fi
+	done
+	if [[ "$vote" != reject ]]; then
+		cmp "$head/home/.spark-pair-state" "$peer/home/.spark-pair-state"
+	else
+		grep -Fxq 'roster=spark-one=1 spark-two=2' "$peer/home/rejected-vote-state"
+		for attempt in 1 2; do
+			printf '\nRecovery attempt %s\n' "$attempt" >>"$dir/pair.log"
+			in_node "$head" timeout 20s runuser -u dgx-test -- "$@" _rollback-local "$coordinator_run" --coordinator \
+				>>"$dir/pair.log" 2>&1
+		done
+		[[ ! -e "$head/home/.spark-pair-logs/active" && ! -e "$peer/home/.spark-pair-logs/active" ]]
+	fi
+}
+
+check_privileged_mtu() {
+	local node=$root/go/head helper=$root/dgx-apply-mtu config=$root/go/head/etc/netplan/40-spark-direct.yaml
+	local token=12345678-9abc-4def-a123-456789abcdef stale=12345678-9abc-4def-b123-456789abcdef before
+	install -m 755 "$root/dgx" "$helper"
+	cp -p "$config" "$root/mtu-before"
+	before=$(in_node "$node" cat /sys/class/net/fixture-rail/mtu)
+	local -a elevated=(runuser -u dgx-test -- sudo -- "$helper")
+	[[ $(in_node "$node" "${elevated[@]}" version direct) == 3 ]]
+	in_node "$node" "${elevated[@]}" begin "$token"
+	in_node "$node" "${elevated[@]}" apply "$token" 1600 persist
+	[[ $(in_node "$node" cat /sys/class/net/fixture-rail/mtu) == 1600 ]]
+	grep -Fxq '      mtu: 1600' "$config"
+	if in_node "$node" "${elevated[@]}" restore "$stale"; then return 1; fi
+	[[ $(in_node "$node" cat /sys/class/net/fixture-rail/mtu) == 1600 ]]
+	in_node "$node" "${elevated[@]}" restore "$token"
+	in_node "$node" "${elevated[@]}" restore "$token"
+	[[ $(in_node "$node" cat /sys/class/net/fixture-rail/mtu) == "$before" ]]
+	cmp "$root/mtu-before" "$config"
+	[[ $(stat -c '%a:%u:%g:%y' "$config") == "$(stat -c '%a:%u:%g:%y' "$root/mtu-before")" ]]
+}
+
+run_pair oracle bash "$oracle"
+run_pair go "$root/dgx"
+if [[ "$vote" != reject ]]; then
+	for rank in head peer; do diff -u "$root/oracle/$rank/summary" "$root/go/$rank/summary"; done
+fi
+if [[ "$layout" == direct && "$vote" == accept ]]; then
+	check_privileged_mtu >>"$root/go/pair.log" 2>&1
+fi
