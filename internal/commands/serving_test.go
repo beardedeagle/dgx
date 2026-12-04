@@ -965,96 +965,42 @@ func TestGatewayDisabledSkipsDocker(t *testing.T) {
 }
 
 func TestGatewayPlatformReject(t *testing.T) {
-	releaseHeld(t)
-	home := t.TempDir()
-	t.Setenv("HOME", home)
 	f := newFakeServe()
 	baseRun := f.runFn
 	f.runFn = func(name string, args []string, env map[string]string, stdin []byte) (string, string, int, error) {
-		if name == "docker" {
-			for _, a := range args {
-				if strings.Contains(a, "Architecture") {
-					return "linux/amd64\n", "", 0, nil
-				}
-			}
-			for _, a := range args {
-				if strings.Contains(a, "Config.Labels") {
-					return baseRun(name, args, env, stdin)
-				}
-			}
+		if name == "docker" && slices.Contains(args, "{{.Os}}/{{.Architecture}}") {
+			return "linux/amd64\n", "", 0, nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "run" {
+			t.Fatal("ran the gateway image before rejecting its platform")
 		}
 		return baseRun(name, args, env, stdin)
 	}
-	env := testServeEnv(home)
-	// S8: provide a valid private dir with exactly three server files so
-	// validation reaches the platform check.
-	certDir := t.TempDir()
-	for _, name := range []string{"server.crt", "server.key", "client-ca.crt"} {
-		path := certDir + "/" + name
-		if err := os.WriteFile(path, []byte("dummy"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-	}
+
+	certDir, clientDir := t.TempDir(), t.TempDir()
 	if err := os.Chmod(certDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(certDir+"/server.key", 0o600); err != nil {
+	env := testServeEnv(t.TempDir())
+	env.rayMTLS, env.rayMTLSDir, env.rayMTLSName = "1", certDir, "test"
+	env.rayClientCert = filepath.Join(clientDir, "client.crt")
+	env.rayClientKey = filepath.Join(clientDir, "client.key")
+	if err := makeTestCert(env.rayClientCert, env.rayClientKey); err != nil {
 		t.Fatal(err)
 	}
-	clientDir := t.TempDir()
-	clientCert := clientDir + "/client.crt"
-	clientKey := clientDir + "/client.key"
-	if err := os.WriteFile(clientCert, []byte("dummy"), 0o644); err != nil {
+	if err := makeTestCert(filepath.Join(certDir, "server.crt"), filepath.Join(certDir, "server.key")); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(clientKey, []byte("dummy"), 0o600); err != nil {
+	clientCA, err := os.ReadFile(env.rayClientCert)
+	if err != nil {
 		t.Fatal(err)
 	}
-	// Use a self-signed pair that loads via TLS; the fake docker will fail
-	// earlier on openssl only when present, so dummy PEM is enough for the
-	// platform path (LoadX509KeyPair is stubbed via file content check?
-	// Instead, use real files that will fail TLS load only if invalid,
-	// but the platform check comes after cert pairing, so provide
-	// empty files and let the platform error take precedence by making
-	// pairing succeed via a valid ephemeral cert is complex; for this
-	// test we provide the three files and let the pairing be skipped
-	// by making cert files dummy PEM that fails pairing, so we need
-	// valid certs. Generate a quick self-signed via tls is heavy; use
-	// the fact that platform check is after pairing, so we need valid
-	// certs to reach it. Use the test's approach: make cert files empty
-	// and expect the pairing error to be considered, but the test wants
-	// platform error. To reach platform, provide valid dummy certs that
-	// pass pairing: use empty PEM that fails, so test would fail.
-	// Instead, set env to use the temp files and rely on the fake's
-	// docker to return platform amd64; the pairing will fail before,
-	// so we need to make pairing pass. Use a minimal valid cert generated
-	// via encoding/pem of a real cert? Simplify: use the same files but
-	// expect platform error after pairing; to make pairing pass, we
-	// generate a real keypair via crypto/tls is too heavy. For now,
-	// use the existing fake: the test's earlier logic expected the
-	// validation to be minimal (no pairing), so with new validation it
-	// will fail at dir check. To keep the test focused on platform,
-	// we provide the dir with three files and dummy certs, and let
-	// the pairing step be bypassed by making the fake's localRun for
-	// openssl succeed and the TLS load be mocked? The pairing uses
-	// tls.LoadX509KeyPair which will fail on dummy files. To avoid,
-	// we make the cert files contain a malformed PEM that will cause
-	// TLS load to fail, but we want platform error instead. So we
-	// need to make TLS load succeed. Use a real self-signed cert
-	// generated in-test via helper.
-	_ = clientCert
-	_ = clientKey
-	env.rayMTLS, env.rayMTLSDir, env.rayMTLSName = "1", certDir, "ray.example"
-	env.rayClientCert, env.rayClientKey = clientCert, clientKey
-	// Generate a real self-signed pair for pairing to succeed.
-	if err := makeTestCert(clientCert, clientKey); err != nil {
+	if err := os.WriteFile(filepath.Join(certDir, "client-ca.crt"), clientCA, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := makeTestCert(certDir+"/server.crt", certDir+"/server.key"); err != nil {
-		t.Fatal(err)
-	}
-	_, err := rayGatewayPrepare(f, env, t.TempDir())
-	if err == nil || !strings.Contains(err.Error(), "Ray gateway image must support Linux ARM64") {
+
+	_, err = rayGatewayPrepare(f, env, t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "Ray gateway image must support Linux ARM64: linux/amd64") {
 		t.Errorf("err = %v", err)
 	}
 }
@@ -1437,7 +1383,7 @@ func TestServingCommitRefusesWrongName(t *testing.T) {
 	}
 }
 
-// makeTestCert generates a self-signed cert/key pair for S8 tests.
+// makeTestCert writes a self-signed TLS certificate and its private key.
 func makeTestCert(certPath, keyPath string) error {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {

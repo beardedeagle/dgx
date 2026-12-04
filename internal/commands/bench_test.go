@@ -456,18 +456,17 @@ func TestAutotuneExistingFabricBlocked(t *testing.T) {
 	}
 }
 
-func TestMtuWinnerNetplanFragment(t *testing.T) {
-	// The winner's persistent form is the rendered netplan fragment; live
-	// application goes through the MTU helper, so the fragment shape is
-	// what this test pins.
-	frag, err := fabric.RenderNetplan("192.168", 1, []string{"enP1p2s0"}, "9000")
-	if err != nil {
-		t.Fatalf("RenderNetplan: %v", err)
+func TestMTUControlApplyLocalPersistence(t *testing.T) {
+	const token = "12345678-9abc-4def-a123-456789abcdef"
+	r := &fakeRunner{}
+	if err := mtuControlApply(r, nil, "local", token, 1500, false); err != nil {
+		t.Fatalf("apply trial MTU: %v", err)
 	}
-	if !strings.Contains(frag, "mtu: 9000") {
-		t.Errorf("fragment missing winner mtu:\n%s", frag)
+	assertArgv(t, r, "sudo", 0, "-n", installedDGXPath, mtuCommand, "apply", token, "1500")
+	if err := mtuControlApply(r, nil, "local", token, 9000, true); err != nil {
+		t.Fatalf("apply winning MTU: %v", err)
 	}
-	_ = fakeBenchRunner()
+	assertArgv(t, r, "sudo", 1, "-n", installedDGXPath, mtuCommand, "apply", token, "9000", "persist")
 }
 
 func TestSweepPlanEnvDefaults(t *testing.T) {

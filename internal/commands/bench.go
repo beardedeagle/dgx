@@ -1991,10 +1991,14 @@ func mtuControlCommit(r runner, tr *tx.Tx, node, token string) error {
 	return nil
 }
 
-// mtuControlApply invokes the helper's apply (live + optional persist).
+// mtuControlApply applies the MTU live and writes it to Netplan when requested.
 func mtuControlApply(r runner, tr *tx.Tx, node, token string, mtu int, persist bool) error {
+	args := []string{"apply", token, strconv.Itoa(mtu)}
+	if persist {
+		args = append(args, "persist")
+	}
 	if node == "local" {
-		_, stderr, code, err := r.localRun("sudo", mtuSudoArgs("apply", token, strconv.Itoa(mtu)), nil, nil)
+		_, stderr, code, err := r.localRun("sudo", mtuSudoArgs(args...), nil, nil)
 		if err != nil || code != 0 {
 			if stderr != "" {
 				return fmt.Errorf("failed to set MTU %d on %s: %s", mtu, node, strings.TrimSpace(stderr))
@@ -2002,10 +2006,6 @@ func mtuControlApply(r runner, tr *tx.Tx, node, token string, mtu int, persist b
 			return fmt.Errorf("failed to set MTU %d on %s", mtu, node)
 		}
 		return nil
-	}
-	args := []string{"apply", token, strconv.Itoa(mtu)}
-	if persist {
-		args = append(args, "persist")
 	}
 	if _, err := mtuPeerRun(tr, node, "provisional", args...); err != nil {
 		return fmt.Errorf("failed to set MTU %d on %s: %w", mtu, node, err)
