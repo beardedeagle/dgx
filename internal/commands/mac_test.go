@@ -267,21 +267,21 @@ func TestMACSSHShapes(t *testing.T) {
 		}
 	}
 	remote := deployRemote(argv, "/cert", "/key")
-	if !strings.Contains(remote, `exec env SPARK_API_CLIENT_CERT=/cert SPARK_API_CLIENT_KEY=/key `) || !strings.Contains(remote, `dgx`) {
+	if !strings.Contains(remote, `exec env DGX_API_CLIENT_CERT=/cert DGX_API_CLIENT_KEY=/key `) || !strings.Contains(remote, `dgx`) {
 		t.Errorf("remote = %q", remote)
 	}
 	remote = deployRemote(argv, "", "")
 	if remote != `exec $HOME/.local/bin/dgx `+shellJoinWords(argv) {
 		t.Errorf("remote no-certs = %q", remote)
 	}
-	t.Setenv("SPARK_MAC_API_KEY", "secret")
-	t.Setenv("SPARK_MAC_FOO", "x")
+	t.Setenv("DGX_MAC_API_KEY", "secret")
+	t.Setenv("DGX_MAC_FOO", "x")
 	env := macSSHEnv()
-	if _, ok := env["SPARK_MAC_API_KEY"]; ok {
-		t.Error("SPARK_MAC_API_KEY leaked into ssh env")
+	if _, ok := env["DGX_MAC_API_KEY"]; ok {
+		t.Error("DGX_MAC_API_KEY leaked into ssh env")
 	}
-	if _, ok := env["SPARK_MAC_FOO"]; ok {
-		t.Error("SPARK_MAC_FOO leaked into ssh env")
+	if _, ok := env["DGX_MAC_FOO"]; ok {
+		t.Error("DGX_MAC_FOO leaked into ssh env")
 	}
 }
 

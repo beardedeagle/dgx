@@ -99,7 +99,7 @@ func peerControlPath(target string) string {
 	home, _ := os.UserHomeDir()
 	name := strings.ReplaceAll(target, " ", "_")
 	name = strings.ReplaceAll(name, "/", "_")
-	return filepath.Join(home, ".spark-pair-logs", "control-"+name)
+	return filepath.Join(tx.LogDirFor(home), "control-"+name)
 }
 
 func pairPeerHostname(target string) (string, bool) {
@@ -159,7 +159,7 @@ func stagePeerBinaryWithRecovery(target string, tr *tx.Tx) (dgxPath string, stag
 	if err != nil {
 		return "", err
 	}
-	logDir := strings.TrimSuffix(home, "\n") + "/.spark-pair-logs"
+	logDir := strings.TrimSuffix(home, "\n") + "/" + tx.LogDirName
 	var token [16]byte
 	if _, err := rand.Read(token[:]); err != nil {
 		return "", fmt.Errorf("commands: peer stage %s: random identifier: %w", target, err)
@@ -348,7 +348,7 @@ var peerStageDirName = regexp.MustCompile(`^peer\.dgx[0-9a-f]{32}$`)
 
 func validPeerStageDir(dir string) bool {
 	return filepath.IsAbs(dir) && filepath.Clean(dir) == dir &&
-		filepath.Base(filepath.Dir(dir)) == ".spark-pair-logs" &&
+		filepath.Base(filepath.Dir(dir)) == tx.LogDirName &&
 		peerStageDirName.MatchString(filepath.Base(dir)) && !strings.ContainsAny(dir, "\n\r\x00")
 }
 
@@ -509,7 +509,7 @@ func PrepareRound(tr *tx.Tx, stderr io.Writer) int {
 		run = peerRunBinaryTTY
 	}
 	started := time.Now()
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	for _, target := range stagedPeerTargets() {
 		code, err := run(target, tr.RunID, base, nil, io.Discard, stderr, peerStaged[target], "_prepare-commit")
 		if err != nil || code != 0 {
@@ -557,7 +557,7 @@ func commitRound(r runner, tr *tx.Tx, stderr io.Writer) int {
 	if tty {
 		run = peerRunBinaryTTY
 	}
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	failed := guardErr != nil
 	for _, target := range stagedPeerTargets() {
 		code, err := run(target, tr.RunID, base, nil, io.Discard, stderr, peerStaged[target], "_commit-local")

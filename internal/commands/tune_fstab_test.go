@@ -17,7 +17,7 @@ const fstabPath = "/etc/fstab"
 func runTuneFstab(t *testing.T, f *fakeRunner) (code int, out, serr, runDir string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	defer func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()
@@ -78,7 +78,7 @@ func TestTuneFstabHappyRewriteRemount(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code = %d stderr %q", code, serr)
 	}
-	wantOut := "Updated fstab; backup at " + filepath.Join(os.Getenv("HOME"), ".spark-pair-logs", "baseline-fstab") + ".\n" +
+	wantOut := "Updated fstab; backup at " + filepath.Join(os.Getenv("HOME"), ".dgx-logs", "baseline-fstab") + ".\n" +
 		"noatime set on / in fstab and the live mount.\n" +
 		"Access-time updates are disabled. Existing discard and fstrim settings are unchanged.\n"
 	if out != wantOut {
@@ -88,7 +88,7 @@ func TestTuneFstabHappyRewriteRemount(t *testing.T) {
 		f.writes[1].Path != fstabPath || string(f.writes[1].Content) != fstabAlreadyNoatime {
 		t.Fatalf("writes = %v, want staged validation then rewritten fstab", f.writes)
 	}
-	original, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".spark-pair-logs", "baseline-fstab", "before"))
+	original, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".dgx-logs", "baseline-fstab", "before"))
 	if err != nil || string(original) != fstabNeedsRewrite {
 		t.Fatalf("fstab baseline = %q: %v", original, err)
 	}
@@ -247,7 +247,7 @@ func TestTuneFstabStagedVerifyFailure(t *testing.T) {
 	if !strings.Contains(serr, "edited fstab failed 'findmnt --verify'; configuration not applied.") {
 		t.Errorf("stderr = %q, want staged-verify die text", serr)
 	}
-	baseline := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs", "baseline-fstab", "before")
+	baseline := filepath.Join(os.Getenv("HOME"), ".dgx-logs", "baseline-fstab", "before")
 	if data, err := os.ReadFile(baseline); err != nil || string(data) != fstabNeedsRewrite {
 		t.Fatalf("missing fstab baseline after validation failure: %q, %v", data, err)
 	}
@@ -297,7 +297,7 @@ func TestTuneFstabSymlink(t *testing.T) {
 	if !strings.Contains(journal, tx.SnapshotName(fstabPath)) || !strings.Contains(journal, tx.SnapshotName(real)) {
 		t.Errorf("journal = %q, want link and referent restore inverses", journal)
 	}
-	logDir := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs")
+	logDir := filepath.Join(os.Getenv("HOME"), ".dgx-logs")
 	if _, err := os.Stat(filepath.Join(logDir, "baseline-fstab", "metadata.json")); err != nil {
 		t.Errorf("baseline-fstab missing: %v", err)
 	}

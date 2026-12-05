@@ -12,7 +12,7 @@ import (
 // testLogDir creates a temp log directory for a test.
 func testLogDir(t *testing.T) string {
 	t.Helper()
-	return filepath.Join(t.TempDir(), ".spark-pair-logs")
+	return filepath.Join(t.TempDir(), ".dgx-logs")
 }
 
 func TestArmCreatesRunAndRecords(t *testing.T) {

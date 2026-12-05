@@ -25,7 +25,7 @@ var rocePeerNames = func() []string {
 }
 
 var rocePeerPrepare = func(tr *tx.Tx, target string) (string, error) {
-	return peerPrepareReal(realRunner{}, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+	return peerPrepareReal(realRunner{}, tr, target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")))
 }
 
 var rocePeerRunPlan = func(target, runID, base, dgxPath string) error {
@@ -74,8 +74,8 @@ func RoCEIPv4Restore(stdout, stderr io.Writer) int {
 }
 
 var (
-	roceFabricIPPattern = regexp.MustCompile(`(?m)^export SPARK_FABRIC_IP[0-9]+="([0-9.]+)"$`)
-	roceHeadPattern     = regexp.MustCompile(`(?m)^export SPARK_NODE_INDEX=("1"|1)$`)
+	roceFabricIPPattern = regexp.MustCompile(`(?m)^export DGX_FABRIC_IP[0-9]+="([0-9.]+)"$`)
+	roceHeadPattern     = regexp.MustCompile(`(?m)^export DGX_NODE_INDEX=("1"|1)$`)
 	roceDevicePattern   = regexp.MustCompile(`^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,14}$`)
 	roceMACPattern      = regexp.MustCompile(`^(?:[0-9a-f]{2}:){5}[0-9a-f]{2}$`)
 	rocePriorPattern    = regexp.MustCompile(`(?m)^# ([A-Za-z0-9_-][A-Za-z0-9_.-]{0,14}) ((?:[0-9a-f]{2}:){5}[0-9a-f]{2}) ([01])$`)
@@ -340,7 +340,7 @@ func roceIPv4Only(r runner, args []string, stdout, stderr io.Writer) int {
 	if err != nil || !roceHeadPattern.MatchString(string(envRaw)) {
 		return requireFail(stderr, "run roce-ipv4-only from the paired head")
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -379,7 +379,7 @@ func roceIPv4Only(r runner, args []string, stdout, stderr io.Writer) int {
 	}
 	// Head preflight (the oracle's roce_ipv4_plan apply on the head), then
 	// peer prepare + peer plan for every peer before the head mutates.
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	var targets []string
 	peerPaths := map[string]string{}
 	for _, peer := range peers {
@@ -485,7 +485,7 @@ func roceIPv4LocalApply(r runner, tr *tx.Tx, rows []sysctl.RoCEIPv4Row, plan tun
 }
 
 func roceIPv4Restore(r runner, stdout, stderr io.Writer) int {
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1

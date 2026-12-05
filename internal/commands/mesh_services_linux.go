@@ -71,7 +71,7 @@ func meshRootStartProbe(id, dir string) error {
 	uid, uidErr := strconv.ParseUint(os.Getenv("SUDO_UID"), 10, 32)
 	gid, gidErr := strconv.ParseUint(os.Getenv("SUDO_GID"), 10, 32)
 	if uidErr != nil || gidErr != nil || uid == 0 || !filepath.IsAbs(dir) || dir != filepath.Clean(dir) ||
-		filepath.Base(dir) != "run-"+id || filepath.Base(filepath.Dir(dir)) != ".spark-pair-logs" {
+		filepath.Base(dir) != "run-"+id || filepath.Base(filepath.Dir(dir)) != tx.LogDirName {
 		return fmt.Errorf("invalid mesh probe owner or run directory")
 	}
 	for _, path := range []string{filepath.Dir(dir), dir} {

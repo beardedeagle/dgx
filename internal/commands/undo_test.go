@@ -123,14 +123,14 @@ func TestUndoServingRestoreRoundTrip(t *testing.T) {
 	// carries the previous name (no docker calls).
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	logDir := tx.LogDirFor(home)
 	tr, err := tx.Arm(logDir, "")
 	if err != nil {
 		t.Fatalf("Arm: %v", err)
 	}
 	defer tr.Release()
-	t.Setenv("SPARK_RUN_ID", tr.RunID)
+	t.Setenv("DGX_RUN_ID", tr.RunID)
 	saved := map[string]any{
 		"service": "vllm",
 		"txid":    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -171,7 +171,7 @@ func TestUndoRestoreGovernorRejectsNonGovernorPath(t *testing.T) {
 func TestUndoNCCLDiscardStageRejectsMismatch(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	t.Setenv("DGX_RUN_ID", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	var out, serr bytes.Buffer
 	if code := Undo([]string{"nccl_discard_stage", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, &out, &serr); code != 1 {
 		t.Fatalf("code = %d, want 1 on run mismatch", code)
@@ -182,7 +182,7 @@ func TestUndoNCCLDiscardStageEmptyDir(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	id := "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-	t.Setenv("SPARK_RUN_ID", id)
+	t.Setenv("DGX_RUN_ID", id)
 	dir := filepath.Join(home, ".local", "share", "spark-pair-nccl", "builds", id)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
@@ -220,7 +220,7 @@ func TestUndoPolicyStateBad(t *testing.T) {
 func TestUndoMTURollbackBadID(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "bad")
+	t.Setenv("DGX_RUN_ID", "bad")
 	var out, serr bytes.Buffer
 	if code := Undo([]string{"mtu_rollback"}, &out, &serr); code != 1 {
 		t.Fatalf("code = %d, want 1 on bad run id", code)
@@ -240,7 +240,7 @@ func TestUndoRollbackPeerReusesStagedExecutable(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USER", "spark-test")
 	const runID = "0123456789abcdef0123456789abcdef"
-	const path = "/home/spark/.spark-pair-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx"
+	const path = "/home/spark/.dgx-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx"
 	original := sshRun
 	t.Cleanup(func() { sshRun = original })
 	var calls int
@@ -271,13 +271,13 @@ func TestUndoRollbackPeerReusesStagedExecutable(t *testing.T) {
 func TestUndoServingRestoreKeepsParentLock(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	logDir := tx.LogDirFor(home)
 	tr, err := tx.Arm(logDir, "")
 	if err != nil {
 		t.Fatalf("Arm: %v", err)
 	}
-	t.Setenv("SPARK_RUN_ID", tr.RunID)
+	t.Setenv("DGX_RUN_ID", tr.RunID)
 	saved := map[string]any{
 		"service": "vllm",
 		"txid":    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",

@@ -36,27 +36,27 @@ import (
 //   - OS-level fingerprint/hostkey capture reads through ssh output
 //     capture, not file redirection to $RUN_DIR.
 
-// restoreBase mirrors restore_base: SPARK_BASE, then state base, then the
+// restoreBase mirrors restore_base: DGX_BASE, then state base, then the
 // first two octets of the recorded FABRIC_IP0. The winner is exported as
-// SPARK_BASE so later rfc1918 picks and ssh refreshes keep this base.
+// DGX_BASE so later rfc1918 picks and ssh refreshes keep this base.
 func restoreBase() string {
-	if base := os.Getenv("SPARK_BASE"); base != "" {
+	if base := os.Getenv("DGX_BASE"); base != "" {
 		return base
 	}
 	if base := stateGet("base"); base != "" {
-		_ = os.Setenv("SPARK_BASE", base)
+		_ = os.Setenv("DGX_BASE", base)
 		return base
 	}
 	if raw, err := os.ReadFile(filepath.Join(os.Getenv("HOME"), ".spark-fabric.env")); err == nil {
 		for _, line := range strings.Split(string(raw), "\n") {
-			if !strings.HasPrefix(line, "export SPARK_FABRIC_IP0=\"") {
+			if !strings.HasPrefix(line, "export DGX_FABRIC_IP0=\"") {
 				continue
 			}
-			ip := strings.TrimSuffix(strings.TrimPrefix(line, "export SPARK_FABRIC_IP0=\""), "\"")
+			ip := strings.TrimSuffix(strings.TrimPrefix(line, "export DGX_FABRIC_IP0=\""), "\"")
 			parts := strings.Split(ip, ".")
 			if len(parts) >= 2 {
 				base := parts[0] + "." + parts[1]
-				_ = os.Setenv("SPARK_BASE", base)
+				_ = os.Setenv("DGX_BASE", base)
 				return base
 			}
 		}
@@ -431,14 +431,14 @@ func stateSyncPeers(r runner, tr *tx.Tx, mtuLAN map[string]string, stdout, stder
 			target = clusterTransferHost(peer, hostsFile(), direct)
 		}
 		if _, ok := peerStaged[target]; !ok {
-			dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+			dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")))
 			if err != nil {
 				return err
 			}
 			peerStaged[target] = dgxPath
 		}
 		dgxPath := peerStaged[target]
-		code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
+		code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")),
 			bytes.NewReader(raw), io.Discard, nil, dgxPath, "_state-publish", digest)
 		if err != nil || code != 0 {
 			return fmt.Errorf("commands: state sync %s: _state-publish (exit %d): %w", target, code, err)
@@ -480,14 +480,14 @@ func ncclEnvRefreshCluster(r runner, tr *tx.Tx, parsed fabric.ParsedIfaces, peer
 	// Reuse the staged management routes because rollback can remove fabric addresses.
 	for _, target := range peers {
 		if _, ok := peerStaged[target]; !ok {
-			dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+			dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")))
 			if err != nil {
 				return err
 			}
 			peerStaged[target] = dgxPath
 		}
 		dgxPath := peerStaged[target]
-		code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
+		code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")),
 			nil, io.Discard, nil, dgxPath, "_refresh-env")
 		if err != nil || code != 0 {
 			return fmt.Errorf("commands: nccl env refresh %s: _refresh-env (exit %d): %w", target, code, err)
@@ -515,14 +515,14 @@ func selfOrchestrate(r runner, flags PairFlags, node int, parsed fabric.ParsedIf
 	}
 	w.Printf("Detected %d Up interface(s): %s\n", len(parsed.Ifaces), strings.Join(parsed.Ifaces, " "))
 	base := restoreBase()
-	if flags.Rfc1918 && os.Getenv("SPARK_BASE") == "" {
+	if flags.Rfc1918 && os.Getenv("DGX_BASE") == "" {
 		picked, err := pickRfc1918Base(r, parsed.Ifaces)
 		if err != nil {
 			return requireFail(stderr, err.Error())
 		}
 		base = picked
-		if err := os.Setenv("SPARK_BASE", base); err != nil {
-			_, _ = fmt.Fprintf(stderr, "commands: pair: SPARK_BASE: %v\n", err)
+		if err := os.Setenv("DGX_BASE", base); err != nil {
+			_, _ = fmt.Fprintf(stderr, "commands: pair: DGX_BASE: %v\n", err)
 			return 1
 		}
 		w.Printf("Auto-selected private base: %s (subnets %s.100.0/24, %s.101.0/24, ...)\n", base, base, base)
@@ -680,7 +680,7 @@ func pairOrchestrate(r runner, flags PairFlags, tr *tx.Tx, parsedIfaces fabric.P
 				return 1
 			}
 			preflightTargets = append(preflightTargets, peer)
-			base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+			base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 			code, runErr := peerRunBinaryTTY(peer, tr.RunID, base, nil, io.Discard, nil, dgxPath, "_check-pair-network", layout)
 			if runErr != nil || code != 0 {
 				return requireFail(stderr, fmt.Sprintf("cannot use %s pairing on %s", layout, peer))
@@ -714,14 +714,14 @@ func pairOrchestrate(r runner, flags PairFlags, tr *tx.Tx, parsedIfaces fabric.P
 	}
 	w.Printf("Detected %d Up interface(s): %s\n", len(parsedIfaces.Ifaces), strings.Join(parsedIfaces.Ifaces, " "))
 	base := restoreBase()
-	if flags.Rfc1918 && os.Getenv("SPARK_BASE") == "" {
+	if flags.Rfc1918 && os.Getenv("DGX_BASE") == "" {
 		picked, err := pickRfc1918Base(r, parsedIfaces.Ifaces)
 		if err != nil {
 			return requireFail(stderr, err.Error())
 		}
 		base = picked
-		if err := os.Setenv("SPARK_BASE", base); err != nil {
-			_, _ = fmt.Fprintf(stderr, "commands: pair: SPARK_BASE: %v\n", err)
+		if err := os.Setenv("DGX_BASE", base); err != nil {
+			_, _ = fmt.Fprintf(stderr, "commands: pair: DGX_BASE: %v\n", err)
 			return 1
 		}
 		w.Printf("Auto-selected private base: %s (subnets %s.100.0/24, %s.101.0/24, ...)\n", base, base, base)
@@ -1007,7 +1007,7 @@ func provisionDirect(r runner, tr *tx.Tx, flags PairFlags, roster, hostname stri
 	if err != nil {
 		return err
 	}
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	for _, peer := range flags.Positional {
 		if _, err := peerPrepareForLayout(r, tr, peer, tr.RunID, base, "direct"); err != nil {
 			return err
@@ -1086,7 +1086,7 @@ func provisionDirect(r runner, tr *tx.Tx, flags PairFlags, roster, hostname stri
 			return err
 		}
 	}
-	if err := fabric.PlanDirectFabric(roster, tr.RunDir, os.Getenv("SPARK_BASE"), flags.MTU, fabric.DirectPrior{}, false); err != nil {
+	if err := fabric.PlanDirectFabric(roster, tr.RunDir, os.Getenv("DGX_BASE"), flags.MTU, fabric.DirectPrior{}, false); err != nil {
 		return err
 	}
 	read := func(file string, entry fabric.RosterEntry) (string, error) {
@@ -1217,7 +1217,7 @@ func registerExistingFabric(r runner, tr *tx.Tx, roster, hostname string, peers 
 	if err != nil {
 		return err
 	}
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	for _, e := range entries {
 		var inventory []byte
 		if e.Name == hostname {

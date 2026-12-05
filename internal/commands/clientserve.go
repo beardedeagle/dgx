@@ -37,7 +37,7 @@ func ClientServe(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return requireFail(stderr, "invalid client transaction")
 	}
 	token := args[0]
-	if err := serving.ValidateClientToken(token); err != nil || os.Getenv("SPARK_RUN_ID") != "" {
+	if err := serving.ValidateClientToken(token); err != nil || os.Getenv("DGX_RUN_ID") != "" {
 		return requireFail(stderr, "invalid client transaction")
 	}
 	var engine string

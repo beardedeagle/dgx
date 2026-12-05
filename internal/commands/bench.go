@@ -1262,7 +1262,7 @@ func autotuneCmd(r runner, stdout, stderr io.Writer) int {
 	if fabric.ExistingFabric(fabricLayout()) || r.fileExists("/etc/netplan/99-nvidia-sync-cluster.yaml") {
 		return requireFail(stderr, "the existing fabric owner controls MTU; use 'bench' to measure the current links")
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -1319,11 +1319,11 @@ func autotuneCmd(r runner, stdout, stderr io.Writer) int {
 		}
 	}
 	// Candidate / trial parsing from env.
-	candidatesRaw := os.Getenv("SPARK_MTU_CANDIDATES")
+	candidatesRaw := os.Getenv("DGX_MTU_CANDIDATES")
 	if candidatesRaw == "" {
 		candidatesRaw = "1500 9000"
 	}
-	trialsRaw := os.Getenv("SPARK_MTU_TRIALS")
+	trialsRaw := os.Getenv("DGX_MTU_TRIALS")
 	if trialsRaw == "" {
 		trialsRaw = "2"
 	}
@@ -1576,7 +1576,7 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 		for _, peer := range peers {
 			target := mtuManagementHost(peer)
 			if _, ok := peerStaged[target]; !ok {
-				dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+				dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")))
 				if err != nil {
 					_, _ = fmt.Fprintln(stderr, err.Error())
 					return 1
@@ -1829,7 +1829,7 @@ func measurePathScore(r runner, tr *tx.Tx, source, peer, dst, mode string, durat
 			return 0, fmt.Errorf("bench: peer %s not prepared", source)
 		}
 		var buf bytes.Buffer
-		code, runErr = peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
+		code, runErr = peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")),
 			nil, &buf, io.Discard, dgxPath, "_run-command", "provisional", "bench_iperf",
 			dst, strconv.Itoa(port), strconv.Itoa(duration), mode)
 		out = buf.String()
@@ -1898,7 +1898,7 @@ func mtuPeerRun(tr *tx.Tx, node, mode string, helperArgs ...string) (string, err
 	}
 	args := append([]string{"_run-command", mode, "mtu_helper"}, helperArgs...)
 	var out bytes.Buffer
-	code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, &out, io.Discard, dgxPath, args...)
+	code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")), nil, &out, io.Discard, dgxPath, args...)
 	if err != nil || code != 0 {
 		return out.String(), fmt.Errorf("%w (exit %d)", fmt.Errorf("MTU %s on %s", helperArgs[0], node), code)
 	}

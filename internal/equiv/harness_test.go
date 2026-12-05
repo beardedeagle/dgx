@@ -59,7 +59,7 @@ func TestEquivStatePublish(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			home := t.TempDir()
 			t.Setenv("HOME", home)
-			t.Setenv("SPARK_RUN_ID", "")
+			t.Setenv("DGX_RUN_ID", "")
 			releaseHeld(t)
 			if tc.old != "" {
 				if err := os.WriteFile(filepath.Join(home, ".spark-pair-state"), []byte(tc.old), 0o600); err != nil {
@@ -103,7 +103,7 @@ func TestEquivStatePublishMismatch(t *testing.T) {
 	requireLinux(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	releaseHeld(t)
 	if err := os.WriteFile(filepath.Join(home, ".spark-pair-state"), []byte("old=1\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -143,7 +143,7 @@ func TestEquivAcceptedRecovery(t *testing.T) {
 	requireLinux(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	releaseHeld(t)
 	logDir := tx.LogDirFor(home)
 	payload := []byte("key=value\n")
@@ -190,7 +190,7 @@ func TestOracleStatePublishDiff(t *testing.T) {
 		for _, entry := range commands {
 			t.Run(tc.name+"/"+entry.name, func(t *testing.T) {
 				home := t.TempDir()
-				logDir := tx.LogDirFor(home)
+				logDir := entry.logDir(home)
 				ledger := filepath.Join(home, ".spark-pair-state")
 				if tc.initial != "" {
 					if err := os.WriteFile(ledger, []byte(tc.initial), 0o600); err != nil {
@@ -240,6 +240,20 @@ type fixtureCLI struct {
 	args             []string
 }
 
+func (entry fixtureCLI) envKey(key string) string {
+	if entry.name == "oracle" {
+		return "SPARK_" + key
+	}
+	return "DGX_" + key
+}
+
+func (entry fixtureCLI) logDir(home string) string {
+	if entry.name == "oracle" {
+		return filepath.Join(home, ".spark-pair-logs")
+	}
+	return tx.LogDirFor(home)
+}
+
 func compileOraclePair(t *testing.T) []fixtureCLI {
 	t.Helper()
 	requireLinux(t)
@@ -282,7 +296,7 @@ func (entry fixtureCLI) command(ctx context.Context, home, runID string, args ..
 		"HOME=" + home,
 		"PATH=" + filepath.Join(home, "bin") + string(os.PathListSeparator) + os.Getenv("PATH"),
 		"USER=dgx-fixture",
-		"SPARK_RUN_ID=" + runID,
+		entry.envKey("RUN_ID") + "=" + runID,
 	}
 	return cmd
 }

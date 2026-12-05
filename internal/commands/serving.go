@@ -18,7 +18,7 @@
 //   - The serving package's ExtractPort fails closed on a bad --port value;
 //     the oracle silently keeps the default. The up commands surface that
 //     error before docker starts instead of launching an unexpected port.
-//   - ~/.spark-fabric.env contributes only SPARK_NODE_INDEX (the node-1
+//   - ~/.spark-fabric.env contributes only DGX_NODE_INDEX (the node-1
 //     gate); the oracle sources the whole file, which also exports NCCL_*
 //     knobs. Here those knobs arrive as explicit serveEnv fields, so a
 //     missing env file and "unset" stay distinguishable.
@@ -85,32 +85,30 @@ const (
 	gatewayConfigLabel = "io.dgx.gateway-config"
 )
 
-// serveEnv is the explicit SPARK_* derivation surface for one serving
-// invocation. The wrappers resolve it from the process environment (and,
-// for the node gate, the fabric env file); tests build it by hand.
+// serveEnv holds the DGX_* settings for one serving invocation.
 type serveEnv struct {
-	vllmImage      string // SPARK_VLLM_IMAGE
-	sglangImage    string // SPARK_SGLANG_IMAGE
-	modelsDir      string // SPARK_VLLM_MODELS (serving cache mount source)
-	vllmExtraRaw   string // SPARK_VLLM_EXTRA_ENV
-	sglangExtraRaw string // SPARK_SGLANG_EXTRA_ENV
-	startupRaw     string // SPARK_STARTUP_TIMEOUT ("" means default)
-	rayMTLS        string // SPARK_RAY_MTLS ("", "0" or "1")
-	rayMTLSDir     string // SPARK_RAY_MTLS_DIR
-	rayMTLSName    string // SPARK_RAY_MTLS_NAME
-	rayMTLSListen  string // SPARK_RAY_MTLS_LISTEN ("" means default)
-	rayClientCert  string // SPARK_RAY_CLIENT_CERT
-	rayClientKey   string // SPARK_RAY_CLIENT_KEY
-	rayCaddyImage  string // SPARK_RAY_CADDY_IMAGE ("" means default)
-	apiClientCert  string // SPARK_API_CLIENT_CERT
-	apiClientKey   string // SPARK_API_CLIENT_KEY
+	vllmImage      string // DGX_VLLM_IMAGE
+	sglangImage    string // DGX_SGLANG_IMAGE
+	modelsDir      string // DGX_VLLM_MODELS (serving cache mount source)
+	vllmExtraRaw   string // DGX_VLLM_EXTRA_ENV
+	sglangExtraRaw string // DGX_SGLANG_EXTRA_ENV
+	startupRaw     string // DGX_STARTUP_TIMEOUT ("" means default)
+	rayMTLS        string // DGX_RAY_MTLS ("", "0" or "1")
+	rayMTLSDir     string // DGX_RAY_MTLS_DIR
+	rayMTLSName    string // DGX_RAY_MTLS_NAME
+	rayMTLSListen  string // DGX_RAY_MTLS_LISTEN ("" means default)
+	rayClientCert  string // DGX_RAY_CLIENT_CERT
+	rayClientKey   string // DGX_RAY_CLIENT_KEY
+	rayCaddyImage  string // DGX_RAY_CADDY_IMAGE ("" means default)
+	apiClientCert  string // DGX_API_CLIENT_CERT
+	apiClientKey   string // DGX_API_CLIENT_KEY
 	ncclSocket     string // NCCL_SOCKET_IFNAME
 	ncclHCA        string // NCCL_IB_HCA
 	ncclMerge      string // NCCL_IB_MERGE_NICS ("" means default 1)
 	ncclGID        string // NCCL_IB_GID_INDEX
 	ncclProto      string // NCCL_PROTO
 	ncclAlgo       string // NCCL_ALGO
-	runID          string // SPARK_RUN_ID
+	runID          string // DGX_RUN_ID
 	home           string // $HOME
 	user           string // $USER
 	peerDockerEnv  map[string][]string
@@ -120,28 +118,28 @@ type serveEnv struct {
 func resolveServeEnv() serveEnv {
 	loadFabricEnvForNCCL(os.Getenv("HOME"))
 	return serveEnv{
-		vllmImage:      os.Getenv("SPARK_VLLM_IMAGE"),
-		sglangImage:    os.Getenv("SPARK_SGLANG_IMAGE"),
-		modelsDir:      os.Getenv("SPARK_VLLM_MODELS"),
-		vllmExtraRaw:   os.Getenv("SPARK_VLLM_EXTRA_ENV"),
-		sglangExtraRaw: os.Getenv("SPARK_SGLANG_EXTRA_ENV"),
-		startupRaw:     os.Getenv("SPARK_STARTUP_TIMEOUT"),
-		rayMTLS:        os.Getenv("SPARK_RAY_MTLS"),
-		rayMTLSDir:     os.Getenv("SPARK_RAY_MTLS_DIR"),
-		rayMTLSName:    os.Getenv("SPARK_RAY_MTLS_NAME"),
-		rayMTLSListen:  os.Getenv("SPARK_RAY_MTLS_LISTEN"),
-		rayClientCert:  os.Getenv("SPARK_RAY_CLIENT_CERT"),
-		rayClientKey:   os.Getenv("SPARK_RAY_CLIENT_KEY"),
-		rayCaddyImage:  os.Getenv("SPARK_RAY_CADDY_IMAGE"),
-		apiClientCert:  os.Getenv("SPARK_API_CLIENT_CERT"),
-		apiClientKey:   os.Getenv("SPARK_API_CLIENT_KEY"),
+		vllmImage:      os.Getenv("DGX_VLLM_IMAGE"),
+		sglangImage:    os.Getenv("DGX_SGLANG_IMAGE"),
+		modelsDir:      os.Getenv("DGX_VLLM_MODELS"),
+		vllmExtraRaw:   os.Getenv("DGX_VLLM_EXTRA_ENV"),
+		sglangExtraRaw: os.Getenv("DGX_SGLANG_EXTRA_ENV"),
+		startupRaw:     os.Getenv("DGX_STARTUP_TIMEOUT"),
+		rayMTLS:        os.Getenv("DGX_RAY_MTLS"),
+		rayMTLSDir:     os.Getenv("DGX_RAY_MTLS_DIR"),
+		rayMTLSName:    os.Getenv("DGX_RAY_MTLS_NAME"),
+		rayMTLSListen:  os.Getenv("DGX_RAY_MTLS_LISTEN"),
+		rayClientCert:  os.Getenv("DGX_RAY_CLIENT_CERT"),
+		rayClientKey:   os.Getenv("DGX_RAY_CLIENT_KEY"),
+		rayCaddyImage:  os.Getenv("DGX_RAY_CADDY_IMAGE"),
+		apiClientCert:  os.Getenv("DGX_API_CLIENT_CERT"),
+		apiClientKey:   os.Getenv("DGX_API_CLIENT_KEY"),
 		ncclSocket:     os.Getenv("NCCL_SOCKET_IFNAME"),
 		ncclHCA:        os.Getenv("NCCL_IB_HCA"),
 		ncclMerge:      os.Getenv("NCCL_IB_MERGE_NICS"),
 		ncclGID:        os.Getenv("NCCL_IB_GID_INDEX"),
 		ncclProto:      os.Getenv("NCCL_PROTO"),
 		ncclAlgo:       os.Getenv("NCCL_ALGO"),
-		runID:          os.Getenv("SPARK_RUN_ID"),
+		runID:          os.Getenv("DGX_RUN_ID"),
 		home:           os.Getenv("HOME"),
 		user:           os.Getenv("USER"),
 		peerDockerEnv:  make(map[string][]string),
@@ -158,7 +156,7 @@ type serveHost struct {
 	hosts      string   // /etc/hosts content
 	ifaces     []string // Up RDMA interfaces, oracle detection order
 	peers      []string // peer_names, in hosts-file order
-	nodeIndex  string   // SPARK_NODE_INDEX from the fabric env ("" means absent -> "1")
+	nodeIndex  string   // DGX_NODE_INDEX from the fabric env ("" means absent -> "1")
 	layout     string   // fabric_layout state (existing | direct | "")
 	management bool     // existing or direct fabric
 	direct     bool     // direct fabric
@@ -187,18 +185,15 @@ func resolveServeHost() serveHost {
 	return h
 }
 
-// fabricNodeIndex reads SPARK_NODE_INDEX from ~/.spark-fabric.env. The
-// oracle sources the file; the gate compares ${SPARK_NODE_INDEX:-1} to 1,
-// so an absent file and an absent variable both read as "1". Values are
-// unquoted at write time (`export SPARK_NODE_INDEX=1`); a double-quoted
-// spelling ("1") is accepted because the roce gate matches both.
+// fabricNodeIndex reads DGX_NODE_INDEX from ~/.spark-fabric.env, defaulting
+// to node 1. It accepts the same node 1 spellings as the RoCE check.
 func fabricNodeIndex(home string) string {
 	raw, err := os.ReadFile(home + "/.spark-fabric.env")
 	if err != nil {
 		return "1"
 	}
 	for _, line := range strings.Split(string(raw), "\n") {
-		v, ok := strings.CutPrefix(line, "export SPARK_NODE_INDEX=")
+		v, ok := strings.CutPrefix(line, "export DGX_NODE_INDEX=")
 		if !ok {
 			continue
 		}
@@ -211,7 +206,7 @@ func fabricNodeIndex(home string) string {
 }
 
 // requireNodeHead is the node-1-only gate shared by the three up commands.
-// It reads the SPARK_NODE_INDEX the wrapper resolved from the fabric env.
+// It reads the DGX_NODE_INDEX the wrapper resolved from the fabric env.
 func requireNodeHead(h serveHost, cmd string) error {
 	if h.nodeIndex != "1" {
 		return fmt.Errorf("run %s on node 1 (the box 'pair' ran from).", cmd) //nolint:staticcheck // verbatim oracle diagnostic
@@ -679,15 +674,15 @@ func transferTarget(h serveHost, peer string) string {
 // mount for a Ray gateway.
 type rayGatewayState struct {
 	enabled   bool
-	name      string // SPARK_RAY_MTLS_NAME
-	listen    string // SPARK_RAY_MTLS_LISTEN (default applied)
+	name      string // DGX_RAY_MTLS_NAME
+	listen    string // DGX_RAY_MTLS_LISTEN (default applied)
 	caddyJSON string // staged ray-caddy.json bytes
 	mount     string // staged ray-mount (type=bind,...)
 	image     string // resolved Caddy image reference
 	imageID   string // resolved image Id
 }
 
-// validateMTLSSelection is ray_gateway_prepare's SPARK_RAY_MTLS switch:
+// validateMTLSSelection is ray_gateway_prepare's DGX_RAY_MTLS switch:
 // "" and "0" disable the gateway; "1" enables it; anything else fails with
 // the oracle's stderr line. It is the MTLS selection the mTLS plugin id
 // ("ray") keys off: the gateway exists to serve that plugin's HTTPS
@@ -699,11 +694,11 @@ func validateMTLSSelection(raw string) (bool, error) {
 	case "1":
 		return true, nil
 	default:
-		return false, fmt.Errorf("SPARK_RAY_MTLS must be 0 or 1")
+		return false, fmt.Errorf("DGX_RAY_MTLS must be 0 or 1")
 	}
 }
 
-// mtlsListen resolves the gateway listen: the SPARK_RAY_MTLS_LISTEN
+// mtlsListen resolves the gateway listen: the DGX_RAY_MTLS_LISTEN
 // override or 0.0.0.0:8443. The shape is IP:port with bracketed IPv6.
 var mtlsListenPattern = regexp.MustCompile(`^(\[[^\]]+\]|[^:]+):([0-9]+)$`)
 
@@ -712,11 +707,11 @@ var mtlsListenPattern = regexp.MustCompile(`^(\[[^\]]+\]|[^:]+):([0-9]+)$`)
 func validateMTLSListen(listen string) error {
 	m := mtlsListenPattern.FindStringSubmatch(listen)
 	if m == nil {
-		return fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_LISTEN must be IP:port (bracket IPv6)") //nolint:staticcheck // verbatim oracle diagnostic
+		return fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_LISTEN must be IP:port (bracket IPv6)") //nolint:staticcheck // preserve the CLI diagnostic prefix
 	}
 	port, err := strconv.Atoi(m[2])
 	if err != nil || port < 1 || port > 65535 {
-		return fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_LISTEN must be IP:port (bracket IPv6)") //nolint:staticcheck // verbatim oracle diagnostic
+		return fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_LISTEN must be IP:port (bracket IPv6)") //nolint:staticcheck // preserve the CLI diagnostic prefix
 	}
 	return nil
 }
@@ -738,7 +733,7 @@ func rayMountSpec(dir string) string {
 	return "type=bind,src=" + dir + ",dst=/certs,readonly"
 }
 
-// caddyImage resolves the SPARK_RAY_CADDY_IMAGE override or the pinned
+// caddyImage resolves the DGX_RAY_CADDY_IMAGE override or the pinned
 // default.
 func caddyImage(override string) string {
 	if override == "" {
@@ -787,31 +782,31 @@ func rayGatewayPrepare(r runner, env serveEnv, logDir string) (rayGatewayState, 
 		return rayGatewayState{}, nil
 	}
 	if env.rayMTLSDir == "" || !strings.HasPrefix(env.rayMTLSDir, "/") {
-		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // verbatim oracle diagnostic
+		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // preserve the CLI diagnostic prefix
 	}
 	dirInfo, err := os.Stat(env.rayMTLSDir)
 	if err != nil || !dirInfo.IsDir() {
-		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // verbatim oracle diagnostic
+		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // preserve the CLI diagnostic prefix
 	}
 	if st, ok := dirInfo.Sys().(*syscall.Stat_t); ok {
 		if st.Uid != 0 && int(st.Uid) != os.Getuid() {
-			return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // verbatim oracle diagnostic
+			return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // preserve the CLI diagnostic prefix
 		}
 	}
 	if dirInfo.Mode().Perm()&0o077 != 0 {
-		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // verbatim oracle diagnostic
+		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // preserve the CLI diagnostic prefix
 	}
 	entries, err := os.ReadDir(env.rayMTLSDir)
 	if err != nil {
-		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // verbatim oracle diagnostic
+		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // preserve the CLI diagnostic prefix
 	}
 	wantFiles := map[string]bool{"server.crt": true, "server.key": true, "client-ca.crt": true}
 	if len(entries) != len(wantFiles) {
-		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // verbatim oracle diagnostic
+		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // preserve the CLI diagnostic prefix
 	}
 	for _, e := range entries {
 		if !wantFiles[e.Name()] {
-			return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // verbatim oracle diagnostic
+			return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_DIR must be a private dedicated absolute directory with exactly the three server files") //nolint:staticcheck // preserve the CLI diagnostic prefix
 		}
 	}
 	serverCRT := env.rayMTLSDir + "/server.crt"
@@ -827,7 +822,7 @@ func rayGatewayPrepare(r runner, env serveEnv, logDir string) (rayGatewayState, 
 		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: %s", err.Error()) //nolint:staticcheck // verbatim oracle diagnostic
 	}
 	if env.rayClientCert == "" || env.rayClientKey == "" {
-		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_CLIENT_CERT and SPARK_RAY_CLIENT_KEY are required with mTLS") //nolint:staticcheck // verbatim oracle diagnostic
+		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_CLIENT_CERT and DGX_RAY_CLIENT_KEY are required with mTLS") //nolint:staticcheck // preserve the CLI diagnostic prefix
 	}
 	if err := checkedFile(env.rayClientCert, false); err != nil {
 		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: %s", err.Error()) //nolint:staticcheck // verbatim oracle diagnostic
@@ -836,12 +831,12 @@ func rayGatewayPrepare(r runner, env serveEnv, logDir string) (rayGatewayState, 
 		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: %s", err.Error()) //nolint:staticcheck // verbatim oracle diagnostic
 	}
 	if env.rayMTLSName == "" {
-		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_NAME must be a DNS name or IP address") //nolint:staticcheck // verbatim oracle diagnostic
+		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_NAME must be a DNS name or IP address") //nolint:staticcheck // preserve the CLI diagnostic prefix
 	}
 	name := env.rayMTLSName
 	if ip := net.ParseIP(name); ip == nil {
 		if len(name) > 253 || !regexp.MustCompile(`^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`).MatchString(strings.TrimSuffix(name, ".")) {
-			return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_NAME must be a DNS name or IP address") //nolint:staticcheck // verbatim oracle diagnostic
+			return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_NAME must be a DNS name or IP address") //nolint:staticcheck // preserve the CLI diagnostic prefix
 		}
 	}
 	listen := env.rayMTLSListen
@@ -854,7 +849,7 @@ func rayGatewayPrepare(r runner, env serveEnv, logDir string) (rayGatewayState, 
 	m := mtlsListenPattern.FindStringSubmatch(listen)
 	hostPart := strings.Trim(m[1], "[]")
 	if ip := net.ParseIP(hostPart); ip == nil {
-		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_LISTEN must be IP:port (bracket IPv6)") //nolint:staticcheck // verbatim oracle diagnostic
+		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: DGX_RAY_MTLS_LISTEN must be IP:port (bracket IPv6)") //nolint:staticcheck // preserve the CLI diagnostic prefix
 	}
 	if err := verifyRayGatewayCertificates(serverCRT, serverKey, caFile, env); err != nil {
 		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: %w", err) //nolint:staticcheck // preserve preflight diagnostic
@@ -1727,7 +1722,7 @@ var servePollInterval = time.Second
 // payload to list the model (and, under mTLS, the gateway to answer).
 func waitForAPI(r runner, h serveHost, env serveEnv, ret *retainedState, backend servingBackend, cont string, port int, model string, timeoutSec int, gateway bool, stdout, stderr io.Writer, flags ...string) int {
 	if timeoutSec <= 0 {
-		_, _ = fmt.Fprintln(stderr, "Invalid SPARK_STARTUP_TIMEOUT (expected 1-2147483647 seconds)")
+		_, _ = fmt.Fprintln(stderr, "Invalid DGX_STARTUP_TIMEOUT (expected 1-2147483647 seconds)")
 		return 1
 	}
 	ctx, cancel := context.WithTimeout(commandContext(), time.Duration(timeoutSec)*time.Second)
@@ -1760,7 +1755,7 @@ func waitForAPI(r runner, h serveHost, env serveEnv, ret *retainedState, backend
 		case <-time.After(servePollInterval):
 		}
 	}
-	_, _ = fmt.Fprintf(stderr, "  Startup timed out after %ds; increase SPARK_STARTUP_TIMEOUT for slow model loads.\n", timeoutSec)
+	_, _ = fmt.Fprintf(stderr, "  Startup timed out after %ds; increase DGX_STARTUP_TIMEOUT for slow model loads.\n", timeoutSec)
 	_, _ = fmt.Fprintf(stderr, "  Last probe: %s\n", reason)
 	_, _ = fmt.Fprintf(stderr, "    docker exec %s tail -f %s\n", cont, startupLog)
 	return 1
@@ -1769,13 +1764,13 @@ func waitForAPI(r runner, h serveHost, env serveEnv, ret *retainedState, backend
 // rayGatewayProbe dials the gateway with the client certificate and
 // validates the Ray version payload within the startup deadline.
 func rayGatewayProbe(ctx context.Context) error {
-	name := os.Getenv("SPARK_RAY_MTLS_NAME")
-	listen := os.Getenv("SPARK_RAY_MTLS_LISTEN")
+	name := os.Getenv("DGX_RAY_MTLS_NAME")
+	listen := os.Getenv("DGX_RAY_MTLS_LISTEN")
 	if listen == "" {
 		listen = mtlsListenDefault
 	}
 	if name == "" {
-		return fmt.Errorf("serving: Ray gateway probe: missing SPARK_RAY_MTLS_NAME")
+		return fmt.Errorf("serving: Ray gateway probe: missing DGX_RAY_MTLS_NAME")
 	}
 	var hostPart, portPart string
 	if strings.HasPrefix(listen, "[") {
@@ -1799,9 +1794,9 @@ func rayGatewayProbe(ctx context.Context) error {
 		dialHost = "[" + dialHost + "]"
 	}
 	addr := dialHost + ":" + portPart
-	caCert := os.Getenv("SPARK_RAY_MTLS_DIR")
+	caCert := os.Getenv("DGX_RAY_MTLS_DIR")
 	if caCert == "" {
-		return fmt.Errorf("serving: Ray gateway probe: missing SPARK_RAY_MTLS_DIR")
+		return fmt.Errorf("serving: Ray gateway probe: missing DGX_RAY_MTLS_DIR")
 	}
 	serverCRT := caCert + "/server.crt"
 	pool := x509.NewCertPool()
@@ -1809,8 +1804,8 @@ func rayGatewayProbe(ctx context.Context) error {
 		pool.AppendCertsFromPEM(pem)
 	}
 	cfg := &tls.Config{RootCAs: pool, ServerName: name, MinVersion: tls.VersionTLS12}
-	if certFile := os.Getenv("SPARK_RAY_CLIENT_CERT"); certFile != "" {
-		keyFile := os.Getenv("SPARK_RAY_CLIENT_KEY")
+	if certFile := os.Getenv("DGX_RAY_CLIENT_CERT"); certFile != "" {
+		keyFile := os.Getenv("DGX_RAY_CLIENT_KEY")
 		cert, err := tls.LoadX509KeyPair(certFile, keyFile)
 		if err != nil {
 			return fmt.Errorf("serving: Ray gateway probe: client cert: %w", err)
@@ -1959,7 +1954,7 @@ func setupVLLM(r runner, env serveEnv, h serveHost, args []string, stdout, stder
 	}
 	_ = gateway
 	w.Printf("Preparing a derived image with ray[default]>=2.9,<3 installed at build time.\n")
-	w.Printf("Pulling %s locally (large; tens of GB; override: SPARK_VLLM_IMAGE)\n", image)
+	w.Printf("Pulling %s locally (large; tens of GB; override: DGX_VLLM_IMAGE)\n", image)
 	if _, serr, code, err := dkr(r, "pull", image); err != nil || code != 0 {
 		_, _ = fmt.Fprint(stderr, serr)
 		return 1
@@ -1970,7 +1965,7 @@ func setupVLLM(r runner, env serveEnv, h serveHost, args []string, stdout, stder
 			return 1
 		}
 		w.Printf("  resolved digest: %s\n", digest)
-		w.Printf("  (pin exactly with: SPARK_VLLM_IMAGE=%s)\n", digest)
+		w.Printf("  (pin exactly with: DGX_VLLM_IMAGE=%s)\n", digest)
 	}
 	w.Printf("Building %s (FROM %s + ray[default]>=2.9,<3)\n", vllmRayImage, image)
 	content := []byte("FROM " + image + "\n" + `RUN ["pip", "install", "--no-cache-dir", "ray[default]>=2.9,<3"]` + "\n")
@@ -2287,7 +2282,7 @@ func printVLLMBanner(w *printer, upMsg string, gateway rayGatewayState, ray bool
 	w.Printf("\nThe default GPU memory utilization is 0.7 because the GPU and OS share memory.\n")
 	w.Printf("Higher values leave less memory for the host. Check backend support for\n")
 	w.Printf("MXFP4/FP4 MoE models on sm_121. To select Marlin when required:\n")
-	w.Printf("  SPARK_VLLM_EXTRA_ENV=\"-e VLLM_MXFP4_BACKEND=marlin\" dgx vllm-up <model>\n")
+	w.Printf("  DGX_VLLM_EXTRA_ENV=\"-e VLLM_MXFP4_BACKEND=marlin\" dgx vllm-up <model>\n")
 	w.Printf("BF16 and FP8 models are alternatives. For additional model recipes and loading\n")
 	w.Printf("options, see eugr/spark-vllm-docker.\n")
 	if gateway.enabled {
@@ -2344,7 +2339,7 @@ func sglangUp(r runner, env serveEnv, h serveHost, args []string, stdout, stderr
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	w.Printf("Ensuring image %s on all nodes (override: SPARK_SGLANG_IMAGE)\n", image)
+	w.Printf("Ensuring image %s on all nodes (override: DGX_SGLANG_IMAGE)\n", image)
 	if !dockerImagePresent(r, image) {
 		if err := dockerPull(r, image); err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
@@ -2521,7 +2516,7 @@ func sglangDown(r runner, env serveEnv, h serveHost, stdout, stderr io.Writer) i
 // peerDockerGroup runs the journaled membership change on the node
 // that owns it, using that node's transaction and sudo prompt.
 var peerDockerGroup = func(r runner, tr *tx.Tx, target string, stderr io.Writer) error {
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, base)
 	if err != nil {
 		return err

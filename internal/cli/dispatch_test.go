@@ -81,10 +81,10 @@ func TestDebugTrace(t *testing.T) {
 	}
 
 	// The explicit empty peer keeps check from consulting the host roster.
-	t.Setenv("SPARK_DEBUG", "")
+	t.Setenv("DGX_DEBUG", "")
 	wantCode, wantOut, wantErr := run("check", "")
 	for _, value := range []string{"0", "true", "1"} {
-		t.Setenv("SPARK_DEBUG", value)
+		t.Setenv("DGX_DEBUG", value)
 		code, out, stderr := run("check", "")
 		if code != wantCode || out != wantOut {
 			t.Fatalf("debug %s changed check results: exit %d, stdout %q", value, code, out)
@@ -115,7 +115,7 @@ func TestDebugTrace(t *testing.T) {
 func TestFinishTailAcceptsAndClears(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	logDir := tx.LogDirFor(home)
 	tr, err := tx.Arm(logDir, "")
 	if err != nil {
@@ -155,7 +155,7 @@ func TestFinishTailAcceptsAndClears(t *testing.T) {
 func TestFinishTailFailureRollsBack(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	logDir := tx.LogDirFor(home)
 	fixture := filepath.Join(home, "fixture-file")
 
@@ -333,8 +333,8 @@ func TestForwardDispatch(t *testing.T) {
 // and fails if the embedded help text drifts from it. The reference script
 // lives outside this repository; when it is absent (standalone build) the
 // test skips instead of failing. The expected text accounts for DGX's
-// invocation, integrated Mac client, recovery command, scoped sudo, and
-// redacted trace.
+// invocation, integrated Mac client, recovery command, scoped sudo,
+// redacted trace, and configuration names.
 func TestHelpMatchesReferenceUsage(t *testing.T) {
 	referencePath := filepath.Join("..", "..", "..", "spark-pair-setup.sh")
 	if _, err := os.Stat(referencePath); err != nil {
@@ -355,7 +355,9 @@ func TestHelpMatchesReferenceUsage(t *testing.T) {
 		"harden-sudo                Install scoped passwordless sudo helpers.", "harden-sudo                Install DGX with scoped passwordless sudo access.",
 		"--harden-sudo              Install net-reset and apply-mtu sudo helpers.", "--harden-sudo              Enable scoped sudo for DGX network reset and MTU.",
 		"--autotune                 Compare MTUs with iperf3; requires sudo helpers.", "--autotune                 Compare MTUs with iperf3; requires scoped sudo.",
-		"SPARK_DEBUG=1              Enable shell tracing.", "SPARK_DEBUG=1              Enable redacted execution tracing.",
+		"SPARK_DEBUG=1              Enable shell tracing.", "DGX_DEBUG=1              Enable redacted execution tracing.",
+		"SPARK_", "DGX_",
+		".spark-pair-logs", ".dgx-logs",
 	).Replace(string(out))
 	if want != Usage() {
 		t.Error("embedded help text drifted from the reference usage output")
@@ -435,7 +437,7 @@ func TestRollbackLocalMissingRun(t *testing.T) {
 func TestRollbackLocalEndToEnd(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	home := os.Getenv("HOME")
-	logDir := filepath.Join(home, ".spark-pair-logs")
+	logDir := filepath.Join(home, ".dgx-logs")
 
 	fixture := filepath.Join(home, "fixture-file")
 
@@ -482,7 +484,7 @@ func TestRollbackLocalEndToEnd(t *testing.T) {
 func TestRollbackLocalFailureReportsError(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	home := os.Getenv("HOME")
-	logDir := filepath.Join(home, ".spark-pair-logs")
+	logDir := filepath.Join(home, ".dgx-logs")
 
 	txFixture, err := tx.Arm(logDir, "")
 	if err != nil {

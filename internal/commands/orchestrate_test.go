@@ -69,7 +69,7 @@ func TestPickRfc1918Base(t *testing.T) {
 func TestRestoreBasePrecedence(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_BASE", "")
+	t.Setenv("DGX_BASE", "")
 	ledger, err := state.Load(filepath.Join(home, ".spark-pair-state"))
 	if err != nil {
 		t.Fatal(err)
@@ -83,7 +83,7 @@ func TestRestoreBasePrecedence(t *testing.T) {
 	if got := restoreBase(); got != "192.168" {
 		t.Errorf("state restore = %q, want 192.168", got)
 	}
-	t.Setenv("SPARK_BASE", "10.44")
+	t.Setenv("DGX_BASE", "10.44")
 	if got := restoreBase(); got != "10.44" {
 		t.Errorf("env restore = %q, want 10.44", got)
 	}
@@ -92,9 +92,9 @@ func TestRestoreBasePrecedence(t *testing.T) {
 func TestRestoreBaseEnvFile(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_BASE", "")
+	t.Setenv("DGX_BASE", "")
 	if err := os.WriteFile(filepath.Join(home, ".spark-fabric.env"),
-		[]byte("export SPARK_FABRIC_IP0=\"10.200.100.11\"\n"), 0o600); err != nil {
+		[]byte("export DGX_FABRIC_IP0=\"10.200.100.11\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got := restoreBase(); got != "10.200" {
@@ -269,8 +269,8 @@ func TestPairPreflightRetiresStagedPeers(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USER", "spark-test")
-	t.Setenv("SPARK_RUN_ID", "")
-	t.Setenv("SPARK_BASE", "")
+	t.Setenv("DGX_RUN_ID", "")
+	t.Setenv("DGX_BASE", "")
 	tr, err := tx.Arm(tx.LogDirFor(home), "")
 	if err != nil {
 		t.Fatal(err)
@@ -309,7 +309,7 @@ func TestPairPreflightRetiresStagedPeers(t *testing.T) {
 			_, err := fmt.Fprintln(stdout, "fixture host key")
 			return 0, err
 		case strings.Contains(command, "_check-pair-network"):
-			matches, err := filepath.Glob(filepath.Join(remoteHomes[target], ".spark-pair-logs", "peer.*"))
+			matches, err := filepath.Glob(filepath.Join(remoteHomes[target], ".dgx-logs", "peer.*"))
 			if err != nil || len(matches) != 1 {
 				t.Fatalf("%s remote stages = %v, %v", target, matches, err)
 			}
@@ -359,7 +359,7 @@ func TestPairPreflightRetiresStagedPeers(t *testing.T) {
 func TestSelfOrchestrateHappy(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_BASE", "192.168")
+	t.Setenv("DGX_BASE", "192.168")
 	t.Setenv("USER", "spark-test")
 	tr, err := tx.Arm(tx.LogDirFor(home), "")
 	if err != nil {
@@ -394,7 +394,7 @@ func TestSelfOrchestrateHappy(t *testing.T) {
 	if netplanWrite == nil || !netplanWrite.Elevated {
 		t.Error("want elevated netplan write")
 	}
-	if envWrite == nil || !strings.Contains(string(envWrite.Content), "export SPARK_NODE_INDEX=2") {
+	if envWrite == nil || !strings.Contains(string(envWrite.Content), "export DGX_NODE_INDEX=2") {
 		t.Error("want fabric env write with node index")
 	}
 	if !strings.Contains(out.String(), "This box is now node 2.") {

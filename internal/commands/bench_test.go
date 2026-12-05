@@ -427,7 +427,7 @@ func TestAutotuneExistingFabricBlocked(t *testing.T) {
 	}
 	// Arm failure path (invalid RUN_ID) surfaces arm error before fabric check order? Our order: fabric first then arm.
 	// So with fabric cleared and bad RUN_ID, arm should fail.
-	t.Setenv("SPARK_RUN_ID", "not-a-run-id")
+	t.Setenv("DGX_RUN_ID", "not-a-run-id")
 	out.Reset()
 	serr.Reset()
 	f = fakeBenchRunner()
@@ -548,7 +548,7 @@ func TestSweepPlanEnvDefaults(t *testing.T) {
 	if _, err := bench.ParseCandidates("0"); err == nil {
 		t.Error("ParseCandidates 0 success want error")
 	}
-	if _, err := bench.ParseTrials("0"); err == nil || !strings.Contains(err.Error(), "SPARK_MTU_TRIALS") {
+	if _, err := bench.ParseTrials("0"); err == nil || !strings.Contains(err.Error(), "DGX_MTU_TRIALS") {
 		t.Errorf("ParseTrials 0 %v", err)
 	}
 	if _, err := bench.ParseTrials("2"); err != nil {

@@ -22,7 +22,7 @@ import (
 // --help/--version and the commands with a real implementation reports
 // "not yet implemented".
 var commandNames = map[string]bool{
-	// Transaction-context internals (run with SPARK_RUN_ID set, not by users):
+	// Transaction-context internals (run with DGX_RUN_ID set, not by users):
 	"_client-serve": true, "_purge-local": true, "_run-command": true,
 	"recover": true, "_rollback-local": true, "_prepare-peer": true, "_prepare-commit": true,
 	"_commit-local": true, "_state-publish": true, "_grant-local": true,
@@ -114,7 +114,7 @@ func Run(argv []string, stdout, stderr io.Writer) (exitCode int) {
 	}
 
 	var trace io.Writer
-	if os.Getenv("SPARK_DEBUG") == "1" {
+	if os.Getenv("DGX_DEBUG") == "1" {
 		// Subprocess traces can arrive from worker goroutines while a
 		// handler is writing to the command's streams.
 		var mu sync.Mutex
@@ -184,7 +184,7 @@ func Run(argv []string, stdout, stderr io.Writer) (exitCode int) {
 
 	// Transaction tail (oracle's transaction_commit path): every command
 	// that armed a run commits on success and rolls back on failure. The
-	// tail is gated on SPARK_RUN_ID being empty: a peer running under
+	// tail is gated on DGX_RUN_ID being empty: a peer running under
 	// someone else's run must wait for the coordinator's vote.
 	code := func() int {
 		switch cmd {
@@ -308,9 +308,9 @@ func Run(argv []string, stdout, stderr io.Writer) (exitCode int) {
 	}()
 
 	// Transaction tail for commands that armed a run: accept on success,
-	// roll back on failure. Peer runs (SPARK_RUN_ID set) wait for the
-	// coordinator's vote, exactly like the oracle's SPARK_RUN_ID gate.
-	if ctx.Err() != nil || tailOptOuts[cmd] || os.Getenv("SPARK_RUN_ID") != "" {
+	// roll back on failure. Peer runs (DGX_RUN_ID set) wait for the
+	// coordinator's vote before finalizing.
+	if ctx.Err() != nil || tailOptOuts[cmd] || os.Getenv("DGX_RUN_ID") != "" {
 		return code
 	}
 	if trace != nil && tx.HeldTx() != nil {

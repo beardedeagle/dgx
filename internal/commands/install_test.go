@@ -96,7 +96,7 @@ func TestInstallDepsNoOpNonDGX(t *testing.T) {
 		t.Errorf("sudo calls = %d, want none on no-op path", len(f.callsTo("sudo")))
 	}
 	// No mutation mutability: the mutex (and its log dir) is never touched.
-	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".spark-pair-logs")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(os.Getenv("HOME"), ".dgx-logs")); !os.IsNotExist(err) {
 		t.Error("log dir created on no-op path, want untouched")
 	}
 	// Every base+NCCL package was probed, in deps order.
@@ -153,7 +153,7 @@ func TestInstallDepsMissingBranch(t *testing.T) {
 	}
 	assertArgv(t, f, "sudo", 1, "DEBIAN_FRONTEND=noninteractive", "apt-get", "install", "-y", "--no-install-recommends", "--no-remove", "fio")
 	// The mutex lock file exists and was released (flock succeeds after).
-	lockPath := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs", "mutation.lock")
+	lockPath := filepath.Join(os.Getenv("HOME"), ".dgx-logs", "mutation.lock")
 	probe, err := os.OpenFile(lockPath, os.O_WRONLY, 0o600)
 	if err != nil {
 		t.Fatalf("lock file: %v", err)

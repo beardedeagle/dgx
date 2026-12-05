@@ -127,11 +127,11 @@ func ExtractPort(args []string) (int, error) {
 	return port, nil
 }
 
-// VLLMImage resolves the vLLM container image from the SPARK_VLLM_IMAGE
+// VLLMImage resolves the vLLM container image from the DGX_VLLM_IMAGE
 // override, defaulting to the bundled image. An explicit override wins so
 // a digest pin reaches docker verbatim.
 //
-// Args: override is the SPARK_VLLM_IMAGE value (empty means unset).
+// Args: override is the DGX_VLLM_IMAGE value (empty means unset).
 //
 // Returns: the image reference, or an error when the value carries a
 // byte that cannot be passed to exec.
@@ -146,10 +146,10 @@ func VLLMImage(override string) (string, error) {
 }
 
 // SGLangImage resolves the SGLang container image from the
-// SPARK_SGLANG_IMAGE override, defaulting to the bundled image. An
+// DGX_SGLANG_IMAGE override, defaulting to the bundled image. An
 // explicit override wins so a digest pin reaches docker verbatim.
 //
-// Args: override is the SPARK_SGLANG_IMAGE value (empty means unset).
+// Args: override is the DGX_SGLANG_IMAGE value (empty means unset).
 //
 // Returns: the image reference, or an error when the value carries a
 // byte that cannot be passed to exec.
@@ -164,11 +164,11 @@ func SGLangImage(override string) (string, error) {
 }
 
 // VLLMCacheDir resolves the shared model cache directory from the
-// SPARK_VLLM_MODELS override, defaulting to the user's huggingface
+// DGX_VLLM_MODELS override, defaulting to the user's huggingface
 // cache. The shared mount must exist on every node, so a missing home
 // fails closed instead of producing a root-relative path.
 //
-// Args: override is the SPARK_VLLM_MODELS value; home is the user home.
+// Args: override is the DGX_VLLM_MODELS value; home is the user home.
 //
 // Returns: the cache directory, or an error when neither is set.
 func VLLMCacheDir(override, home string) (string, error) {
@@ -179,7 +179,7 @@ func VLLMCacheDir(override, home string) (string, error) {
 		return override, nil
 	}
 	if home == "" {
-		return "", fmt.Errorf("serving: models cache: home is empty and SPARK_VLLM_MODELS is unset")
+		return "", fmt.Errorf("serving: models cache: home is empty and DGX_VLLM_MODELS is unset")
 	}
 	if strings.ContainsAny(home, "\x00\n") {
 		return "", fmt.Errorf("serving: models cache: home contains a forbidden byte")
@@ -192,7 +192,7 @@ func VLLMCacheDir(override, home string) (string, error) {
 // which is exactly Go's whitespace split, so "-e KEY=VAL" fragments
 // arrive as separate argv entries.
 //
-// Args: s is the SPARK_VLLM_EXTRA_ENV or SPARK_SGLANG_EXTRA_ENV value.
+// Args: s is the DGX_VLLM_EXTRA_ENV or DGX_SGLANG_EXTRA_ENV value.
 //
 // Returns: the argv fragments (empty when s is blank).
 func SplitExtraEnv(s string) []string {
@@ -479,7 +479,7 @@ func checkUserFlags(where string, flags []string) error {
 	return nil
 }
 
-// ParseStartupTimeout validates a SPARK_STARTUP_TIMEOUT value.
+// ParseStartupTimeout validates a DGX_STARTUP_TIMEOUT value.
 // Leading zeros, zero and overflow are rejected so a malformed
 // deadline cannot silently become a different wait.
 //
@@ -502,11 +502,11 @@ func ParseStartupTimeout(s string) (int, error) {
 }
 
 // StartupTimeout resolves the serving startup deadline from the
-// SPARK_STARTUP_TIMEOUT override, defaulting to 900 seconds. An unset
+// DGX_STARTUP_TIMEOUT override, defaulting to 900 seconds. An unset
 // override means the generous default; a set override must validate
 // or the launch fails before docker starts.
 //
-// Args: env is the SPARK_STARTUP_TIMEOUT value (empty means unset).
+// Args: env is the DGX_STARTUP_TIMEOUT value (empty means unset).
 //
 // Returns: the deadline in seconds, or an error when set but invalid.
 func StartupTimeout(env string) (int, error) {
@@ -696,7 +696,7 @@ type ClientServeArgs struct {
 // ParseClientServeArgs splits a _client-serve invocation into token,
 // engine, model and user flags. The token and engine are validated
 // here because a bad handshake must fail before the transaction is
-// armed; the SPARK_RUN_ID emptiness check is environment state and
+// armed; the DGX_RUN_ID emptiness check is environment state and
 // stays with the caller.
 //
 // Args: args are the arguments after _client-serve, starting with the

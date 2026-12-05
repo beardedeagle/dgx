@@ -14,7 +14,7 @@ import (
 func runMisc(t *testing.T, f *fakeRunner, fn func(r runner, out, serr *bytes.Buffer) int) (code int, out, serr, runDir string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	t.Setenv("USER", "spark-test")
 	t.Setenv("SSH_CONNECTION", "")
 	defer func() {
@@ -689,7 +689,7 @@ func TestStatePublishChecksumMismatchKeepsOld(t *testing.T) {
 	if err := writeFileForTest(statePath(), []byte(old)); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	defer func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()
@@ -751,7 +751,7 @@ func TestGrantLocalPresentIsIdempotent(t *testing.T) {
 	// HOME must be fixed before the fixture keys resolve (authorizedKeysPath
 	// reads $HOME per call; runMisc would reset it).
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	t.Setenv("USER", "spark-test")
 	t.Setenv("SSH_CONNECTION", "")
 	defer func() {

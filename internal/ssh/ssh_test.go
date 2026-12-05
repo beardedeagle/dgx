@@ -128,12 +128,12 @@ func TestConnectArgsErrors(t *testing.T) {
 
 func TestExecutorCommandExact(t *testing.T) {
 	got, err := ExecutorCommand("0123456789abcdef0123456789abcdef", "192.168",
-		"/home/spark/.spark-pair-logs/peer.Abc123/dgx",
-		"_prepare-peer", "spark-1.local", "/home/spark/.spark-pair-logs", "spark-1-cx0")
+		"/home/spark/.dgx-logs/peer.Abc123/dgx",
+		"_prepare-peer", "spark-1.local", "/home/spark/.dgx-logs", "spark-1-cx0")
 	if err != nil {
 		t.Fatalf("ExecutorCommand: %v", err)
 	}
-	want := "SPARK_RUN_ID=0123456789abcdef0123456789abcdef SPARK_BASE=192.168 /home/spark/.spark-pair-logs/peer.Abc123/dgx _prepare-peer spark-1.local /home/spark/.spark-pair-logs spark-1-cx0 "
+	want := "DGX_RUN_ID=0123456789abcdef0123456789abcdef DGX_BASE=192.168 /home/spark/.dgx-logs/peer.Abc123/dgx _prepare-peer spark-1.local /home/spark/.dgx-logs spark-1-cx0 "
 	if got != want {
 		t.Errorf("ExecutorCommand\ngot:  %q\nwant: %q", got, want)
 	}
@@ -144,7 +144,7 @@ func TestExecutorCommandNoArgs(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ExecutorCommand: %v", err)
 	}
-	want := "SPARK_RUN_ID=abc SPARK_BASE=10.0 /x/dgx "
+	want := "DGX_RUN_ID=abc DGX_BASE=10.0 /x/dgx "
 	if got != want {
 		t.Errorf("ExecutorCommand no args\ngot:  %q\nwant: %q", got, want)
 	}
@@ -220,7 +220,7 @@ func TestShellQuote(t *testing.T) {
 		{"192.168.100.10", "192.168.100.10"},
 		{"recover", "recover"},
 		{"--coordinator", "--coordinator"},
-		{"/home/spark/.spark-pair-logs/peer.Abc123/setup.sh", "/home/spark/.spark-pair-logs/peer.Abc123/setup.sh"},
+		{"/home/spark/.dgx-logs/peer.Abc123/setup.sh", "/home/spark/.dgx-logs/peer.Abc123/setup.sh"},
 		{"ControlMaster=yes", "ControlMaster=yes"},
 		{`cat > "$1" && chmod 600 "$1"`, `cat\ \>\ \"\$1\"\ \&\&\ chmod\ 600\ \"\$1\"`},
 	}

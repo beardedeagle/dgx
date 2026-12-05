@@ -289,7 +289,7 @@ func directAddressPools(base string) ([]netip.Prefix, error) {
 	}
 	pool, err := netip.ParsePrefix(base + ".0.0/16")
 	if err != nil || !pool.Addr().IsPrivate() {
-		return nil, fmt.Errorf("fabric: direct plan: SPARK_BASE must select a private /16")
+		return nil, fmt.Errorf("fabric: direct plan: DGX_BASE must select a private /16")
 	}
 	return []netip.Prefix{pool}, nil
 }

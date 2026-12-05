@@ -17,9 +17,9 @@ import (
 
 const roceConfPath = "/etc/sysctl.d/91-spark-roce-ipv4.conf"
 
-const roceEnv = `export SPARK_NODE_INDEX=1
-export SPARK_FABRIC_IP1="192.168.10.1"
-export SPARK_FABRIC_IP2="192.168.10.2"
+const roceEnv = `export DGX_NODE_INDEX=1
+export DGX_FABRIC_IP1="192.168.10.1"
+export DGX_FABRIC_IP2="192.168.10.2"
 `
 
 // runRoCE runs roceIPv4Only with the HOME roceFake set up, releasing the
@@ -27,7 +27,7 @@ export SPARK_FABRIC_IP2="192.168.10.2"
 // to one prepared peer that succeeds at both verbs.
 func runRoCE(t *testing.T, f *fakeRunner) (code int, out, serr, runDir string) {
 	t.Helper()
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	t.Setenv("SSH_CONNECTION", "")
 	prevNames, prevPrepare, prevPlan, prevLocal := rocePeerNames, rocePeerPrepare, rocePeerRunPlan, rocePeerRunLocal
 	rocePeerNames = func() []string { return []string{"peer1"} }
@@ -172,7 +172,7 @@ func TestRoCEHead(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	f := &fakeRunner{reads: map[string][]byte{
-		filepath.Join(home, ".spark-fabric.env"): []byte("export SPARK_NODE_INDEX=2\n"),
+		filepath.Join(home, ".spark-fabric.env"): []byte("export DGX_NODE_INDEX=2\n"),
 	}}
 	code, _, serr, _ := runRoCE(t, f)
 	if code != 1 {
@@ -192,7 +192,7 @@ func TestRoCESelectorRejects(t *testing.T) {
 		{
 			name: "missing endpoint",
 			mutate: func(f *fakeRunner) {
-				f.reads[filepath.Join(os.Getenv("HOME"), ".spark-fabric.env")] = []byte(roceEnv + "export SPARK_FABRIC_IP3=\"192.168.10.3\"\n")
+				f.reads[filepath.Join(os.Getenv("HOME"), ".spark-fabric.env")] = []byte(roceEnv + "export DGX_FABRIC_IP3=\"192.168.10.3\"\n")
 			},
 			wantErr: "Registered RoCE endpoints are missing, ambiguous or changed",
 		},
@@ -306,7 +306,7 @@ func TestRoCEExistingPolicySkipsWrite(t *testing.T) {
 
 func TestRoCEExtraArgsRejected(t *testing.T) {
 	f := roceFake(t)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	t.Setenv("SSH_CONNECTION", "")
 	defer func() {
 		if held := tx.HeldTx(); held != nil {
@@ -352,7 +352,7 @@ func TestRoCERestore(t *testing.T) {
 		return prev(name, args, env, in)
 	}
 	t.Setenv("HOME", os.Getenv("HOME"))
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	defer func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()

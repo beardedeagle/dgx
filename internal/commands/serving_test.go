@@ -458,7 +458,7 @@ func TestSetupVLLMMTLSBad(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("code %d", code)
 	}
-	if !strings.Contains(serr.String(), "SPARK_RAY_MTLS must be 0 or 1") || !strings.Contains(serr.String(), "Error: invalid Ray gateway configuration") {
+	if !strings.Contains(serr.String(), "DGX_RAY_MTLS must be 0 or 1") || !strings.Contains(serr.String(), "Error: invalid Ray gateway configuration") {
 		t.Errorf("stderr %q", serr.String())
 	}
 }
@@ -715,7 +715,7 @@ func TestVLLMDownRemoves(t *testing.T) {
 		t.Errorf("vllm removal ps argv missing label filters")
 	}
 	// No transaction was armed: the mutation lock left no run directory.
-	if _, err := os.Stat(filepath.Join(home, ".spark-pair-logs", "run-")); err == nil {
+	if _, err := os.Stat(filepath.Join(home, ".dgx-logs", "run-")); err == nil {
 		t.Errorf("run dir created by down, want lock-only")
 	}
 }
@@ -902,13 +902,13 @@ func TestFabricNodeIndex(t *testing.T) {
 	if got := fabricNodeIndex(home); got != "1" {
 		t.Errorf("absent = %q", got)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".spark-fabric.env"), []byte("export SPARK_NODE_INDEX=2\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, ".spark-fabric.env"), []byte("export DGX_NODE_INDEX=2\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got := fabricNodeIndex(home); got != "2" {
 		t.Errorf("node 2 = %q", got)
 	}
-	if err := os.WriteFile(filepath.Join(home, ".spark-fabric.env"), []byte("export SPARK_NODE_INDEX=\"1\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(home, ".spark-fabric.env"), []byte("export DGX_NODE_INDEX=\"1\"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got := fabricNodeIndex(home); got != "1" {

@@ -82,7 +82,7 @@ func ConnectArgs(trust, controlPath string) ([]string, error) {
 }
 
 // ExecutorCommand builds the remote command for peer_run against a staged
-// binary: the SPARK_RUN_ID and SPARK_BASE assignments plus the binary path,
+// binary: the DGX_RUN_ID and DGX_BASE assignments plus the binary path,
 // followed by each argument (%q-quoted, trailing space after each). It
 // invokes the binary directly, never through bash.
 //
@@ -114,9 +114,9 @@ func ExecutorCommand(runID, base, binaryPath string, args ...string) (string, er
 		return "", fmt.Errorf("ssh: executor command: binary path: %w", err)
 	}
 	var b strings.Builder
-	b.WriteString("SPARK_RUN_ID=")
+	b.WriteString("DGX_RUN_ID=")
 	b.WriteString(qRunID)
-	b.WriteString(" SPARK_BASE=")
+	b.WriteString(" DGX_BASE=")
 	b.WriteString(qBase)
 	b.WriteString(" ")
 	b.WriteString(qBinary)

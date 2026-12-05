@@ -14,8 +14,6 @@ import (
 	"strings"
 	"testing"
 	"time"
-
-	"github.com/beardedeagle/dgx/internal/tx"
 )
 
 //go:embed testdata/serving-docker.py
@@ -52,7 +50,7 @@ func TestOracleServingDecisionDiff(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 				defer cancel()
 				cmd := entry.command(ctx, home, "", "_client-serve", token, "vllm", "fixture-model", "--no-ray", "--port", port, "--api-key", apiKey)
-				cmd.Env = append(cmd.Env, "SPARK_STARTUP_TIMEOUT=8")
+				cmd.Env = append(cmd.Env, entry.envKey("STARTUP_TIMEOUT")+"=8")
 				input, err := cmd.StdinPipe()
 				if err != nil {
 					t.Fatal(err)
@@ -86,7 +84,7 @@ func TestOracleServingDecisionDiff(t *testing.T) {
 					waited = true
 					t.Fatalf("serving failed to announce readiness: %v\n%s\n%s", err, strings.Join(lines, "\n"), stderr.String())
 				}
-				logDir := tx.LogDirFor(home)
+				logDir := entry.logDir(home)
 				raw, err := os.ReadFile(filepath.Join(logDir, "active"))
 				if err != nil {
 					t.Fatal(err)
@@ -136,7 +134,7 @@ func servingFixture(t *testing.T, entry fixtureCLI, home string) fixtureCLI {
 	} {
 		writeFixture(t, filepath.Join(bin, name), script, 0o700)
 	}
-	writeFixture(t, filepath.Join(home, ".spark-fabric.env"), "export SPARK_NODE_INDEX=1\n", 0o600)
+	writeFixture(t, filepath.Join(home, ".spark-fabric.env"), "export "+entry.envKey("NODE_INDEX")+"=1\n", 0o600)
 	for _, node := range []string{"local", "peer"} {
 		digit := "c"
 		if node == "peer" {

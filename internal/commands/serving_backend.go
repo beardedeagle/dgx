@@ -287,7 +287,7 @@ var loadServingHostLibrary = func(r runner, h serveHost, tr *tx.Tx, host, target
 	if tr == nil || tr.Decision != tx.DecisionPending {
 		return "", fmt.Errorf("peer NCCL verification requires a provisional run")
 	}
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, base)
 	if err != nil {
 		return "", err

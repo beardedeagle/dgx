@@ -206,7 +206,7 @@ func TestValidateSparkBaseAndRunID(t *testing.T) {
 		}
 	}
 	for _, base := range []string{"192.169", "172.32", "8.8", "bad", "10"} {
-		if err := ValidateSparkBase(base); err == nil || err.Error() != "SPARK_BASE must select a private /16" {
+		if err := ValidateSparkBase(base); err == nil || err.Error() != "DGX_BASE must select a private /16" {
 			t.Errorf("ValidateSparkBase(%q) err = %v", base, err)
 		}
 	}
@@ -313,7 +313,7 @@ func TestHostsBlockPureAndJournaled(t *testing.T) {
 	releaseHeld(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	tr, err := tx.Arm(tx.LogDirFor(home), "")
 	if err != nil {
 		t.Fatalf("Arm: %v", err)
@@ -513,7 +513,7 @@ func TestManualPairRollbackHoldsLockAndRetiresStage(t *testing.T) {
 				}
 				switch {
 				case strings.HasSuffix(command, "self --rollback"):
-					matches, err := filepath.Glob(filepath.Join(remoteHome, ".spark-pair-logs", "peer.*", "dgx"))
+					matches, err := filepath.Glob(filepath.Join(remoteHome, ".dgx-logs", "peer.*", "dgx"))
 					if err != nil || len(matches) != 1 {
 						t.Fatalf("rollback stage = %v, %v", matches, err)
 					}
@@ -560,7 +560,7 @@ func TestRollbackLocalLeavesNoRun(t *testing.T) {
 	releaseHeld(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	f := &fakeRunner{}
 	var o, e bytes.Buffer
 	code := RollbackLocal(f, &o, &e)

@@ -13,7 +13,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/beardedeagle/dgx/internal/tx"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -57,10 +56,10 @@ func TestOracleLocalGrantDiff(t *testing.T) {
 				assertMode(t, dir, 0o700)
 				assertFileContents(t, sshConfig, config)
 				assertMode(t, sshConfig, 0o640)
-				assertAbsent(t, filepath.Join(tx.LogDirFor(home), "active"))
+				assertAbsent(t, filepath.Join(entry.logDir(home), "active"))
 				assertAbsent(t, filepath.Join(home, "executed"))
 			}
-			records, err := filepath.Glob(filepath.Join(tx.LogDirFor(home), "decision-*"))
+			records, err := filepath.Glob(filepath.Join(entry.logDir(home), "decision-*"))
 			if err != nil || len(records) != 2 {
 				t.Fatalf("grant decision records = %v, %v", records, err)
 			}
@@ -79,7 +78,7 @@ func TestOraclePreparedGrantRecoveryDiff(t *testing.T) {
 	for _, entry := range compileOraclePair(t) {
 		t.Run(entry.name, func(t *testing.T) {
 			home := t.TempDir()
-			logDir := tx.LogDirFor(home)
+			logDir := entry.logDir(home)
 			runDir := filepath.Join(logDir, "run-"+runID)
 			coordDir := t.TempDir()
 			decision := filepath.Join(coordDir, "decision-"+runID)

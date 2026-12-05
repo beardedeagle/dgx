@@ -116,7 +116,7 @@ func (t *Tx) runInverse(record undoRecord, logPath string) error {
 	default:
 		cmd = exec.Command(self, slices.Concat([]string{"_undo"}, record)...)
 	}
-	cmd.Env = append(os.Environ(), "SPARK_RUN_ID="+t.RunID,
+	cmd.Env = append(os.Environ(), "DGX_RUN_ID="+t.RunID,
 		"RUN_ID="+t.RunID, "RUN_DIR="+t.RunDir, "LOG_DIR="+t.LogDir)
 	cmd.Stdout = logFile
 	cmd.Stderr = logFile

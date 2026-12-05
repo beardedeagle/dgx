@@ -322,7 +322,7 @@ func TuneDocker(stdout, stderr io.Writer) int {
 }
 
 func tuneDocker(r runner, stdout, stderr io.Writer) int {
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -445,7 +445,7 @@ func HardenSudo(stdout, stderr io.Writer) int {
 }
 
 func hardenSudo(r runner, stdout, stderr io.Writer) int {
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -946,7 +946,7 @@ func HardenSSHD(stdout, stderr io.Writer) int {
 }
 
 func hardenSSHD(r runner, stdout, stderr io.Writer) int {
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -1118,7 +1118,7 @@ func statePublish(r runner, args []string, stdin io.Reader, stdout, stderr io.Wr
 	if len(args) > 0 {
 		digest = args[0]
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -1163,7 +1163,7 @@ func grantLocal(r runner, stdin io.Reader, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -1236,7 +1236,7 @@ var grantPeerPrepare = func(target string) error {
 	if tr == nil {
 		return fmt.Errorf("commands: peer prepare %s: no transaction", target)
 	}
-	dgxPath, err := peerPrepareReal(realRunner{}, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+	dgxPath, err := peerPrepareReal(realRunner{}, tr, target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")))
 	if err != nil {
 		return err
 	}
@@ -1255,7 +1255,7 @@ var grantPeerRun = func(target, key string) error {
 	if dgxPath == "" {
 		return fmt.Errorf("commands: peer run %s: not prepared", target)
 	}
-	code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")),
+	code, err := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")),
 		strings.NewReader(key+"\n"), io.Discard, nil, dgxPath, "_grant-local")
 	if err != nil || code != 0 {
 		return fmt.Errorf("commands: peer run %s: _grant-local (exit %d): %w", target, code, err)
@@ -1280,7 +1280,7 @@ func grant(r runner, args []string, stdout, stderr io.Writer) int {
 	if err := validatePublicKey(r, key); err != nil {
 		return requireFail(stderr, "grant requires one valid public key line.")
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -1980,7 +1980,7 @@ func RunCommand(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		defer unlockInstallDeps(held)
 		return runInnerCommand(inner, nil, stdin, stdout, stderr)
 	case "provisional", "cleanup", "recovery":
-		runID := os.Getenv("SPARK_RUN_ID")
+		runID := os.Getenv("DGX_RUN_ID")
 		if runID == "" {
 			runID = os.Getenv("RUN_ID")
 		}
@@ -2295,7 +2295,7 @@ func rocePeerApply(r runner, tr *tx.Tx, rows []sysctl.RoCEIPv4Row, stdout, stder
 // ncclReserveStage mirrors nccl_reserve_stage: validate the run id, journal
 // the discard inverse, and create the stage dir with the dgx owner marker.
 func ncclReserveStage(id string) error {
-	runID := os.Getenv("SPARK_RUN_ID")
+	runID := os.Getenv("DGX_RUN_ID")
 	if runID == "" {
 		runID = os.Getenv("RUN_ID")
 	}

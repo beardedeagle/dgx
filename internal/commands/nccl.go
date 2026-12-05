@@ -655,7 +655,7 @@ func LegacyGuardError(build, benchBuild, savedDigest, digest string) string {
 // validates.
 //
 // Args: name is the oracle's $1 ("NCCL" or "nccl-tests"); explicit is
-// SPARK_NCCL_REF / SPARK_NCCL_TESTS_REF; stateRef and candidateRef are
+// DGX_NCCL_REF / DGX_NCCL_TESTS_REF; stateRef and candidateRef are
 // the state lookups; cachedRef is the .spark-ref file content ("" when
 // absent); remoteTag is the pre-fetched newest tag.
 //
@@ -1732,9 +1732,9 @@ func HeadGuardError(fabricEnv string, present bool) string {
 	if !present {
 		return ""
 	}
-	// Mirrors grep -Eq '^export SPARK_NODE_INDEX=(\"1\"|1)$'.
+	// Mirrors grep -Eq '^export DGX_NODE_INDEX=(\"1\"|1)$'.
 	for _, line := range strings.Split(fabricEnv, "\n") {
-		if line == `export SPARK_NODE_INDEX=1` || line == `export SPARK_NODE_INDEX="1"` {
+		if line == `export DGX_NODE_INDEX=1` || line == `export DGX_NODE_INDEX="1"` {
 			return ""
 		}
 	}
@@ -1810,8 +1810,8 @@ func buildNCCL(r runner, args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, lerr.Error())
 		return 1
 	}
-	explicit := os.Getenv("SPARK_NCCL_REF")
-	testsExplicit := os.Getenv("SPARK_NCCL_TESTS_REF")
+	explicit := os.Getenv("DGX_NCCL_REF")
+	testsExplicit := os.Getenv("DGX_NCCL_TESTS_REF")
 	stateRef, _ := ledger.Get("nccl_ref")
 	candidateRef, _ := ledger.Get("nccl_candidate_ref")
 	testsStateRef, _ := ledger.Get("nccl_tests_ref")
@@ -1849,7 +1849,7 @@ func buildNCCL(r runner, args []string, stdout, stderr io.Writer) int {
 		return 1
 	}
 	// Arm the build transaction so the staged directory is owned.
-	tr, aerr := tx.Arm(tx.LogDirFor(home), os.Getenv("SPARK_RUN_ID"))
+	tr, aerr := tx.Arm(tx.LogDirFor(home), os.Getenv("DGX_RUN_ID"))
 	if aerr != nil {
 		_, _ = fmt.Fprintln(stderr, aerr.Error())
 		return 1
@@ -2254,7 +2254,7 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 	}
 	for _, peer := range peers {
 		target := clusterTransferHost(peer, hosts, direct)
-		dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+		dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")))
 		if err != nil {
 			return err
 		}
@@ -2262,7 +2262,7 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 		w := &printer{w: stdout}
 		w.Printf("Staging build %s on %s via %s\n", id, peer, target)
 		if id == tr.RunID {
-			if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, io.Discard, stderr, dgxPath, "_run-command", "provisional", "nccl_reserve_stage", id); rerr != nil || code != 0 {
+			if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")), nil, io.Discard, stderr, dgxPath, "_run-command", "provisional", "nccl_reserve_stage", id); rerr != nil || code != 0 {
 				return fmt.Errorf("nccl: reserve stage on %s (exit %d): %w", peer, code, rerr)
 			}
 			if err := copyBuildToPeer(tr, target, dgxPath, root, stderr); err != nil {
@@ -2270,7 +2270,7 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 			}
 		}
 		// Verify MPI for reused artifacts as well as freshly staged copies.
-		base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+		base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 		code, err := peerRunBinary(target, tr.RunID, base, nil, io.Discard, stderr, dgxPath, "_run-command", "provisional", "nccl_mpi", "check")
 		if err != nil || code != 0 && code != 1 {
 			return fmt.Errorf("nccl: check MPI on %s (exit %d): %v", peer, code, err)
@@ -2282,7 +2282,7 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 		}
 		// Inventory fingerprint must match the head.
 		var invOut bytes.Buffer
-		if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, &invOut, stderr, dgxPath, "_run-command", "provisional", "nccl_artifact", "inventory", id); rerr != nil || code != 0 {
+		if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")), nil, &invOut, stderr, dgxPath, "_run-command", "provisional", "nccl_artifact", "inventory", id); rerr != nil || code != 0 {
 			return fmt.Errorf("nccl: inventory on %s (exit %d): %w", peer, code, rerr)
 		}
 		if strings.TrimSpace(invOut.String()) != local.Fingerprint {
@@ -2291,7 +2291,7 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 		}
 		// Active selection must match.
 		var idOut bytes.Buffer
-		if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, &idOut, stderr, dgxPath, "_run-command", "provisional", "nccl_build_id"); rerr != nil || code != 0 {
+		if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")), nil, &idOut, stderr, dgxPath, "_run-command", "provisional", "nccl_build_id"); rerr != nil || code != 0 {
 			return fmt.Errorf("nccl: active build on %s (exit %d): %w", peer, code, rerr)
 		}
 		if strings.TrimSpace(idOut.String()) != activeID {
@@ -2305,7 +2305,7 @@ func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, s
 		}
 		if len(pairs) > 0 {
 			args := append([]string{"_run-command", "provisional", "state_set"}, pairs...)
-			if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")), nil, io.Discard, stderr, dgxPath, args...); rerr != nil || code != 0 {
+			if code, rerr := peerRunBinary(target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")), nil, io.Discard, stderr, dgxPath, args...); rerr != nil || code != 0 {
 				return fmt.Errorf("nccl: state sync on %s (exit %d): %w", peer, code, rerr)
 			}
 		}
@@ -2355,7 +2355,7 @@ func copyBuildToPeer(tr *tx.Tx, target, dgxPath, root string, stderr io.Writer) 
 		_ = stream.Close()
 		return err
 	}
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	code, err := peerRunBinary(target, tr.RunID, base, stream, io.Discard, stderr, dgxPath,
 		"_run-command", "provisional", "nccl_receive_build", tr.RunID)
 	_ = stream.Close()
@@ -2458,7 +2458,7 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 	}
 	defer releaseNCCLWorkLock(workFile)
 	// Arm the benchmark transaction.
-	tr, aerr := tx.Arm(logDir, os.Getenv("SPARK_RUN_ID"))
+	tr, aerr := tx.Arm(logDir, os.Getenv("DGX_RUN_ID"))
 	if aerr != nil {
 		_, _ = fmt.Fprintln(stderr, aerr.Error())
 		return 1
@@ -2693,11 +2693,11 @@ func cleanNCCL(r runner, args []string, stdout, stderr io.Writer) int {
 		return requireFail(stderr, err.Error())
 	}
 	defer releaseNCCLWorkLock(work)
-	tr, err := tx.Arm(logDir, os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(logDir, os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		return requireFail(stderr, err.Error())
 	}
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	for _, target := range targets {
 		if _, err := peerPrepareReal(r, tr, target, tr.RunID, base); err != nil {
 			return requireFail(stderr, err.Error())
@@ -3437,7 +3437,7 @@ func ncclRankCommand(tr *tx.Tx, targets []string, stderr io.Writer) ([]string, e
 	if err != nil {
 		return nil, err
 	}
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	for _, target := range targets {
 		var output bytes.Buffer
 		code, err := peerRunBinary(target, tr.RunID, base, nil, &output, stderr, peerStaged[target],
@@ -3457,7 +3457,7 @@ func verifyNCCLTrialBuild(r runner, tr *tx.Tx, home, id string, ledger *state.Le
 	if err != nil {
 		return "", err
 	}
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	for _, target := range targets {
 		dgxPath, err := peerPrepareReal(r, tr, target, tr.RunID, base)
 		if err != nil {

@@ -202,7 +202,7 @@ func syncReceive(dest string, stdin io.Reader, stdout, stderr io.Writer) int {
 	if dest == "" {
 		return requireFail(stderr, "usage: sync-models <local-model-dir>")
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -438,7 +438,7 @@ func syncCopy(target, src, destParent string, tr *tx.Tx, stderr io.Writer) error
 		_ = pw.CloseWithError(err)
 		result <- pipeErr{err: err, summary: s}
 	}()
-	base := ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base"))
+	base := ResolveBase(os.Getenv("DGX_BASE"), stateGet("base"))
 	code, err := peerRunBinary(target, tr.RunID, base, pr, io.Discard, nil, dgxPath, "_sync-receive", dest)
 	if err != nil {
 		_ = pr.CloseWithError(err)

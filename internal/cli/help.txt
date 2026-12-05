@@ -81,35 +81,35 @@ Flags for pair and self:
                              to this script after staging the plan on all nodes.
 
 Environment overrides:
-  SPARK_BASE                 First two subnet octets; default 192.168.
+  DGX_BASE                 First two subnet octets; default 192.168.
                              Takes precedence over --rfc1918.
-  SPARK_MTU_CANDIDATES       Space-separated MTUs; default "1500 9000".
-  SPARK_MTU_TRIALS           Forward trials per MTU; default 2.
-  SPARK_NCCL_REF             NCCL build ref; default latest release tag.
-  SPARK_NCCL_TESTS_REF       nccl-tests ref; default latest release tag.
+  DGX_MTU_CANDIDATES       Space-separated MTUs; default "1500 9000".
+  DGX_MTU_TRIALS           Forward trials per MTU; default 2.
+  DGX_NCCL_REF             NCCL build ref; default latest release tag.
+  DGX_NCCL_TESTS_REF       nccl-tests ref; default latest release tag.
                              Recorded refs are reused on subsequent builds.
-  SPARK_VLLM_IMAGE           Default nvcr.io/nvidia/vllm:26.11-py3.
-  SPARK_SGLANG_IMAGE         Default lmsysorg/sglang:v0.5.23-cu130.
-  SPARK_VLLM_MODELS          Cache directory; default ~/.cache/huggingface.
+  DGX_VLLM_IMAGE           Default nvcr.io/nvidia/vllm:26.11-py3.
+  DGX_SGLANG_IMAGE         Default lmsysorg/sglang:v0.5.23-cu130.
+  DGX_VLLM_MODELS          Cache directory; default ~/.cache/huggingface.
                              Must exist on all nodes; see sync-models.
-  SPARK_VLLM_EXTRA_ENV       Additional Docker "-e KEY=VAL" arguments.
-  SPARK_SGLANG_EXTRA_ENV     Additional Docker "-e KEY=VAL" arguments.
-  SPARK_STARTUP_TIMEOUT      Startup deadline in seconds; default 900.
-  SPARK_API_CLIENT_CERT      Client certificate PEM path on this system.
-  SPARK_API_CLIENT_KEY       Client key PEM path; set both for mTLS probes.
-  SPARK_RAY_MTLS             0 (SSH only, default) or 1 (also deploy Caddy).
-  SPARK_RAY_MTLS_DIR         Private absolute directory: server.crt, server.key,
+  DGX_VLLM_EXTRA_ENV       Additional Docker "-e KEY=VAL" arguments.
+  DGX_SGLANG_EXTRA_ENV     Additional Docker "-e KEY=VAL" arguments.
+  DGX_STARTUP_TIMEOUT      Startup deadline in seconds; default 900.
+  DGX_API_CLIENT_CERT      Client certificate PEM path on this system.
+  DGX_API_CLIENT_KEY       Client key PEM path; set both for mTLS probes.
+  DGX_RAY_MTLS             0 (SSH only, default) or 1 (also deploy Caddy).
+  DGX_RAY_MTLS_DIR         Private absolute directory: server.crt, server.key,
                              client-ca.crt. Required when Ray mTLS is enabled.
-  SPARK_RAY_MTLS_NAME        Server certificate DNS name or IP; required.
-  SPARK_RAY_MTLS_LISTEN      HTTPS IP:port; default 0.0.0.0:8443; bracket IPv6.
-  SPARK_RAY_CLIENT_CERT      Gateway-check client PEM path; required with mTLS.
-  SPARK_RAY_CLIENT_KEY       Gateway-check private key path; required with mTLS.
-  SPARK_RAY_CADDY_IMAGE      Optional ARM64 image override; default Caddy 2.11.4
+  DGX_RAY_MTLS_NAME        Server certificate DNS name or IP; required.
+  DGX_RAY_MTLS_LISTEN      HTTPS IP:port; default 0.0.0.0:8443; bracket IPv6.
+  DGX_RAY_CLIENT_CERT      Gateway-check client PEM path; required with mTLS.
+  DGX_RAY_CLIENT_KEY       Gateway-check private key path; required with mTLS.
+  DGX_RAY_CADDY_IMAGE      Optional ARM64 image override; default Caddy 2.11.4
                              Alpine, pinned by digest. See README for reload.
-  SPARK_DEBUG=1              Enable redacted execution tracing.
+  DGX_DEBUG=1              Enable redacted execution tracing.
 
 State is recorded in ~/.spark-pair-state. Transaction logs and recovery
-snapshots are under ~/.spark-pair-logs/. Failed transactions attempt to
+snapshots are under ~/.dgx-logs/. Failed transactions attempt to
 restore tracked configuration; incomplete recovery retains its snapshots.
 Retry on the affected node with recover <run-id>. See README.md
 for rollback coverage, retained artifacts, and purge behavior.

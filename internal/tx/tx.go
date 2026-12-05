@@ -62,8 +62,11 @@ func newID() (string, error) {
 // ValidRunID reports whether s is a syntactically valid run id.
 func ValidRunID(s string) bool { return runIDPattern.MatchString(s) }
 
+// LogDirName is DGX's transaction directory name within each user's home.
+const LogDirName = ".dgx-logs"
+
 // LogDirFor returns the transaction log directory for a home directory.
-func LogDirFor(home string) string { return filepath.Join(home, ".spark-pair-logs") }
+func LogDirFor(home string) string { return filepath.Join(home, LogDirName) }
 
 // held is the process-level transaction holder (one lock per process).
 // Not safe for concurrent use; the CLI is single-threaded.

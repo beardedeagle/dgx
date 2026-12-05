@@ -23,16 +23,16 @@ import (
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
-// runPeer sets HOME/SPARK_RUN_ID/USER, runs fn with the fake runner, and
+// runPeer sets HOME/DGX_RUN_ID/USER, runs fn with the fake runner, and
 // releases the held transaction after the test. It returns the exit code,
 // captured streams, the temporary home and the held run directory.
 func runPeer(t *testing.T, f *fakeRunner, fn func(r runner, out, serr *bytes.Buffer) int) (code int, out, serr, home, runDir string) {
 	t.Helper()
 	home = t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	t.Setenv("USER", "spark-test")
-	t.Setenv("SPARK_BASE", "")
+	t.Setenv("DGX_BASE", "")
 	t.Cleanup(func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()
@@ -293,7 +293,7 @@ func TestPrepareCommitHappy(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USER", "spark-test")
 	_, runID := armTestRun(t, home)
-	t.Setenv("SPARK_RUN_ID", runID)
+	t.Setenv("DGX_RUN_ID", runID)
 	logDir := tx.LogDirFor(home)
 	var out, serr bytes.Buffer
 	code := prepareCommit(&out, &serr)
@@ -320,7 +320,7 @@ func TestPrepareCommitMeshNetplan(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(logDir, "run-"+runID, "mesh-netplan"), []byte("x\n"), 0o600); err != nil {
 		t.Fatalf("write mesh-netplan: %v", err)
 	}
-	t.Setenv("SPARK_RUN_ID", runID)
+	t.Setenv("DGX_RUN_ID", runID)
 	var out, serr bytes.Buffer
 	code := prepareCommit(&out, &serr)
 	if code != 1 {
@@ -341,7 +341,7 @@ func TestPrepareCommitBadRun(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USER", "spark-test")
-	t.Setenv("SPARK_RUN_ID", "not-a-run-id")
+	t.Setenv("DGX_RUN_ID", "not-a-run-id")
 	var out, serr bytes.Buffer
 	code := prepareCommit(&out, &serr)
 	if code != 1 {
@@ -357,7 +357,7 @@ func TestCommitLocalHappy(t *testing.T) {
 	t.Setenv("HOME", home)
 	t.Setenv("USER", "spark-test")
 	logDir, runID := armTestRun(t, home)
-	t.Setenv("SPARK_RUN_ID", runID)
+	t.Setenv("DGX_RUN_ID", runID)
 	var out, serr bytes.Buffer
 	code := commitLocal(&out, &serr)
 	if code != 0 {
@@ -392,7 +392,7 @@ func TestCommitLocalMissingRun(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USER", "spark-test")
-	t.Setenv("SPARK_RUN_ID", "0123456789abcdef0123456789abcdef")
+	t.Setenv("DGX_RUN_ID", "0123456789abcdef0123456789abcdef")
 	var out, serr bytes.Buffer
 	code := commitLocal(&out, &serr)
 	if code != 1 {
@@ -684,7 +684,7 @@ func TestRefreshEnvHappy(t *testing.T) {
 		return "", "", 0, nil
 	}
 	code, out, serr, home, _ := runPeer(t, f, func(r runner, out, serr *bytes.Buffer) int {
-		if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".spark-fabric.env"), []byte("export SPARK_NODE_INDEX=2\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".spark-fabric.env"), []byte("export DGX_NODE_INDEX=2\n"), 0o600); err != nil {
 			t.Fatalf("write env: %v", err)
 		}
 		return refreshEnv(r, func() string { return "" }, out, serr)
@@ -710,9 +710,9 @@ func TestRefreshEnvHappy(t *testing.T) {
 	}
 	body := string(envWrite.Content)
 	for _, want := range []string{
-		"export SPARK_NODE_INDEX=2",
-		"export SPARK_FABRIC_IP0=\"192.168.100.11\"",
-		"export SPARK_FABRIC_IP1=\"192.168.101.11\"",
+		"export DGX_NODE_INDEX=2",
+		"export DGX_FABRIC_IP0=\"192.168.100.11\"",
+		"export DGX_FABRIC_IP1=\"192.168.101.11\"",
 		"export NCCL_SOCKET_IFNAME=\"enoAA\"",
 		"export NCCL_IB_HCA=\"=mlx5_0,mlx5_1\"",
 		"export NCCL_IB_MERGE_NICS=1",
@@ -763,8 +763,8 @@ func TestAcceptedPeerRetirementRetriesAfterPartialCleanup(t *testing.T) {
 		peerStaged, peerPrepared, removePeerStage = previousStaged, previousPrepared, previousRemove
 	}()
 	peerStaged = map[string]string{
-		"one": "/peer/.spark-pair-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx",
-		"two": "/peer/.spark-pair-logs/peer.dgxfedcba9876543210fedcba9876543210/dgx",
+		"one": "/peer/.dgx-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx",
+		"two": "/peer/.dgx-logs/peer.dgxfedcba9876543210fedcba9876543210/dgx",
 	}
 	peerPrepared = map[string]bool{"one": true, "two": true}
 	tr, err := tx.Arm(tx.LogDirFor(t.TempDir()), "")
@@ -806,7 +806,7 @@ func TestAcceptedDirectCommitStartsWithHeadAndStillAttemptsAllPeers(t *testing.T
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USER", "spark-test")
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	tr, err := tx.Arm(tx.LogDirFor(home), "")
 	if err != nil {
 		t.Fatal(err)
@@ -817,8 +817,8 @@ func TestAcceptedDirectCommitStartsWithHeadAndStillAttemptsAllPeers(t *testing.T
 		peerStaged, peerPrepared, sshRun, removePeerStage = previousStaged, previousPrepared, previousSSH, previousRemove
 	})
 	peerStaged = map[string]string{
-		"one": "/peer/.spark-pair-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx",
-		"two": "/peer/.spark-pair-logs/peer.dgxfedcba9876543210fedcba9876543210/dgx",
+		"one": "/peer/.dgx-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx",
+		"two": "/peer/.dgx-logs/peer.dgxfedcba9876543210fedcba9876543210/dgx",
 	}
 	peerPrepared = map[string]bool{"one": true, "two": true}
 	if err := saveStagedPeers(tr); err != nil {
@@ -891,7 +891,7 @@ func TestAcceptedDirectCommitStartsWithHeadAndStillAttemptsAllPeers(t *testing.T
 func TestFailedPeerUploadCanBeCleanedUpFromJournal(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USER", "spark-test")
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), "")
 	if err != nil {
 		t.Fatal(err)
@@ -899,7 +899,7 @@ func TestFailedPeerUploadCanBeCleanedUpFromJournal(t *testing.T) {
 	t.Cleanup(tr.Release)
 	t.Setenv("RUN_DIR", tr.RunDir)
 	remoteHome := t.TempDir()
-	logRoot := filepath.Join(remoteHome, ".spark-pair-logs")
+	logRoot := filepath.Join(remoteHome, ".dgx-logs")
 	const target = "worker-upload-fixture"
 	var stage string
 	previousSSH := sshRun
@@ -968,7 +968,7 @@ func TestCleanupPeerStageHandlesIncompleteDirectories(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			remoteHome := t.TempDir()
-			logRoot := filepath.Join(remoteHome, ".spark-pair-logs")
+			logRoot := filepath.Join(remoteHome, ".dgx-logs")
 			sshRun = func(args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
 				return runPeerFixture(t, remoteHome, peerFixtureArgs(t, args[len(args)-1]), stdin, stdout, stderr)
 			}
@@ -1008,7 +1008,7 @@ func TestPeerStageRetirementResumesAfterLostOwnershipMoveReply(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("USER", "spark-test")
 	remoteHome := t.TempDir()
-	stage := filepath.Join(remoteHome, ".spark-pair-logs", "peer.dgx"+strings.Repeat("a", 32))
+	stage := filepath.Join(remoteHome, ".dgx-logs", "peer.dgx"+strings.Repeat("a", 32))
 	if err := os.MkdirAll(filepath.Join(stage, peerStageOwnership), 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -1054,7 +1054,7 @@ func TestPeerStageRefusesUnsafeDirectoryAndBadChecksum(t *testing.T) {
 			remoteHome := t.TempDir()
 			t.Setenv("HOME", t.TempDir())
 			t.Setenv("USER", "spark-test")
-			logRoot := filepath.Join(remoteHome, ".spark-pair-logs")
+			logRoot := filepath.Join(remoteHome, ".dgx-logs")
 			if tc.name == "symlinked log directory" {
 				backing := filepath.Join(remoteHome, "other")
 				if err := os.Mkdir(backing, 0o700); err != nil {

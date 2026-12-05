@@ -29,7 +29,7 @@ func init() {
 func runTuneGPU(t *testing.T, f *fakeRunner) (code int, out, serr, runDir string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	defer func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()
@@ -46,7 +46,7 @@ func runTuneGPU(t *testing.T, f *fakeRunner) (code int, out, serr, runDir string
 func runTuneOOM(t *testing.T, f *fakeRunner) (code int, out, serr, runDir string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	defer func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()
@@ -82,7 +82,7 @@ func runTuneCPU(t *testing.T, f *cpuFake, paths []string) (code int, out, serr, 
 	cpuGovernorPaths = func() []string { return append([]string(nil), paths...) }
 	t.Cleanup(func() { cpuGovernorPaths = prev })
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	defer func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()
@@ -733,7 +733,7 @@ func TestTuneOOMBaselineCaptured(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code = %d stderr %q", code, serr)
 	}
-	logDir := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs")
+	logDir := filepath.Join(os.Getenv("HOME"), ".dgx-logs")
 	raw, err := os.ReadFile(filepath.Join(logDir, "baseline-oom", "state"))
 	if err != nil {
 		t.Fatalf("read baseline state: %v", err)

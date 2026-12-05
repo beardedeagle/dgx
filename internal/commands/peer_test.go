@@ -106,7 +106,7 @@ func TestCoordinatorRouteIgnoresShellContext(t *testing.T) {
 	runDir := t.TempDir()
 	ctx := `declare -g RUN_ID="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 declare -g RUN_COORDINATOR="192.168.44.10"
-declare -g RUN_COORD_LOG_DIR="/home/u/.spark-pair-logs"
+declare -g RUN_COORD_LOG_DIR="/home/u/.dgx-logs"
 `
 	if err := os.WriteFile(filepath.Join(runDir, "context"), []byte(ctx), 0o600); err != nil {
 		t.Fatal(err)

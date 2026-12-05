@@ -19,7 +19,7 @@ import (
 func runInference(t *testing.T, f *fakeRunner, fn func(r runner, out, serr *bytes.Buffer) int) (code int, out, serr, runDir string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	t.Setenv("USER", "spark-test")
 	t.Setenv("SSH_CONNECTION", "")
 	defer func() {

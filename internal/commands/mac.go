@@ -159,12 +159,12 @@ func macSSHArgs(head string, extra ...string) []string {
 }
 
 // macSSHEnv mirrors ssh_env(): the process environment minus every
-// SPARK_MAC_* variable, so the companion's own knobs never leak into ssh.
+// DGX_MAC_* variable, so the companion's own knobs never leak into ssh.
 func macSSHEnv() map[string]string {
 	env := map[string]string{}
 	for _, kv := range os.Environ() {
 		k, v, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "SPARK_MAC_") {
+		if strings.HasPrefix(k, "DGX_MAC_") {
 			continue
 		}
 		env[k] = v
@@ -176,7 +176,7 @@ func macSSHProcessEnv() []string {
 	env := []string{}
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if !strings.HasPrefix(k, "SPARK_MAC_") {
+		if !strings.HasPrefix(k, "DGX_MAC_") {
 			env = append(env, kv)
 		}
 	}
@@ -230,12 +230,12 @@ func hasSetting(settings []string, key string) bool {
 
 // deployRemote wraps the _client-serve argv in spark-mac's remote string:
 // `exec $HOME/.local/bin/dgx <argv...>` with an optional
-// `exec env SPARK_API_CLIENT_CERT=... SPARK_API_CLIENT_KEY=...` head-certs
+// `exec env DGX_API_CLIENT_CERT=... DGX_API_CLIENT_KEY=...` head-certs
 // prefix.
 func deployRemote(argv []string, headCert, headKey string) string {
 	prefix := "exec "
 	if headCert != "" && headKey != "" {
-		prefix = "exec " + shellJoinWords([]string{"env", "SPARK_API_CLIENT_CERT=" + headCert, "SPARK_API_CLIENT_KEY=" + headKey}) + " "
+		prefix = "exec " + shellJoinWords([]string{"env", "DGX_API_CLIENT_CERT=" + headCert, "DGX_API_CLIENT_KEY=" + headKey}) + " "
 	}
 	return prefix + headBinary() + " " + shellJoinWords(argv)
 }
@@ -296,7 +296,7 @@ var macDaemon = func(tcp, ctl net.Listener, daemonArgs []string) error {
 	return nil
 }
 
-// macSSHRun runs one ssh argv with SPARK_MAC_* variables stripped so Mac
+// macSSHRun runs one ssh argv with DGX_MAC_* variables stripped so Mac
 // secrets never reach the peer. A real runner executes directly with a
 // filtered environment; fakes receive the filtered map for assertion.
 func macSSHRun(r runner, args []string, stdin []byte) (string, string, int, error) {
@@ -1130,7 +1130,7 @@ var macDeployStart = func(head, remote string, stderr io.Writer) (deployProc, er
 	env := []string{}
 	for _, kv := range os.Environ() {
 		k, _, _ := strings.Cut(kv, "=")
-		if strings.HasPrefix(k, "SPARK_MAC_") {
+		if strings.HasPrefix(k, "DGX_MAC_") {
 			continue
 		}
 		env = append(env, kv)
@@ -1419,14 +1419,14 @@ func macModel(r runner, ws macWorkspace, args serving.MacArgs, stdout, stderr io
 	if name == "" {
 		name = args.Model
 	}
-	client, err := endpointClient(args.HTTPS, os.Getenv("SPARK_MAC_CA"), os.Getenv("SPARK_MAC_CLIENT_CERT"), os.Getenv("SPARK_MAC_CLIENT_KEY"))
+	client, err := endpointClient(args.HTTPS, os.Getenv("DGX_MAC_CA"), os.Getenv("DGX_MAC_CLIENT_CERT"), os.Getenv("DGX_MAC_CLIENT_KEY"))
 	if err != nil {
 		if created {
 			_ = tunnelClose(r, ws, args)
 		}
 		return err
 	}
-	token := os.Getenv("SPARK_MAC_API_KEY")
+	token := os.Getenv("DGX_MAC_API_KEY")
 	accepted := false
 	defer func() {
 		if err != nil {
@@ -1437,8 +1437,8 @@ func macModel(r runner, ws macWorkspace, args serving.MacArgs, stdout, stderr io
 			}
 		}
 	}()
-	headCert := os.Getenv("SPARK_MAC_HEAD_CERT")
-	headKey := os.Getenv("SPARK_MAC_HEAD_KEY")
+	headCert := os.Getenv("DGX_MAC_HEAD_CERT")
+	headKey := os.Getenv("DGX_MAC_HEAD_KEY")
 	if (headCert != "") != (headKey != "") {
 		return fmt.Errorf("supply both head-side client certificate and key paths")
 	}

@@ -270,7 +270,7 @@ func restoreGovernor(path, prev string) error {
 // ncclDiscardStage replays the oracle's nccl_discard_stage: delete the
 // staged build directory for the current run only, after owner checks.
 func ncclDiscardStage(id string) error {
-	runID := os.Getenv("SPARK_RUN_ID")
+	runID := os.Getenv("DGX_RUN_ID")
 	if runID == "" {
 		runID = os.Getenv("RUN_ID")
 	}
@@ -561,7 +561,7 @@ func removeDockerMembership(user string, stderr io.Writer) error {
 func ncclCleanRestore(key string) error {
 	home := os.Getenv("HOME")
 	logDir := tx.LogDirFor(home)
-	runID := os.Getenv("SPARK_RUN_ID")
+	runID := os.Getenv("DGX_RUN_ID")
 	if runID == "" {
 		runID = os.Getenv("RUN_ID")
 	}
@@ -590,7 +590,7 @@ func validNCCLHex32(s string) bool {
 // Under the parent recovery lock, accepting or arming a second
 // transaction would fail and would interfere with the recorded decision.
 func servingRestoreUndo(stdout, stderr io.Writer) int {
-	runID := os.Getenv("SPARK_RUN_ID")
+	runID := os.Getenv("DGX_RUN_ID")
 	if runID == "" {
 		runID = os.Getenv("RUN_ID")
 	}

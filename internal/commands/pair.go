@@ -353,7 +353,7 @@ func ValidatePairHostnames(roster string) error {
 	return nil
 }
 
-// ValidateSparkBase mirrors the mesh planner's SPARK_BASE gate: a non-empty
+// ValidateSparkBase mirrors the mesh planner's DGX_BASE gate: a non-empty
 // base must be a private /16 (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16).
 // The switched fabric places no such gate on its base; switched runners use
 // validateSparkBaseShape and the direct planner keeps this strict check.
@@ -366,7 +366,7 @@ func ValidateSparkBase(base string) error {
 		return nil
 	}
 	if !isPrivateBase(base) {
-		return errors.New("SPARK_BASE must select a private /16")
+		return errors.New("DGX_BASE must select a private /16")
 	}
 	return nil
 }
@@ -380,15 +380,15 @@ func validateSparkBaseShape(base string) error {
 	}
 	parts := strings.Split(base, ".")
 	if len(parts) != 2 {
-		return errors.New("SPARK_BASE must select a private /16")
+		return errors.New("DGX_BASE must select a private /16")
 	}
 	for _, part := range parts {
 		if part == "" || !reMTUNumeric.MatchString(part) {
-			return errors.New("SPARK_BASE must select a private /16")
+			return errors.New("DGX_BASE must select a private /16")
 		}
 		n, err := strconv.Atoi(part)
 		if err != nil || n < 0 || n > 255 {
-			return errors.New("SPARK_BASE must select a private /16")
+			return errors.New("DGX_BASE must select a private /16")
 		}
 	}
 	return nil
@@ -423,12 +423,12 @@ func isPrivateBase(base string) bool {
 	return false
 }
 
-// ResolveBase mirrors restore_base's precedence: an explicit SPARK_BASE
+// ResolveBase mirrors restore_base's precedence: an explicit DGX_BASE
 // wins, then the recorded state value, then the default 192.168. The oracle
 // also exports the winner so later restore calls no-op; this pure helper
 // only computes the value and the caller exports it.
 //
-// Args: envBase is SPARK_BASE ("" when unset); recorded is the persisted
+// Args: envBase is DGX_BASE ("" when unset); recorded is the persisted
 // base ("" when absent).
 //
 // Returns: the effective two-octet base.
@@ -958,7 +958,7 @@ func pair(r runner, args []string, stdout, stderr io.Writer) int {
 			return code
 		}
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -1025,7 +1025,7 @@ func self(r runner, args []string, stdout, stderr io.Writer) int {
 			return code
 		}
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1

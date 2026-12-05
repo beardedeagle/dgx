@@ -19,7 +19,7 @@ const sysctlConfPath = "/etc/sysctl.d/90-spark-pair.conf"
 func runTuneSysctl(t *testing.T, f *fakeRunner) (code int, out, serr, runDir string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	defer func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()
@@ -192,7 +192,7 @@ func TestTuneSysctlApplyFailure(t *testing.T) {
 func TestTuneSysctlArmFailure(t *testing.T) {
 	f := tuneFake()
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SPARK_RUN_ID", "not-a-run-id")
+	t.Setenv("DGX_RUN_ID", "not-a-run-id")
 	var out, serr bytes.Buffer
 	code := tuneSysctl(f, &out, &serr)
 	if code != 1 {
@@ -241,7 +241,7 @@ func TestTuneSysctlTabsJournaled(t *testing.T) {
 func runTuneSwap(t *testing.T, f *fakeRunner) (code int, out, serr, runDir string) {
 	t.Helper()
 	t.Setenv("HOME", t.TempDir())
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	defer func() {
 		if held := tx.HeldTx(); held != nil {
 			held.Release()
@@ -261,7 +261,7 @@ func TestTuneSwapBaselineCaptured(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("code = %d stderr %q", code, serr)
 	}
-	logDir := filepath.Join(os.Getenv("HOME"), ".spark-pair-logs")
+	logDir := filepath.Join(os.Getenv("HOME"), ".dgx-logs")
 	raw, err := os.ReadFile(filepath.Join(logDir, "baseline-swap", "state"))
 	if err != nil {
 		t.Fatalf("read baseline state: %v", err)

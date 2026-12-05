@@ -35,12 +35,12 @@ const NumStreams = 8
 // state one; the original shell tool falls back to 8 seconds.
 const DefaultDuration = 8
 
-// DefaultTrials is the autotune trial count when SPARK_MTU_TRIALS is
+// DefaultTrials is the autotune trial count when DGX_MTU_TRIALS is
 // unset.
 const DefaultTrials = 2
 
 // DefaultCandidates is the autotune candidate set when
-// SPARK_MTU_CANDIDATES is unset.
+// DGX_MTU_CANDIDATES is unset.
 var DefaultCandidates = []int{1500, 9000}
 
 // BidirThreshold is the fraction of a path's forward mean its weakest
@@ -645,11 +645,11 @@ func ParseCandidates(raw string) ([]int, error) {
 // Returns: the validated trial count, or an error.
 func ParseTrials(raw string) (int, error) {
 	if raw == "" || raw[0] < '1' || raw[0] > '9' || !isDigits(raw) {
-		return 0, fmt.Errorf("bench: parse trials: SPARK_MTU_TRIALS must be a positive integer")
+		return 0, fmt.Errorf("bench: parse trials: DGX_MTU_TRIALS must be a positive integer")
 	}
 	value, err := strconv.Atoi(raw)
 	if err != nil || value < 1 {
-		return 0, fmt.Errorf("bench: parse trials: SPARK_MTU_TRIALS must be a positive integer")
+		return 0, fmt.Errorf("bench: parse trials: DGX_MTU_TRIALS must be a positive integer")
 	}
 	return value, nil
 }
@@ -685,7 +685,7 @@ func PlanSweep(candidates []int, trials int, paths []string) (SweepPlan, error) 
 		return SweepPlan{}, fmt.Errorf("bench: plan sweep: empty MTU candidates")
 	}
 	if trials < 1 {
-		return SweepPlan{}, fmt.Errorf("bench: plan sweep: SPARK_MTU_TRIALS must be a positive integer")
+		return SweepPlan{}, fmt.Errorf("bench: plan sweep: DGX_MTU_TRIALS must be a positive integer")
 	}
 	if len(paths) == 0 {
 		return SweepPlan{}, fmt.Errorf("bench: plan sweep: no fabric paths to measure")

@@ -82,7 +82,7 @@ func TuneCPU(stdout, stderr io.Writer) int {
 }
 
 func tuneCPU(r runner, stdout, stderr io.Writer) int {
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1

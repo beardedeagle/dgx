@@ -121,9 +121,9 @@ func runBuildNCCL(t *testing.T, f *fakeRunner, args ...string) (code int, out, s
 		home = real
 	}
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
-	t.Setenv("SPARK_NCCL_REF", "v1")
-	t.Setenv("SPARK_NCCL_TESTS_REF", "v1")
+	t.Setenv("DGX_RUN_ID", "")
+	t.Setenv("DGX_NCCL_REF", "v1")
+	t.Setenv("DGX_NCCL_TESTS_REF", "v1")
 	var oBuf, eBuf bytes.Buffer
 	code = buildNCCL(f, args, &oBuf, &eBuf)
 	defer func() {
@@ -142,7 +142,7 @@ func runBenchNCCL(t *testing.T, f *fakeRunner, command string, args ...string) (
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	cleanArtifact(t, home, "legacy")
 	var oBuf, eBuf bytes.Buffer
 	code = benchNCCL(f, command, args, &oBuf, &eBuf)
@@ -820,7 +820,7 @@ func TestNCCLDirectRankLauncherMustMatchAtEveryNode(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USER", "spark-test")
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	tr, err := tx.Arm(tx.LogDirFor(home), "")
 	if err != nil {
 		t.Fatal(err)
@@ -828,7 +828,7 @@ func TestNCCLDirectRankLauncherMustMatchAtEveryNode(t *testing.T) {
 	t.Cleanup(tr.Release)
 	previousSSH, previousStaged := sshRun, peerStaged
 	t.Cleanup(func() { sshRun, peerStaged = previousSSH, previousStaged })
-	peerStaged = map[string]string{"worker": "/remote/.spark-pair-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx"}
+	peerStaged = map[string]string{"worker": "/remote/.dgx-logs/peer.dgx0123456789abcdef0123456789abcdef/dgx"}
 	rankPath := filepath.Join(tr.RunDir, "nccl-rank")
 	peerLauncher := rankPath
 	sshRun = func(args []string, _ io.Reader, stdout, _ io.Writer) (int, error) {
@@ -1134,10 +1134,10 @@ func TestCleanHelpers(t *testing.T) {
 	if msg := HeadGuardError("", false); msg != "" {
 		t.Errorf("absent head guard = %q", msg)
 	}
-	if msg := HeadGuardError("export SPARK_NODE_INDEX=1\n", true); msg != "" {
+	if msg := HeadGuardError("export DGX_NODE_INDEX=1\n", true); msg != "" {
 		t.Errorf("head guard = %q", msg)
 	}
-	if msg := HeadGuardError("export SPARK_NODE_INDEX=2\n", true); msg != "run clean-nccl on the paired head" {
+	if msg := HeadGuardError("export DGX_NODE_INDEX=2\n", true); msg != "run clean-nccl on the paired head" {
 		t.Errorf("non-head = %q", msg)
 	}
 	if LibraryVersion("/h/lib/libnccl.so.2.32.7") != ".2.32.7" {
@@ -1267,7 +1267,7 @@ func TestCleanNCCLCommand(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	f := &fakeRunner{reads: map[string][]byte{
-		filepath.Join(home, ".spark-fabric.env"): []byte("export SPARK_NODE_INDEX=2\n"),
+		filepath.Join(home, ".spark-fabric.env"): []byte("export DGX_NODE_INDEX=2\n"),
 	}}
 	var oBuf, eBuf bytes.Buffer
 	code = cleanNCCL(f, nil, &oBuf, &eBuf)
@@ -1585,7 +1585,7 @@ func TestCleanPruneExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	t.Setenv("LD_LIBRARY_PATH", "")
 	t.Cleanup(func() {
 		if held := tx.HeldTx(); held != nil {
@@ -1685,7 +1685,7 @@ func TestCleanPruneExecution(t *testing.T) {
 func TestActivateBuildSnapshotsState(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	t.Setenv("SPARK_RUN_ID", "")
+	t.Setenv("DGX_RUN_ID", "")
 	logDir := tx.LogDirFor(home)
 	tr, err := tx.Arm(logDir, "")
 	if err != nil {

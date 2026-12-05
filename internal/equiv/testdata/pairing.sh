@@ -169,14 +169,14 @@ artifact_summary() {
 }
 
 retry_accepted_pair() {
-	local head=$1 peer=$2 log=$3 recovery=$4
-	shift 4
-	local logdir=$head/home/.spark-pair-logs
+	local head=$1 peer=$2 log=$3 recovery=$4 log_name=$5
+	shift 5
+	local logdir=$head/home/$log_name
 	local record run decision status=0
 	record=$(find "$logdir" -maxdepth 1 -name 'decision-*')
 	read -r run decision <"$record"
 	[[ "$run" =~ ^[a-f0-9]{32}$ && "$decision" == accepted ]]
-	[[ -d "$logdir/accepted-$run" && -f "$peer/home/.spark-pair-logs/run-$run/prepared" ]]
+	[[ -d "$logdir/accepted-$run" && -f "$peer/home/$log_name/run-$run/prepared" ]]
 	if [[ "$layout" == direct ]]; then
 		[[ -f "$head/lib/spark-pair-mesh/accepted-$run" && ! -e "$head/lib/spark-pair-mesh/active" ]]
 	fi
@@ -194,6 +194,8 @@ run_pair() {
 	shift
 	local dir=$root/$entry head=$root/$entry/head peer=$root/$entry/peer
 	local head_addr=192.0.2.11 peer_addr=192.0.2.12 result=0 expected=0
+	local log_name=.dgx-logs
+	if [[ "$entry" == oracle ]]; then log_name=.spark-pair-logs; fi
 	local -a layout_flags=()
 	if [[ "$layout" != switched ]]; then layout_flags=("--$layout"); fi
 	mkdir "$dir"
@@ -234,13 +236,13 @@ run_pair() {
 	if [[ "$vote" == commit-retry ]]; then
 		local recovery=recover
 		if [[ "$entry" == oracle ]]; then recovery=_rollback-local; fi
-		retry_accepted_pair "$head" "$peer" "$dir/pair.log" "$recovery" "$@"
+		retry_accepted_pair "$head" "$peer" "$dir/pair.log" "$recovery" "$log_name" "$@"
 	fi
 	local decision run record coordinator_run
 	local alias_suffix=mgmt
 	if [[ "$layout" == switched ]]; then alias_suffix=cx0; fi
 	for node in "$head" "$peer"; do
-		local logdir=$node/home/.spark-pair-logs
+		local logdir=$node/home/$log_name
 		[[ ! -e "$logdir/active" ]]
 		# The reference leaves its script after a rejected vote. Go retires it once rollback succeeds.
 		if [[ "$entry" == go || "$vote" != reject ]]; then
@@ -281,7 +283,7 @@ run_pair() {
 			in_node "$head" timeout 20s runuser -u dgx-test -- "$@" _rollback-local "$coordinator_run" --coordinator \
 				>>"$dir/pair.log" 2>&1
 		done
-		[[ ! -e "$head/home/.spark-pair-logs/active" && ! -e "$peer/home/.spark-pair-logs/active" ]]
+		[[ ! -e "$head/home/$log_name/active" && ! -e "$peer/home/$log_name/active" ]]
 	fi
 }
 
@@ -315,7 +317,15 @@ check_privileged_mtu() {
 	in_node "$node" "${elevated[@]}" begin "$token"
 	in_node "$node" "${elevated[@]}" apply "$token" 1600 persist
 	[[ $(in_node "$node" cat /sys/class/net/fixture-rail/mtu) == 1600 ]]
-	grep -Fxq '      mtu: 1600' "$config"
+	python3 - "$config" <<'PY'
+import sys
+import yaml
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    mtu = yaml.safe_load(stream)["network"]["ethernets"]["fixture-rail"]["mtu"]
+if mtu != 1600:
+    raise SystemExit(f"fixture-rail persisted MTU is {mtu}, want 1600")
+PY
 	if in_node "$node" "${elevated[@]}" restore "$stale"; then return 1; fi
 	[[ $(in_node "$node" cat /sys/class/net/fixture-rail/mtu) == 1600 ]]
 	in_node "$node" "${elevated[@]}" restore "$token"

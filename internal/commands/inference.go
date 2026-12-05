@@ -47,7 +47,7 @@ var syncPeerPrepare = func(target string) error {
 	if tr == nil {
 		return fmt.Errorf("commands: peer prepare %s: no transaction", target)
 	}
-	dgxPath, err := peerPrepareReal(realRunner{}, tr, target, tr.RunID, ResolveBase(os.Getenv("SPARK_BASE"), stateGet("base")))
+	dgxPath, err := peerPrepareReal(realRunner{}, tr, target, tr.RunID, ResolveBase(os.Getenv("DGX_BASE"), stateGet("base")))
 	if err != nil {
 		return err
 	}
@@ -78,7 +78,7 @@ func syncModels(r runner, args []string, hosts, hostname string, direct bool, st
 	if info, err := os.Stat(src); err != nil || !info.IsDir() {
 		return requireFail(stderr, "not a directory: "+src)
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -177,7 +177,7 @@ func tuneInference(r runner, args []string, stdout, stderr io.Writer) int {
 	if lan {
 		host = "0.0.0.0:11434"
 	}
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1

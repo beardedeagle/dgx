@@ -60,9 +60,9 @@ var apiProbe = func(ctx context.Context, r runner, containerID, service, model s
 		Model:   model,
 		Flags:   append([]string{"--host", "0.0.0.0", "--port", "8000"}, flags...),
 	}
-	cert, key := os.Getenv("SPARK_API_CLIENT_CERT"), os.Getenv("SPARK_API_CLIENT_KEY")
+	cert, key := os.Getenv("DGX_API_CLIENT_CERT"), os.Getenv("DGX_API_CLIENT_KEY")
 	if (cert == "") != (key == "") {
-		return fmt.Errorf("set both SPARK_API_CLIENT_CERT and SPARK_API_CLIENT_KEY")
+		return fmt.Errorf("set both DGX_API_CLIENT_CERT and DGX_API_CLIENT_KEY")
 	}
 	if cert != "" {
 		var err error

@@ -22,7 +22,7 @@ func TuneLimits(stdout, stderr io.Writer) int {
 }
 
 func tuneLimits(r runner, stdout, stderr io.Writer) int {
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
@@ -73,7 +73,7 @@ func TuneSwap(stdout, stderr io.Writer) int {
 }
 
 func tuneSwap(r runner, stdout, stderr io.Writer) int {
-	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("SPARK_RUN_ID"))
+	tr, err := tx.Arm(tx.LogDirFor(os.Getenv("HOME")), os.Getenv("DGX_RUN_ID"))
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
