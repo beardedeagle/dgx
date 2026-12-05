@@ -196,8 +196,13 @@ func (f *fakeServeRunner) docker(args []string) (string, string, int, error) {
 	}
 	switch args[0] {
 	case "image":
-		if len(args) >= 4 && args[1] == "inspect" && args[2] == "-f" && args[3] == "{{.Id}}" {
-			return testImageID + "\n", "", 0, nil
+		if len(args) >= 4 && args[1] == "inspect" && args[2] == "-f" {
+			switch args[3] {
+			case "{{.Id}}":
+				return testImageID + "\n", "", 0, nil
+			case "{{.Os}}/{{.Architecture}}":
+				return "linux/arm64\n", "", 0, nil
+			}
 		}
 		if !f.hasImage {
 			return "", "no such image", 1, nil
@@ -977,18 +982,71 @@ func TestGatewayPlatformReject(t *testing.T) {
 		return baseRun(name, args, env, stdin)
 	}
 
+	_, err := rayGatewayPrepare(f, testGatewayEnv(t, "ray.test"), t.TempDir())
+	if err == nil || !strings.Contains(err.Error(), "Ray gateway image must support Linux ARM64: linux/amd64") {
+		t.Errorf("err = %v", err)
+	}
+}
+
+func TestGatewayPrepareValidatesCertificates(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		identity    string
+		untrustedCA bool
+		wantErr     string
+	}{
+		{name: "IP-only certificate", identity: "127.0.0.1"},
+		{name: "different IP", identity: "127.0.0.2", wantErr: "server certificate:"},
+		{name: "untrusted client", identity: "127.0.0.1", untrustedCA: true, wantErr: "client certificate:"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testGatewayEnv(t, "127.0.0.1")
+			env.rayMTLSName = tc.identity
+			if tc.untrustedCA {
+				serverCert, err := os.ReadFile(filepath.Join(env.rayMTLSDir, "server.crt"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(env.rayMTLSDir, "client-ca.crt"), serverCert, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f := newFakeServe()
+			runDir := t.TempDir()
+			st, err := rayGatewayPrepare(f, env, runDir)
+			if tc.wantErr == "" {
+				if err != nil || !st.enabled {
+					t.Fatalf("IP-only gateway was not prepared: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(runDir, "ray-caddy.json")); err != nil {
+					t.Fatalf("read staged Caddy config: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("prepare = %v, want %q", err, tc.wantErr)
+			}
+			if calls := f.callsTo("docker"); len(calls) != 0 {
+				t.Errorf("used Docker after certificate validation failed: %v", calls)
+			}
+		})
+	}
+}
+
+func testGatewayEnv(t *testing.T, identity string) serveEnv {
+	t.Helper()
 	certDir, clientDir := t.TempDir(), t.TempDir()
 	if err := os.Chmod(certDir, 0o700); err != nil {
 		t.Fatal(err)
 	}
 	env := testServeEnv(t.TempDir())
-	env.rayMTLS, env.rayMTLSDir, env.rayMTLSName = "1", certDir, "test"
+	env.rayMTLS, env.rayMTLSDir, env.rayMTLSName = "1", certDir, identity
 	env.rayClientCert = filepath.Join(clientDir, "client.crt")
 	env.rayClientKey = filepath.Join(clientDir, "client.key")
-	if err := makeTestCert(env.rayClientCert, env.rayClientKey); err != nil {
+	if err := makeTestCert(env.rayClientCert, env.rayClientKey, "client.test"); err != nil {
 		t.Fatal(err)
 	}
-	if err := makeTestCert(filepath.Join(certDir, "server.crt"), filepath.Join(certDir, "server.key")); err != nil {
+	if err := makeTestCert(filepath.Join(certDir, "server.crt"), filepath.Join(certDir, "server.key"), identity); err != nil {
 		t.Fatal(err)
 	}
 	clientCA, err := os.ReadFile(env.rayClientCert)
@@ -998,11 +1056,7 @@ func TestGatewayPlatformReject(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(certDir, "client-ca.crt"), clientCA, 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	_, err = rayGatewayPrepare(f, env, t.TempDir())
-	if err == nil || !strings.Contains(err.Error(), "Ray gateway image must support Linux ARM64: linux/amd64") {
-		t.Errorf("err = %v", err)
-	}
+	return env
 }
 
 func TestNCCLDecisions(t *testing.T) {
@@ -1383,8 +1437,8 @@ func TestServingCommitRefusesWrongName(t *testing.T) {
 	}
 }
 
-// makeTestCert writes a self-signed TLS certificate and its private key.
-func makeTestCert(certPath, keyPath string) error {
+// makeTestCert writes a self-signed TLS certificate for one DNS or IP identity.
+func makeTestCert(certPath, keyPath, identity string) error {
 	key, err := rsa.GenerateKey(rand.Reader, 2048)
 	if err != nil {
 		return err
@@ -1398,8 +1452,11 @@ func makeTestCert(certPath, keyPath string) error {
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
 		BasicConstraintsValid: true,
 		IsCA:                  true,
-		DNSNames:              []string{"test"},
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	if ip := net.ParseIP(identity); ip != nil {
+		tmpl.IPAddresses = []net.IP{ip}
+	} else {
+		tmpl.DNSNames = []string{identity}
 	}
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
 	if err != nil {

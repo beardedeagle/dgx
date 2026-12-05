@@ -42,7 +42,6 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"io"
 	"maps"
@@ -676,10 +675,8 @@ func transferTarget(h serveHost, peer string) string {
 	return clusterTransferHost(peer, h.hosts, h.direct)
 }
 
-// rayGatewayState is the validated shape of one ray_gateway_prepare result:
-// the gateway enablement, the staged Caddy config bytes and bind mount.
-// The config bytes and mount are staged under the run directory by the
-// caller so rollback keeps them; this struct only validates and renders.
+// rayGatewayState describes the validated image, listener, and certificate
+// mount for a Ray gateway.
 type rayGatewayState struct {
 	enabled   bool
 	name      string // SPARK_RAY_MTLS_NAME
@@ -778,13 +775,9 @@ func checkedFile(path string, private bool) error {
 	return nil
 }
 
-// rayGatewayPrepare validates the gateway selection and, when enabled,
-// resolves the Caddy image, checks its Id and linux/arm64 platform, and
-// validates the staged config with `caddy validate` (stdin config, read-only
-// root, dropped caps). It stages nothing; callers persist caddyJSON/mount
-// under the run directory the way the oracle stages ray-caddy.json and
-// ray-mount in $RUN_DIR. S8: folder privacy, file modes, cert/key pairing,
-// chain, DNS name, IP-only listen, real caddy validate and --user.
+// rayGatewayPrepare verifies the certificates before accessing Docker.
+// For an enabled gateway, it validates the config in the selected ARM64
+// Caddy image and stages the config and mount in the transaction directory.
 func rayGatewayPrepare(r runner, env serveEnv, logDir string) (rayGatewayState, error) {
 	enabled, err := validateMTLSSelection(env.rayMTLS)
 	if err != nil {
@@ -863,38 +856,8 @@ func rayGatewayPrepare(r runner, env serveEnv, logDir string) (rayGatewayState, 
 	if ip := net.ParseIP(hostPart); ip == nil {
 		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: SPARK_RAY_MTLS_LISTEN must be IP:port (bracket IPv6)") //nolint:staticcheck // verbatim oracle diagnostic
 	}
-	if _, err := tls.LoadX509KeyPair(serverCRT, serverKey); err != nil {
-		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: %v", err) //nolint:staticcheck // verbatim oracle diagnostic
-	}
-	if _, err := tls.LoadX509KeyPair(env.rayClientCert, env.rayClientKey); err != nil {
-		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: %v", err) //nolint:staticcheck // verbatim oracle diagnostic
-	}
-	chainData, _ := os.ReadFile(serverCRT)
-	if _, serr, code, err := r.localRun("openssl", []string{"verify", "-partial_chain", "-trusted", "/dev/stdin", "-untrusted", serverCRT, "-purpose", "sslserver", "-verify_hostname", name, serverCRT}, nil, chainData); err != nil || code != 0 {
-		if err == nil && code != 0 {
-			if !strings.Contains(serr, "No such file") && serr != "" {
-				return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: openssl verify failed: %s", strings.TrimSpace(serr)) //nolint:staticcheck // verbatim oracle diagnostic
-			}
-		}
-	}
-	if _, _, code, err := r.localRun("openssl", []string{"verify", "-CAfile", caFile, "-untrusted", env.rayClientCert, "-purpose", "sslclient", env.rayClientCert}, nil, nil); err != nil || code != 0 {
-		if err == nil && code != 0 {
-			if serr2 := ""; serr2 == "" {
-				caPEM, _ := os.ReadFile(caFile)
-				pool := x509.NewCertPool()
-				pool.AppendCertsFromPEM(caPEM)
-				clientPEM, _ := os.ReadFile(env.rayClientCert)
-				block, _ := pem.Decode(clientPEM)
-				if block != nil {
-					if cert, err2 := x509.ParseCertificate(block.Bytes); err2 == nil {
-						opts := x509.VerifyOptions{Roots: pool, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}
-						if _, verr := cert.Verify(opts); verr != nil {
-							return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: client chain: %v", verr) //nolint:staticcheck // verbatim oracle diagnostic
-						}
-					}
-				}
-			}
-		}
+	if err := verifyRayGatewayCertificates(serverCRT, serverKey, caFile, env); err != nil {
+		return rayGatewayState{}, fmt.Errorf("Invalid Ray mTLS configuration: %w", err) //nolint:staticcheck // preserve preflight diagnostic
 	}
 	image := caddyImage(env.rayCaddyImage)
 	if !dockerImagePresent(r, image) {
@@ -942,9 +905,62 @@ func rayGatewayPrepare(r runner, env serveEnv, logDir string) (rayGatewayState, 
 	return st, nil
 }
 
-// stageGatewayFiles persists the staged gateway config/mount under logDir
-// (the caller's transaction run directory is not known here, so the caller
-// passes tr.RunDir through its wrapper; tests point at a temp dir).
+func verifyRayGatewayCertificates(serverCRT, serverKey, clientCA string, env serveEnv) error {
+	server, err := tls.LoadX509KeyPair(serverCRT, serverKey)
+	if err != nil {
+		return fmt.Errorf("server certificate and key: %w", err)
+	}
+	// The final certificate in the server bundle is the configured trust anchor.
+	anchor, err := x509.ParseCertificate(server.Certificate[len(server.Certificate)-1])
+	if err != nil {
+		return fmt.Errorf("server trust anchor: %w", err)
+	}
+	serverRoots := x509.NewCertPool()
+	serverRoots.AddCert(anchor)
+	if err := verifyGatewayChain(server.Certificate, x509.VerifyOptions{
+		Roots: serverRoots, DNSName: env.rayMTLSName, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}); err != nil {
+		return fmt.Errorf("server certificate: %w", err)
+	}
+
+	client, err := tls.LoadX509KeyPair(env.rayClientCert, env.rayClientKey)
+	if err != nil {
+		return fmt.Errorf("client certificate and key: %w", err)
+	}
+	caPEM, err := os.ReadFile(clientCA)
+	if err != nil {
+		return fmt.Errorf("read client CA: %w", err)
+	}
+	clientRoots := x509.NewCertPool()
+	if !clientRoots.AppendCertsFromPEM(caPEM) {
+		return fmt.Errorf("client CA file %s contains no valid certificates", clientCA)
+	}
+	if err := verifyGatewayChain(client.Certificate, x509.VerifyOptions{
+		Roots: clientRoots, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth},
+	}); err != nil {
+		return fmt.Errorf("client certificate: %w", err)
+	}
+	return nil
+}
+
+func verifyGatewayChain(chain [][]byte, opts x509.VerifyOptions) error {
+	leaf, err := x509.ParseCertificate(chain[0])
+	if err != nil {
+		return err
+	}
+	opts.Intermediates = x509.NewCertPool()
+	for _, der := range chain[1:] {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return err
+		}
+		opts.Intermediates.AddCert(cert)
+	}
+	_, err = leaf.Verify(opts)
+	return err
+}
+
+// stageGatewayFiles writes the validated config and mount to the run directory.
 func stageGatewayFiles(runDir string, st rayGatewayState) error {
 	if runDir == "" {
 		return fmt.Errorf("serving: gateway stage: no run directory")

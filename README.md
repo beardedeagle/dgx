@@ -57,6 +57,27 @@ configured fabric.
 `dgx --help` lists every command and flag; `dgx --version` prints the
 version. Run `dgx check` before `pair` to catch missing prerequisites.
 
+## Ray gateway certificate reload
+
+The optional Ray mTLS gateway runs as `spark-ray-gateway` on the head node.
+For renewal, replace `server.crt`, `server.key`, and `client-ca.crt` as needed
+using atomic file replacements inside the existing `SPARK_RAY_MTLS_DIR`.
+Keep the directory itself in place so the container's bind mount sees the
+new files. Confirm the renewed certificate covers `SPARK_RAY_MTLS_NAME` and
+the administrator's client certificate chains to the renewed client CA.
+
+Use the gateway's Docker context on the head node to validate and reload
+the configuration.
+
+```sh
+docker exec spark-ray-gateway caddy validate --config /dgx-caddy-config/caddy.json &&
+docker exec spark-ray-gateway caddy reload --force \
+  --address unix//tmp/caddy-admin.sock --config /dgx-caddy-config/caddy.json
+```
+
+A successful reload picks up the certificate files while Ray and inference
+keep running.
+
 ## Safety
 
 State lives in `~/.spark-pair-state`; transaction logs, journals, and
