@@ -30,6 +30,39 @@ func TestRenderNetplan(t *testing.T) {
 				"      mtu: 9000\n",
 		},
 		{
+			name:   "multiple ifaces with mtu",
+			base:   "10.200",
+			node:   1,
+			ifaces: []string{"cx0", "cx1"},
+			mtu:    "9000",
+			want: "network:\n" +
+				"  version: 2\n" +
+				"  ethernets:\n" +
+				"    cx0:\n" +
+				"      addresses:\n" +
+				"        - 10.200.100.10/24\n" +
+				"      dhcp4: no\n" +
+				"      mtu: 9000\n" +
+				"    cx1:\n" +
+				"      addresses:\n" +
+				"        - 10.200.101.10/24\n" +
+				"      dhcp4: no\n" +
+				"      mtu: 9000\n",
+		},
+		{
+			name:   "single iface without mtu",
+			base:   "10.200",
+			node:   1,
+			ifaces: []string{"cx0"},
+			want: "network:\n" +
+				"  version: 2\n" +
+				"  ethernets:\n" +
+				"    cx0:\n" +
+				"      addresses:\n" +
+				"        - 10.200.100.10/24\n" +
+				"      dhcp4: no\n",
+		},
+		{
 			name:   "multiple ifaces without mtu",
 			base:   "192.168",
 			node:   2,

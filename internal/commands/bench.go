@@ -1598,23 +1598,19 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 			return 1
 		}
 	}
-	restored := false
-	defer func() { _ = restored }()
 	var results []bench.CandidateResult
 	for _, mtu := range plan.Candidates {
 		w.Printf("MTU %d\n", mtu)
 		for _, p := range peers {
 			if err := mtuControlApply(r, tr, p, token, mtu, false); err != nil {
 				_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
-				restored = true
-				_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
+				restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 				return 1
 			}
 		}
 		if err := mtuControlApply(r, tr, "local", token, mtu, false); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
-			restored = true
-			_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
+			restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 			return 1
 		}
 		var forwardRows [][]float64
@@ -1625,8 +1621,7 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 				score, err := benchPathScore(r, tr, path, "", bench.DefaultDuration)
 				if err != nil {
 					_, _ = fmt.Fprintf(stderr, "Error: incomplete forward measurement on %s\n", path)
-					restored = true
-					_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
+					restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 					return 1
 				}
 				row = append(row, score)
@@ -1640,8 +1635,7 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 		means, err := bench.AggregateForward(forwardRows, plan.Paths)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
-			restored = true
-			_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
+			restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 			return 1
 		}
 		w.Printf("  MTU %d forward mean: %s Gbit/s over %d trials\n", mtu, bench.FormatScore(means.AggregateMean), means.Runs)
@@ -1650,8 +1644,7 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 			bidir, err := benchPathScore(r, tr, path, "bidir", bench.DefaultDuration)
 			if err != nil {
 				_, _ = fmt.Fprintf(stderr, "Error: incomplete bidirectional measurement on %s\n", path)
-				restored = true
-				_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
+				restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 				return 1
 			}
 			bidirScores[path] = bidir
@@ -1662,8 +1655,7 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 		disqualified, err := bench.IsDisqualified(means.PerPathMean, bidirScores)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
-			restored = true
-			_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
+			restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 			return 1
 		}
 		result := bench.CandidateResult{
@@ -1680,10 +1672,7 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 	winner, err := bench.SelectWinner(results)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
-		restored = true
-		if rerr := restoreSweepNodes(r, tr, append(peers, "local"), token, stderr); rerr != nil {
-			_, _ = fmt.Fprintf(stderr, "Error: %s\n", rerr.Error())
-		}
+		restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 		return 1
 	}
 	best := winner.MTU
@@ -1691,23 +1680,20 @@ func runSweep(r runner, tr *tx.Tx, plan bench.SweepPlan, peers []string, hosts, 
 	for _, p := range peers {
 		if err := mtuControlApply(r, tr, p, token, best, true); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
-			restored = true
-			_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
+			restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 			return 1
 		}
 		w.Printf("  %s -> mtu %d\n", p, best)
 	}
 	if err := mtuControlApply(r, tr, "local", token, best, true); err != nil {
 		_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
-		restored = true
-		_ = restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
+		restoreSweepNodes(r, tr, append(peers, "local"), token, stderr)
 		return 1
 	}
 	w.Printf("  %s -> mtu %d\n", hostname, best)
 	if best == 1500 {
 		w.Printf("(1500 won; netplan explicitly records mtu 1500.)\n")
 	}
-	restored = true
 	if err := recordMtuWinner(r, tr, winner); err != nil {
 		_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 		return 1
@@ -1889,14 +1875,14 @@ func writeTrialJSON(logDir, dst, mode string, duration int, data []byte) error {
 	return os.WriteFile(path, data, 0o644)
 }
 
-// restoreSweepNodes restores the helper on every contacted node.
-func restoreSweepNodes(r runner, tr *tx.Tx, nodes []string, token string, stderr io.Writer) error {
+// restoreSweepNodes attempts restoration on every contacted node and reports
+// failures without stopping recovery on the other nodes.
+func restoreSweepNodes(r runner, tr *tx.Tx, nodes []string, token string, stderr io.Writer) {
 	for _, node := range nodes {
 		if err := mtuControlRestore(r, tr, node, token); err != nil {
 			_, _ = fmt.Fprintf(stderr, "Error: %s\n", err.Error())
 		}
 	}
-	return nil
 }
 
 // mtuPeerRun runs one MTU helper operation on a peer under the peer lock

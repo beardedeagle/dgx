@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -21,6 +22,7 @@ import (
 	"github.com/beardedeagle/dgx/internal/fabric"
 	"github.com/beardedeagle/dgx/internal/netlink"
 	"github.com/beardedeagle/dgx/internal/tx"
+	"go.yaml.in/yaml/v3"
 )
 
 const (
@@ -217,7 +219,7 @@ func runMTUHelper(ctx context.Context, uid string, args []string, stdout io.Writ
 		if record.Status != "active" {
 			return fmt.Errorf("cannot apply MTU against %s snapshot", record.Status)
 		}
-		if err := applyMTUSnapshot(ctx, record, mtu, persist); err != nil {
+		if err := applyMTUSnapshot(ctx, record.config(), record.Links, mtu, persist); err != nil {
 			return errors.Join(err, restoreMTUSnapshot(snapshotPath, record))
 		}
 		if persist {
@@ -397,26 +399,30 @@ func (record mtuSnapshot) config() string {
 	return netplanFile
 }
 
-func applyMTUSnapshot(ctx context.Context, record mtuSnapshot, mtu int, persist bool) error {
+func applyMTUSnapshot(ctx context.Context, path string, links []mtuLink, mtu int, persist bool) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if persist {
-		path := record.config()
 		data, exists, err := readMTUNetplan(path)
 		if err != nil {
 			return err
 		}
-		if exists {
-			if err := atomic.Publish(path, mtuNetplan(data, mtu), ""); err != nil {
-				return err
-			}
-			if err := applyNetplanDBus(); err != nil {
-				return err
-			}
+		if !exists {
+			return fmt.Errorf("persist MTU in managed Netplan %s: %w", path, os.ErrNotExist)
+		}
+		updated, err := mtuNetplan(data, links, mtu)
+		if err != nil {
+			return fmt.Errorf("persist MTU in managed Netplan %s: %w", path, err)
+		}
+		if err := atomic.Publish(path, updated, ""); err != nil {
+			return err
+		}
+		if err := applyNetplanDBus(); err != nil {
+			return err
 		}
 	}
-	for _, link := range record.Links {
+	for _, link := range links {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -427,21 +433,85 @@ func applyMTUSnapshot(ctx context.Context, record mtuSnapshot, mtu int, persist 
 	return ctx.Err()
 }
 
-func mtuNetplan(data []byte, mtu int) []byte {
-	var result bytes.Buffer
-	for _, line := range bytes.SplitAfter(data, []byte("\n")) {
-		if bytes.HasPrefix(line, []byte("      mtu: ")) {
-			continue
+// mtuNetplan preserves Netplan settings while replacing the MTU on captured links.
+func mtuNetplan(data []byte, links []mtuLink, mtu int) ([]byte, error) {
+	if len(links) == 0 {
+		return nil, errors.New("no captured interfaces")
+	}
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	var doc yaml.Node
+	if err := decoder.Decode(&doc); err != nil {
+		return nil, fmt.Errorf("decode Netplan: %w", err)
+	}
+	if len(doc.Content) != 1 || decoder.Decode(&yaml.Node{}) != io.EOF {
+		return nil, errors.New("expected one Netplan YAML document")
+	}
+	var expected, candidate struct {
+		Network struct {
+			Ethernets map[string]map[string]any
+			Other     map[string]any `yaml:",inline"`
 		}
-		_, _ = result.Write(line)
-		if bytes.HasPrefix(line, []byte("      dhcp4: no")) {
-			if !bytes.HasSuffix(line, []byte("\n")) {
-				_ = result.WriteByte('\n')
+		Other map[string]any `yaml:",inline"`
+	}
+	if err := doc.Decode(&expected); err != nil {
+		return nil, fmt.Errorf("decode Netplan settings: %w", err)
+	}
+	ethernets := yamlMappingValue(yamlMappingValue(doc.Content[0], "network"), "ethernets")
+	for _, link := range links {
+		settings := yamlMapping(yamlMappingValue(ethernets, link.Name))
+		target := expected.Network.Ethernets[link.Name]
+		if settings == nil || target == nil {
+			return nil, fmt.Errorf("missing or invalid Netplan ethernet mapping for %s", link.Name)
+		}
+		target["mtu"] = mtu
+		value := yamlMappingValue(settings, "mtu")
+		if value == nil {
+			value = &yaml.Node{}
+			settings.Content = append(settings.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: "mtu"}, value)
+		} else if value.Kind != yaml.ScalarNode && value.Kind != yaml.AliasNode {
+			return nil, fmt.Errorf("invalid Netplan MTU for %s", link.Name)
+		}
+		value.Kind, value.Tag, value.Value = yaml.ScalarNode, "!!int", strconv.Itoa(mtu)
+		value.Style, value.Alias = 0, nil
+	}
+
+	updated, err := yaml.Marshal(&doc)
+	if err != nil {
+		return nil, err
+	}
+	if err := yaml.Unmarshal(updated, &candidate); err != nil {
+		return nil, fmt.Errorf("verify rewritten Netplan: %w", err)
+	}
+	// A YAML alias can share a mapping with interfaces outside the sweep.
+	if !reflect.DeepEqual(candidate, expected) {
+		return nil, errors.New("rewritten Netplan differs from the requested interface MTU updates")
+	}
+	return updated, nil
+}
+
+func yamlMappingValue(mapping *yaml.Node, key string) *yaml.Node {
+	if mapping := yamlMapping(mapping); mapping != nil {
+		for i := 0; i < len(mapping.Content); i += 2 {
+			name := mapping.Content[i]
+			if name.Kind == yaml.AliasNode {
+				name = name.Alias
 			}
-			_, _ = fmt.Fprintf(&result, "      mtu: %d\n", mtu)
+			if name.Kind == yaml.ScalarNode && name.ShortTag() == "!!str" && name.Value == key {
+				return mapping.Content[i+1]
+			}
 		}
 	}
-	return result.Bytes()
+	return nil
+}
+
+func yamlMapping(node *yaml.Node) *yaml.Node {
+	if node != nil && node.Kind == yaml.AliasNode {
+		node = node.Alias
+	}
+	if node != nil && node.Kind == yaml.MappingNode {
+		return node
+	}
+	return nil
 }
 
 func restoreMTUSnapshot(path string, record mtuSnapshot) error {

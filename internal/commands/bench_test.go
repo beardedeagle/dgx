@@ -2,10 +2,12 @@ package commands
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -13,6 +15,7 @@ import (
 	"github.com/beardedeagle/dgx/internal/bench"
 	"github.com/beardedeagle/dgx/internal/fabric"
 	"github.com/beardedeagle/dgx/internal/tx"
+	"go.yaml.in/yaml/v3"
 )
 
 func TestFullBenchInventoryFindsPeerOnlyRails(t *testing.T) {
@@ -389,25 +392,6 @@ func TestWinnerScoreCounters(t *testing.T) {
 	}
 }
 
-func TestMtuWinnerNetplanShape(t *testing.T) {
-	// applyMtuWinner persists mtu via fabric.RenderNetplan; verify fragment.
-	content, err := fabric.RenderNetplan("10.200", 1, []string{"cx0", "cx1"}, "9000")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(content, "mtu: 9000") {
-		t.Errorf("netplan missing mtu %q", content)
-	}
-	if !strings.Contains(content, "10.200.100.10/24") {
-		t.Errorf("netplan missing address %q", content)
-	}
-	// Without mtu no line.
-	content2, _ := fabric.RenderNetplan("10.200", 1, []string{"cx0"}, "")
-	if strings.Contains(content2, "mtu:") {
-		t.Errorf("no-mtu netplan still has mtu %q", content2)
-	}
-}
-
 func TestBenchCmdDieTexts(t *testing.T) {
 	var out, serr bytes.Buffer
 	f := fakeBenchRunner()
@@ -467,6 +451,83 @@ func TestMTUControlApplyLocalPersistence(t *testing.T) {
 		t.Fatalf("apply winning MTU: %v", err)
 	}
 	assertArgv(t, r, "sudo", 1, "-n", installedDGXPath, mtuCommand, "apply", token, "9000", "persist")
+}
+
+func TestMTUApplyRequiresNetplanForPersistence(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "40-cx7.yaml")
+	err := applyMTUSnapshot(t.Context(), config, nil, 9000, true)
+	if !errors.Is(err, os.ErrNotExist) || !strings.Contains(err.Error(), config) {
+		t.Fatalf("persistent MTU without Netplan = %v, want missing config error", err)
+	}
+	if err := applyMTUSnapshot(t.Context(), config, nil, 1500, false); err != nil {
+		t.Fatalf("live-only MTU checked Netplan: %v", err)
+	}
+}
+
+func TestMTUNetplanUpdatesCapturedInterfaces(t *testing.T) {
+	const before = `# Managed by dgx direct mesh
+network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    cx0: {dhcp4: no, addresses: [192.0.2.10/24]}
+    cx1:
+      dhcp4: false
+      addresses: [198.51.100.10/24]
+      mtu: 1500
+    cx2: &shared {dhcp4: false, mtu: 1500}
+    cx3: *shared
+    eth0: {dhcp4: true, mtu: 1500}
+`
+	const want = `network:
+  version: 2
+  renderer: networkd
+  ethernets:
+    cx0: {dhcp4: no, addresses: [192.0.2.10/24], mtu: 9000}
+    cx1:
+      dhcp4: false
+      addresses: [198.51.100.10/24]
+      mtu: 9000
+    cx2: &shared {dhcp4: false, mtu: 9000}
+    cx3: *shared
+    eth0: {dhcp4: true, mtu: 1500}
+`
+	links := []mtuLink{{Name: "cx0"}, {Name: "cx1"}, {Name: "cx2"}, {Name: "cx3"}}
+	got, err := mtuNetplan([]byte(before), links, 9000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "# Managed by dgx direct mesh\n") {
+		t.Fatalf("updated Netplan lost its ownership marker:\n%s", got)
+	}
+	var actual, expected map[string]any
+	if err := yaml.Unmarshal(got, &actual); err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal([]byte(want), &expected); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(actual, expected) {
+		t.Errorf("updated Netplan:\n%s\nwant equivalent to:\n%s", got, want)
+	}
+}
+
+func TestMTUNetplanRejectsAmbiguousTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml string
+	}{
+		{name: "missing captured interface", yaml: "network: {ethernets: {cx0: {}}}\n"},
+		{name: "duplicate MTU", yaml: "network: {ethernets: {cx0: {}, cx1: {mtu: 1500, mtu: 1600}}}\n"},
+		{name: "alias shared with uncaptured interface", yaml: "network: {ethernets: {cx0: &shared {}, cx1: {}, eth0: *shared}}\n"},
+		{name: "second document", yaml: "network: {ethernets: {cx0: {}, cx1: {}}}\n---\nnetwork: {}\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := mtuNetplan([]byte(tc.yaml), []mtuLink{{Name: "cx0"}, {Name: "cx1"}}, 9000)
+			if err == nil || got != nil {
+				t.Fatalf("rewrite = (%q, %v), want rejected config", got, err)
+			}
+		})
+	}
 }
 
 func TestSweepPlanEnvDefaults(t *testing.T) {
