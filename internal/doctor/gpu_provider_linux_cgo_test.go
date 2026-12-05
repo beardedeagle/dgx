@@ -21,10 +21,10 @@ func TestGPUProviderHandlesMissingNVML(t *testing.T) {
 	})
 
 	provider := NewGPUProvider()
-	if version, err := provider.DriverVersion(); version != "" || err == nil {
+	if version, err := provider.DriverVersion(t.Context()); version != "" || err == nil {
 		t.Errorf("driver version with missing NVML = %q, %v; want no version and an error", version, err)
 	}
-	if rows, err := provider.TelemetryRows(); len(rows) != 0 || err == nil {
+	if rows, err := provider.Telemetry(t.Context()); len(rows) != 0 || err == nil {
 		t.Errorf("telemetry with missing NVML = %v, %v; want no rows and an error", rows, err)
 	}
 }

@@ -72,52 +72,41 @@ func TestParseGPUMetrics(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("ParseGPUMetrics rows = %d, want 1", len(got))
 	}
-	want := GPUMetrics{Temperature: "47", Power: "9.85 W", SMClock: "2405 MHz", Throttle: "0x0000000000000000", ThrottleWarn: false}
+	want := GPUMetrics{Temperature: "47", Power: "9.85 W", SMClock: "2405 MHz", Throttle: "0x0000000000000000", ThrottleMask: 0}
 	if got[0] != want {
 		t.Errorf("ParseGPUMetrics = %+v, want %+v", got[0], want)
 	}
 }
 
-func TestParseGPUMetricsThrottleWarnFollowsOriginalGrep(t *testing.T) {
-	// The original implementation greps the row for 'not active|0x0' and warns only when
-	// NEITHER pattern appears. A zero-padded non-zero hex still
-	// contains "0x0", so the original implementation does not warn there either — the
-	// port preserves that substring semantics rather than testing the
-	// numeric value.
-	rows, err := ParseGPUMetrics("50, 12.00 W, 2405 MHz, 0x0000000000000040\n")
-	if err != nil {
-		t.Fatalf("ParseGPUMetrics padded: %v", err)
-	}
-	if rows[0].ThrottleWarn {
-		t.Error("padded non-zero hex must not warn (original implementation substring semantics)")
-	}
-	rows, err = ParseGPUMetrics("50, 12.00 W, 2405 MHz, Not Active\n")
-	if err != nil {
-		t.Fatalf("ParseGPUMetrics native: %v", err)
-	}
-	if rows[0].ThrottleWarn {
-		t.Error("Not Active must not warn")
-	}
-	rows, err = ParseGPUMetrics("50, 12.00 W, 2405 MHz, 0x40\n")
-	if err != nil {
-		t.Fatalf("ParseGPUMetrics short hex: %v", err)
-	}
-	if !rows[0].ThrottleWarn {
-		t.Error("short hex without 0x0 must warn (original implementation would print its warning)")
-	}
-	// The original implementation greps the whole block once: a "0x0" in any row
-	// suppresses the warning for every row.
-	rows, err = ParseGPUMetrics("50, 12.00 W, 2405 MHz, 0x40\n51, 12.00 W, 2405 MHz, 0x0000000000000000\n")
-	if err != nil {
-		t.Fatalf("ParseGPUMetrics multi-row: %v", err)
-	}
-	if rows[0].ThrottleWarn || rows[1].ThrottleWarn {
-		t.Error("block containing 0x0 anywhere must not warn on any row")
+func TestParseGPUMetricsThrottleMasks(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		masks       []uint64
+	}{
+		{"padded", "50, 12.00 W, 2405 MHz, 0x0000000000000040\n", []uint64{64}},
+		{"inactive", "50, 12.00 W, 2405 MHz, Not Active\n", []uint64{0}},
+		{"short", "50, 12.00 W, 2405 MHz, 0x40\n", []uint64{64}},
+		{"mixed", "50, 12.00 W, 2405 MHz, 0x40\n51, 12.00 W, 2405 MHz, 0x0000000000000000\n", []uint64{64, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := ParseGPUMetrics(tc.input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != len(tc.masks) {
+				t.Fatalf("got %d rows, want %d", len(rows), len(tc.masks))
+			}
+			for i, want := range tc.masks {
+				if mask := rows[i].ThrottleMask; mask != want {
+					t.Errorf("row %d mask = %#x, want %#x", i+1, mask, want)
+				}
+			}
+		})
 	}
 }
 
 func TestParseGPUMetricsMalformed(t *testing.T) {
-	for _, input := range []string{"", "47, 9.85 W\n", "47,,2405 MHz,0x0\n", "47,9.85 W,2405 MHz,0x0,extra\n"} {
+	for _, input := range []string{"", "47, 9.85 W\n", "47,,2405 MHz,0x0\n", "47,9.85 W,2405 MHz,0x0,extra\n", "47, 9.85 W, 2405 MHz, 0x10000000000000000\n", "47, 9.85 W, 2405 MHz, N/A\n"} {
 		if _, err := ParseGPUMetrics(input); err == nil {
 			t.Errorf("ParseGPUMetrics(%q) = nil error, want rejection", input)
 		}

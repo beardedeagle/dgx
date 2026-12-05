@@ -96,13 +96,6 @@ func dockerHasVLLM() bool {
 	return ok
 }
 
-// doctorTelemetryWarns reuses the block-level verdict of the original implementation's
-// grep -qiE 'not active|0x0' over the telemetry text. Empty telemetry (the
-// probe failed) warns, exactly as the shell does.
-func doctorTelemetryWarns(text string) bool {
-	return !strings.Contains(strings.ToLower(text), "not active") && !strings.Contains(text, "0x0")
-}
-
 // probeHas mirrors command -v: the binary is on PATH.
 func probeHas(name string) bool {
 	_, err := exec.LookPath(name)

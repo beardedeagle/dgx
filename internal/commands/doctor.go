@@ -10,11 +10,9 @@ import (
 	"github.com/beardedeagle/dgx/internal/netlink"
 )
 
-// Doctor implements cmd_doctor: read-only host and peer diagnostics.
-//
-// Args: stdout and stderr receive the identical bytes the original implementation prints.
-//
-// Returns: 0 on success; 1 after a die (root, no interfaces).
+// Doctor prints read-only host and peer diagnostics to stdout.
+// It reports a preflight failure on stderr and returns 1 if run as root
+// or if fabric discovery fails. Otherwise it returns 0.
 func Doctor(stdout, stderr io.Writer) int {
 	w := &printer{w: stdout}
 	if !requireNotRoot() {
@@ -29,13 +27,12 @@ func Doctor(stdout, stderr io.Writer) int {
 	w.Printf("%s (this box)\n", hostname)
 
 	provider := doctor.NewGPUProvider()
+	ctx := commandContext()
 	drv := ""
-	if version, err := provider.DriverVersion(); err == nil {
+	if version, err := provider.DriverVersion(ctx); err == nil {
 		drv = strings.TrimSpace(version)
 	}
-	// Telemetry is fetched once; the rows gate the section shape below.
-	telemRows, telemErr := provider.TelemetryRows()
-	providerWorks := drv != "" || len(telemRows) > 0
+	metrics, telemErr := provider.Telemetry(ctx)
 	shown := drv
 	if shown == "" {
 		shown = "unknown"
@@ -79,25 +76,7 @@ func Doctor(stdout, stderr io.Writer) int {
 		}
 	}
 
-	// Telemetry comes from NVML (typed values, never parsed text); the
-	// rendered rows are byte-identical to the shell tool's nvidia-smi
-	// lines, and the warning predicate reads the same block shape. The
-	// whole section is omitted when the library is unavailable, matching
-	// the shell tool's missing-tool gate.
-	if providerWorks {
-		telem := ""
-		if telemErr == nil {
-			telem = strings.Join(telemRows, "\n")
-		}
-		shown := telem
-		if shown == "" {
-			shown = "unavailable"
-		}
-		w.Printf("  gpu: %s\n", shown)
-		if doctorTelemetryWarns(telem) {
-			w.Printf("  Warning: throttle reasons active; check thermals/power before trusting benchmarks.\n")
-		}
-	}
+	w.doctorGPU(drv, metrics, telemErr)
 
 	mountOpts, _ := mountRootOptions(mustRead("/proc/self/mountinfo"))
 	if mountOpts == "" {
@@ -156,4 +135,24 @@ func Doctor(stdout, stderr io.Writer) int {
 		}
 	}
 	return 0
+}
+
+func (w *printer) doctorGPU(driver string, metrics []doctor.GPUMetrics, err error) {
+	if err != nil || len(metrics) == 0 {
+		if driver != "" {
+			w.Printf("  gpu: unavailable\n")
+		}
+		return
+	}
+
+	rows := make([]string, 0, len(metrics))
+	throttled := false
+	for _, gpu := range metrics {
+		rows = append(rows, gpu.String())
+		throttled = throttled || gpu.ThrottleMask != 0
+	}
+	w.Printf("  gpu: %s\n", strings.Join(rows, "\n"))
+	if throttled {
+		w.Printf("  Warning: throttle reasons active; check thermals/power before trusting benchmarks.\n")
+	}
 }
