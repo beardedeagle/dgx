@@ -31,12 +31,22 @@ NCCL and running the GPU RDMA benchmark require the CUDA toolkit on the Sparks.
 
 ## Build and install
 
-From the directory containing `go.mod`, build on a Spark with Go 1.27 or
-later and a C compiler. `CGO_ENABLED=1` includes NVML support for `dgx doctor`,
-which loads the NVIDIA driver library on the host.
+From the directory containing `go.mod`, use Go 1.27 or later to build a
+static Linux ARM64 executable. For GPU diagnostics, this build uses the Spark's
+`nvidia-smi` from the NVIDIA driver installation.
 
 ```sh
-CGO_ENABLED=1 go build -o dgx ./cmd/dgx
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o dgx ./cmd/dgx
+```
+
+If you prefer in-process NVML diagnostics, build on a Spark with a C compiler
+using `CGO_ENABLED=1 go build -o dgx ./cmd/dgx`. This build loads the host's
+NVIDIA driver library.
+
+Copy the Linux executable to the Spark if you built it on another machine.
+Install it there as follows.
+
+```sh
 sudo install -o root -g root -m 0755 dgx /usr/local/bin/dgx
 dgx --version
 ```
@@ -80,7 +90,9 @@ addresses. Use those addresses for inter-node traffic and the management
 addresses for client access and recovery. After pairing, `dgx check` discovers
 the peers from the roster. Run `dgx doctor` to inspect links, the GPU driver,
 runtime limits, and installed components, then `dgx bench` to measure TCP over
-the fabric.
+the fabric. `doctor` warns when any GPU reports an active throttle reason.
+If the telemetry query fails, check the driver and the selected provider
+before using the benchmark scores to diagnose GPU performance.
 
 DGX writes fabric settings to `~/.spark-fabric.env` on each node. Source it
 in a shell when running NCCL or MPI manually. For a systemd service, use the
@@ -324,7 +336,8 @@ govulncheck ./...
 gofmt -l .
 ```
 
-Use Linux ARM64 with cgo to exercise the Spark build. The optional
+On Linux ARM64, run the build and tests with both `CGO_ENABLED=0` and
+`CGO_ENABLED=1` to exercise the two GPU providers. The optional
 [virtual pairing test](internal/equiv/pairing_test.go) covers all three
 fabric modes, rejected peer votes, and commit retries. With a copy of the
 reference script, run it as root in a disposable privileged Linux container

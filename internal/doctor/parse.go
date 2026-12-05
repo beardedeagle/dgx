@@ -1,13 +1,8 @@
-// Package doctor implements the pure output parsers behind cmd_doctor
-// (spark-pair-setup.sh): the device-probe text the original implementation extracts with
-// awk/grep pipelines (nvidia-smi CSV, ethtool, findmnt, ulimit) becomes
-// typed values here. Every function here is a pure function of its
-// arguments (no exec, no filesystem, no hardware, no network) so the
-// parsing can be tested against captured probe output. Execution of the
-// probes themselves stays in the command layer.
+// Package doctor provides system probes and parsers for DGX diagnostics.
 package doctor
 
 import (
+	"encoding/csv"
 	"fmt"
 	"regexp"
 	"strconv"
@@ -60,85 +55,60 @@ func DriverMajor(version string) (string, error) {
 	return major, nil
 }
 
-// GPUMetrics is one nvidia-smi telemetry row: the four CSV fields
-// cmd_doctor prints (temperature, power, clock, throttle reason) plus
-// whether the original implementation would warn about throttling for the telemetry block.
-type GPUMetrics struct {
-	Temperature string
-	Power       string
-	SMClock     string
-	Throttle    string
-	// ThrottleWarn reports whether the original implementation's
-	// grep -qiE 'not active|0x0' check finds NEITHER pattern in the
-	// whole telemetry block, i.e. whether cmd_doctor prints its
-	// throttle warning. The original implementation greps the block once, so every row
-	// carries the same verdict. It intentionally mirrors the original implementation's
-	// substring semantics rather than a numeric zero test: any
-	// zero-padded hex such as "0x0000000000000040" contains "0x0" and
-	// therefore suppresses the warning exactly as the shell does.
-	ThrottleWarn bool
-}
-
-// ParseGPUMetrics extracts the telemetry rows from the stdout of
-// nvidia-smi
+// ParseGPUMetrics extracts and validates the telemetry rows from nvidia-smi
 // --query-gpu=temperature.gpu,power.draw,clocks.current.sm,clocks_throttle_reasons.active
 // --format=csv,noheader.
 //
-// The original implementation prints this output verbatim and greps the whole block for
-// the throttle check, so the port keeps every non-empty row (one entry
-// per GPU) instead of keeping only the first. Each row must carry
-// exactly four non-empty comma-separated fields; anything else is an
-// error.
-//
-// Args: text is the raw nvidia-smi stdout.
-//
-// Returns: one GPUMetrics per non-empty line, or an error naming the
-// offending row.
+// It returns one record per GPU or an error if the output is empty, malformed,
+// or includes a GPU whose metrics are unavailable.
 func ParseGPUMetrics(text string) ([]GPUMetrics, error) {
-	// The original implementation greps the whole telemetry block once for the throttle
-	// check, so the verdict is computed here and shared by every row.
-	warn := throttleWarns(text)
-	var rows []GPUMetrics
-	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
+	reader := csv.NewReader(strings.NewReader(strings.TrimSpace(text)))
+	reader.TrimLeadingSpace = true
+	reader.FieldsPerRecord = 4
+	records, err := reader.ReadAll()
+	if err != nil {
+		return nil, fmt.Errorf("doctor: parse nvidia-smi telemetry: %w", err)
+	}
+	if len(records) == 0 {
+		return nil, fmt.Errorf("doctor: parse nvidia-smi telemetry: empty output")
+	}
+	rows := make([]GPUMetrics, 0, len(records))
+	for i, fields := range records {
+		for j := range fields {
+			fields[j] = strings.TrimSpace(fields[j])
 		}
-		fields := strings.Split(trimmed, ",")
-		if len(fields) != 4 {
-			return nil, fmt.Errorf("doctor: parse nvidia-smi telemetry: want 4 CSV fields in %q", trimmed)
+		mask, err := parseGPUThrottleMask(fields[3])
+		if err != nil {
+			return nil, fmt.Errorf("doctor: parse nvidia-smi telemetry: GPU row %d: %w", i+1, err)
 		}
-		for i := range fields {
-			fields[i] = strings.TrimSpace(fields[i])
-			if fields[i] == "" {
-				return nil, fmt.Errorf("doctor: parse nvidia-smi telemetry: empty field in %q", trimmed)
-			}
+		if !gpuTemperature.MatchString(fields[0]) || !gpuPower.MatchString(fields[1]) || !gpuClock.MatchString(fields[2]) {
+			return nil, fmt.Errorf("doctor: parse nvidia-smi telemetry: invalid or unavailable metrics for GPU row %d", i+1)
 		}
 		rows = append(rows, GPUMetrics{
 			Temperature:  fields[0],
 			Power:        fields[1],
 			SMClock:      fields[2],
 			Throttle:     fields[3],
-			ThrottleWarn: warn,
+			ThrottleMask: mask,
 		})
-	}
-	if len(rows) == 0 {
-		return nil, fmt.Errorf("doctor: parse nvidia-smi telemetry: empty output")
 	}
 	return rows, nil
 }
 
-// throttleWarns reports whether the original implementation would print its throttle
-// warning for a telemetry block: true unless the block contains
-// "not active" (case-insensitive) or "0x0".
-func throttleWarns(row string) bool {
-	if strings.Contains(strings.ToLower(row), "not active") {
-		return false
+var (
+	gpuTemperature = regexp.MustCompile(`^[0-9]+$`)
+	gpuPower       = regexp.MustCompile(`^[0-9]+(\.[0-9]+)? W$`)
+	gpuClock       = regexp.MustCompile(`^[0-9]+ MHz$`)
+)
+
+func parseGPUThrottleMask(raw string) (uint64, error) {
+	if strings.EqualFold(raw, "not active") {
+		return 0, nil
 	}
-	if strings.Contains(row, "0x0") {
-		return false
+	if len(raw) < 3 || !strings.EqualFold(raw[:2], "0x") {
+		return 0, fmt.Errorf("invalid or unavailable throttle mask %q", raw)
 	}
-	return true
+	return strconv.ParseUint(raw[2:], 16, 64)
 }
 
 // EthtoolInfo carries the three ethtool -i fields cmd_doctor prints

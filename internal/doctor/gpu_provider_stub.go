@@ -1,26 +1,23 @@
-//go:build !linux || !cgo
+//go:build !linux
 
 package doctor
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
-// gpuHostProvider for non-Linux or CGO-disabled builds: NVML is
-// Linux-only, so every query reports its absence and doctor prints the
-// shell tool's missing-tool verdicts.
 type unavailableHost struct{}
 
-// NewGPUProvider returns the unavailable provider for non-Linux or
-// CGO-disabled builds.
+var errGPUProviderUnavailable = errors.New("GPU diagnostics require Linux")
+
+// NewGPUProvider returns a provider whose queries report that Linux is required.
 func NewGPUProvider() GPUProvider { return unavailableHost{} }
 
-func (unavailableHost) DriverVersion() (string, error) {
-	return "", errors.New("NVML (go-nvml) requires Linux with cgo")
+func (unavailableHost) DriverVersion(context.Context) (string, error) {
+	return "", errGPUProviderUnavailable
 }
 
-func (unavailableHost) TelemetryRows() ([]string, error) {
-	return nil, errors.New("NVML (go-nvml) requires Linux with cgo")
-}
-
-func (unavailableHost) PersistenceMode(int) (string, error) {
-	return "", errors.New("NVML (go-nvml) requires Linux with cgo")
+func (unavailableHost) Telemetry(context.Context) ([]GPUMetrics, error) {
+	return nil, errGPUProviderUnavailable
 }
