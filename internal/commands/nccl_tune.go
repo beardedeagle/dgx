@@ -313,16 +313,30 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 		_, _ = fmt.Fprintln(stderr, "Validation failed. Inspect the captured MPI or correctness diagnostic.")
 		return 1
 	}
-	readIncumbent := func() {
-		activeID, _ = ReadActiveBuildID(ledger)
-		proto, _ = ledger.Get("nccl_proto")
-		algo, _ = ledger.Get("nccl_algo")
+	readIncumbent := func() error {
+		var err error
+		if activeID, err = ReadActiveBuildID(ledger); err != nil {
+			return err
+		}
+		if proto, err = ledger.Get("nccl_proto"); err != nil {
+			return err
+		}
+		if algo, err = ledger.Get("nccl_algo"); err != nil {
+			return err
+		}
+		verdict, err := ledger.Get("nccl_merge_nics")
+		if err != nil {
+			return err
+		}
 		merge = "0"
-		if verdict, _ := ledger.Get("nccl_merge_nics"); verdict == "retained" {
+		if verdict == "retained" {
 			merge = "1"
 		}
+		return nil
 	}
-	readIncumbent()
+	if err := readIncumbent(); err != nil {
+		return requireFail(stderr, err.Error())
+	}
 	// Compare staged build for test-nccl.
 	if benchBuild != "" && benchBuild != activeID {
 		cfg := flags
@@ -335,7 +349,9 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 		if strings.Contains(outcome, "failed") {
 			return 1
 		}
-		readIncumbent()
+		if err := readIncumbent(); err != nil {
+			return requireFail(stderr, err.Error())
+		}
 		if activeID != benchBuild {
 			return 0
 		}
@@ -376,6 +392,10 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 				return 1
 			case OutcomeFailed:
 				failed = 1
+			case OutcomePassed:
+				if err := readIncumbent(); err != nil {
+					return requireFail(stderr, err.Error())
+				}
 			}
 			count++
 		}
