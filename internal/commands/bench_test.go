@@ -18,6 +18,35 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
+func TestDirectMTUPreflightUsesTargetNetplan(t *testing.T) {
+	for _, tc := range []struct {
+		name, localConfig, peerVersion string
+		peerStatus                     int
+		wantOK                         bool
+	}{
+		{"managed peer, unmanaged coordinator", "# other owner\n", "4\n", 0, true},
+		{"unmanaged peer, managed coordinator", "# Managed by dgx direct mesh\n", "", 1, false},
+		{"older peer", "# Managed by dgx direct mesh\n", "3\n", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{
+				reads: map[string][]byte{directNetplan: []byte(tc.localConfig)},
+				runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+					if name != "ssh" || !strings.HasSuffix(args[len(args)-2], "@192.0.2.9") ||
+						args[len(args)-1] != shellJoinWords(append([]string{"sudo"}, mtuSudoArgs("version", "direct")...)) {
+						t.Fatalf("unexpected preflight command: %s %q", name, args)
+					}
+					return tc.peerVersion, "", tc.peerStatus, nil
+				},
+			}
+			err := checkMtuHelperVersionWithLAN(f, "spark-2", "192.0.2.9", true)
+			if (err == nil) != tc.wantOK {
+				t.Fatalf("peer preflight: %v, want success %t", err, tc.wantOK)
+			}
+		})
+	}
+}
+
 func TestFullBenchInventoryFindsPeerOnlyRails(t *testing.T) {
 	makeNode := func(device, hca, management, fabricIP string) *fullBenchNode {
 		t.Helper()

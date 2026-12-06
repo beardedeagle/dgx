@@ -313,7 +313,19 @@ check_privileged_mtu() {
 	cp -p "$config" "$root/mtu-before"
 	before=$(in_node "$node" cat /sys/class/net/fixture-rail/mtu)
 	local -a elevated=("${user_sudo[@]}" -- "$installed" _apply-mtu)
-	[[ $(in_node "$node" "${elevated[@]}" version direct) == 3 ]]
+	[[ $(in_node "$node" "${elevated[@]}" version direct) == 4 ]]
+	mv "$config" "$root/mtu-config"
+	if in_node "$node" "${elevated[@]}" version direct; then return 1; fi
+	sed '/^# Managed by dgx direct mesh$/d' "$root/mtu-config" >"$config"
+	if in_node "$node" "${elevated[@]}" version direct; then return 1; fi
+	mv "$root/mtu-config" "$config"
+	local switched=${config%/*}/40-cx7.yaml
+	[[ ! -e "$switched" ]]
+	touch "$switched"
+	if in_node "$node" "${elevated[@]}" version direct; then return 1; fi
+	rm -- "$switched"
+	[[ $(in_node "$node" cat /sys/class/net/fixture-rail/mtu) == "$before" ]]
+	[[ ! -e "$node/lib/spark-pair-mtu" ]]
 	in_node "$node" "${elevated[@]}" begin "$token"
 	in_node "$node" "${elevated[@]}" apply "$token" 1600 persist
 	[[ $(in_node "$node" cat /sys/class/net/fixture-rail/mtu) == 1600 ]]

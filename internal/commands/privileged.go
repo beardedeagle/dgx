@@ -30,6 +30,7 @@ const (
 	netResetCommand  = "_net-reset"
 	mtuCommand       = "_apply-mtu"
 	mtuRoot          = "/var/lib/spark-pair-mtu"
+	directMTUVersion = "4"
 )
 
 // RunPrivilegedCommand handles the internal network reset and MTU subcommands
@@ -173,7 +174,14 @@ func runMTUHelper(ctx context.Context, uid string, args []string, stdout io.Writ
 		return err
 	}
 	if slices.Equal(args, []string{"version", "direct"}) {
-		_, err := fmt.Fprintln(stdout, "3")
+		prior, err := readDirectMTUPrior()
+		if err != nil {
+			return err
+		}
+		if !prior.Present {
+			return fmt.Errorf("missing managed direct Netplan %s", directNetplan)
+		}
+		_, err = fmt.Fprintln(stdout, directMTUVersion)
 		return err
 	}
 	op, token, mtu, persist, err := parseMTUHelper(args)
@@ -309,29 +317,19 @@ func saveMTUSnapshot(path string, record mtuSnapshot) error {
 }
 
 func captureMTUSnapshot(dir, destination, token string) error {
-	data, direct, err := readMTUNetplan(directNetplan)
+	prior, err := readDirectMTUPrior()
 	if err != nil {
 		return err
 	}
+	direct := prior.Present
 	config := netplanFile
 	names := map[string]bool{}
 	if direct {
-		if _, present, err := readMTUNetplan(netplanFile); err != nil || present {
-			return fmt.Errorf("conflicting switched and direct Netplan: %v", err)
-		}
-		if !slices.Contains(strings.Split(string(data), "\n"), "# Managed by dgx direct mesh") {
-			return fmt.Errorf("unmanaged direct Netplan %s", directNetplan)
-		}
-		prior, err := fabric.ParseDirectPrior(data)
-		if err != nil {
-			return err
-		}
 		for name := range prior.Ethenets {
 			names[name] = true
 		}
 		config = directNetplan
-	}
-	if _, _, err := readMTUNetplan(config); err != nil {
+	} else if _, _, err := readMTUNetplan(config); err != nil {
 		return err
 	}
 	ports, err := netlink.RoCEPorts(true)
@@ -375,6 +373,22 @@ func captureMTUSnapshot(dir, destination, token string) error {
 		return err
 	}
 	return atomic.PublishDir(staged, destination)
+}
+
+func readDirectMTUPrior() (fabric.DirectPrior, error) {
+	data, present, err := readMTUNetplan(directNetplan)
+	if err != nil || !present {
+		return fabric.DirectPrior{}, err
+	}
+	if _, present, err := readMTUNetplan(netplanFile); err != nil {
+		return fabric.DirectPrior{}, err
+	} else if present {
+		return fabric.DirectPrior{}, fmt.Errorf("conflicting switched and direct Netplan: %s and %s", netplanFile, directNetplan)
+	}
+	if !slices.Contains(strings.Split(string(data), "\n"), "# Managed by dgx direct mesh") {
+		return fabric.DirectPrior{}, fmt.Errorf("unmanaged direct Netplan %s", directNetplan)
+	}
+	return fabric.ParseDirectPrior(data)
 }
 
 func readMTUNetplan(path string) ([]byte, bool, error) {

@@ -112,8 +112,6 @@ func autotuneCmd(r runner, stdout, stderr io.Writer) int {
 	return runSweep(r, tr, plan, peers, hosts, hostname, w, stderr)
 }
 
-// checkMtuHelperVersion mirrors mtu_control version: 2 for switched, 3 for
-// direct. Tests fake the sudo invocation.
 func checkMtuHelperVersion(r runner, peer string, direct bool) error {
 	lan := stateGet("mtu_lan_" + peer)
 	if peer != "local" && lan == "" {
@@ -122,42 +120,31 @@ func checkMtuHelperVersion(r runner, peer string, direct bool) error {
 	return checkMtuHelperVersionWithLAN(r, peer, lan, direct)
 }
 
-// checkMtuHelperVersionWithLAN runs the version probe through mtu_ssh with
-// the LAN destination and HostKeyAlias, requesting `version direct` on
-// direct fabrics.
+// On direct fabrics the installed helper also verifies the Netplan on the
+// target node, where the file may be readable only by root.
 func checkMtuHelperVersionWithLAN(r runner, peer, lan string, direct bool) error {
 	want := "2"
 	versionArgs := []string{"version"}
 	if direct {
-		want = "3"
+		want = directMTUVersion
 		versionArgs = append(versionArgs, "direct")
 	}
-	var out string
-	if peer == "local" {
-		args := mtuSudoArgs(versionArgs...)
-		o, _, c, err := r.localRun("sudo", args, nil, nil)
-		if err != nil || c != 0 {
-			return fmt.Errorf("refresh the local MTU helper: dgx harden-sudo")
-		}
-		out = strings.TrimSpace(o)
-	} else {
-		sshArgs := mtuSSHArgs(peer, lan)
-		remote := shellJoinWords(append([]string{"sudo"}, mtuSudoArgs(versionArgs...)...))
-		sshArgs = append(sshArgs, remote)
-		o, _, c, err := r.localRun("ssh", sshArgs, nil, nil)
-		if err != nil || c != 0 {
-			return fmt.Errorf("refresh the MTU helper on %s: dgx harden-sudo", peer)
-		}
-		out = strings.TrimSpace(o)
+	name, args := "sudo", mtuSudoArgs(versionArgs...)
+	target := "the local MTU helper"
+	if peer != "local" {
+		remote := shellJoinWords(append([]string{name}, args...))
+		name, args = "ssh", append(mtuSSHArgs(peer, lan), remote)
+		target = "the MTU helper on " + peer
 	}
-	if out != want {
-		if peer == "local" {
-			return fmt.Errorf("refresh the local MTU helper: dgx harden-sudo")
-		}
-		return fmt.Errorf("refresh the MTU helper on %s: dgx harden-sudo", peer)
+	out, stderr, code, err := r.localRun(name, args, nil, nil)
+	if err != nil {
+		return fmt.Errorf("refresh %s: dgx harden-sudo: %w", target, err)
 	}
-	if direct && peer != "local" && !directMarkerOK(r, peer, lan) {
-		return fmt.Errorf("refresh the MTU helper on %s: dgx harden-sudo", peer)
+	if direct && code != 0 && strings.TrimSpace(stderr) != "" {
+		return fmt.Errorf("direct MTU preflight failed on %s: %s", peer, strings.TrimSpace(stderr))
+	}
+	if code != 0 || strings.TrimSpace(out) != want {
+		return fmt.Errorf("refresh %s: dgx harden-sudo", target)
 	}
 	return nil
 }
@@ -189,18 +176,6 @@ func mtuSSHArgs(peer, lan string) []string {
 	args = append(args, user+"@"+host)
 	_ = peer
 	return args
-}
-
-// directMarkerOK reports whether the direct-mesh file carries the dgx marker.
-func directMarkerOK(r runner, peer, lan string) bool {
-	raw, err := r.readPath("/etc/netplan/40-spark-direct.yaml", false)
-	if err != nil {
-		return true
-	}
-	if strings.Contains(string(raw), "# Managed by dgx direct mesh") {
-		return true
-	}
-	return false
 }
 
 // guardMtuManagement verifies management traffic does not cross the link
