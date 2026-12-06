@@ -274,3 +274,54 @@ func TestRayGatewayStoresConfigInOwnedVolume(t *testing.T) {
 		t.Fatal("unmarked gateway was not refused")
 	}
 }
+
+func TestPurgeRayGatewayConfigVolume(t *testing.T) {
+	for _, tc := range []struct {
+		name, owner, mount string
+		wantOK, wantVolume bool
+	}{
+		{"managed", "dgx", fmt.Sprintf(`{"Type":"volume","Name":%q,"Destination":%q}`, strings.Repeat("e", 64), gatewayConfigMount), true, true},
+		{"unmanaged", "external", "", true, false},
+		{"unexpected config mount", "dgx", fmt.Sprintf(`{"Type":"bind","Destination":%q}`, gatewayConfigMount), false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeRunner{runFn: func(name string, args []string, _ map[string]string, _ []byte) (string, string, int, error) {
+				if name == "id" {
+					return "docker\n", "", 0, nil
+				}
+				if name != "docker" {
+					t.Fatalf("unexpected executable %q", name)
+				}
+				switch args[0] {
+				case "ps":
+					return testVLLMRankID + "\n", "", 0, nil
+				case "inspect":
+					if strings.Contains(args[2], gatewayConfigLabel) {
+						return "1\n[" + tc.mount + "]", "", 0, nil
+					}
+					return tc.owner + " ray-gateway " + testTxID, "", 0, nil
+				}
+				return "", "", 0, nil
+			}}
+			var stderr bytes.Buffer
+			if ok := purgeDockerContainer(f, "spark-ray-gateway", &stderr); ok != tc.wantOK {
+				t.Fatalf("purge returned %t, want %t: %s", ok, tc.wantOK, &stderr)
+			}
+			var removed bool
+			for _, call := range f.callsTo("docker") {
+				if tc.owner != "dgx" && call.Args[0] == "stop" {
+					t.Fatal("purge stopped an unmanaged gateway")
+				}
+				if call.Args[0] == "rm" {
+					if !tc.wantVolume || !slices.Equal(call.Args, []string{"rm", "-f", "--volumes", testVLLMRankID}) {
+						t.Fatalf("purge attempted unexpected deletion: %q", call.Args)
+					}
+					removed = true
+				}
+			}
+			if removed != tc.wantVolume {
+				t.Fatal("purge left a managed gateway and its config volume behind")
+			}
+		})
+	}
+}

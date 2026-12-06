@@ -56,6 +56,13 @@ func purgeDockerContainer(r runner, name string, stderr io.Writer) bool {
 		_, _ = fmt.Fprintf(stderr, "commands: purge: stop container %s\n", name)
 		return false
 	}
+	if service == "ray-gateway" {
+		if err := removeServingContainer(r, env, "", "local", service, id, true); err != nil {
+			_, _ = fmt.Fprintf(stderr, "commands: purge: remove container %s: %v\n", name, err)
+			return false
+		}
+		return true
+	}
 	if _, serr, code, err := r.localRun("docker", []string{"rm", "-f", id}, nil, nil); err != nil || code != 0 {
 		if serr != "" {
 			_, _ = fmt.Fprintf(stderr, "%s", serr)
