@@ -90,6 +90,9 @@ func tuneDocker(r runner, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
+	if err := fileBaselineCapture(r, tr, tr.LogDir, "baseline-docker", write.Path); err != nil {
+		return requireFail(stderr, err.Error())
+	}
 	printDockerRotation(w, write.Content)
 	if err := r.writeTarget(write.Path, write.Content, snapMode, true); err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())

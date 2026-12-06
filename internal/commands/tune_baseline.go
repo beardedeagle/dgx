@@ -2,6 +2,7 @@ package commands
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -127,6 +128,43 @@ func copySnapshotDir(src, dst string) error {
 	return nil
 }
 
+func publishBaseline(staged, baseline string) error {
+	if err := syncBaselineEntries(staged); err != nil {
+		return fmt.Errorf("commands: baseline %s: sync staged snapshot: %w", baseline, err)
+	}
+	if err := atomic.PublishDir(staged, baseline); err != nil {
+		return fmt.Errorf("commands: baseline %s: publish: %w", baseline, err)
+	}
+	return nil
+}
+
+// PublishDir syncs the staging directory itself. Its children must reach
+// storage first because acceptance can retire the original run snapshot.
+func syncBaselineEntries(dir string) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		path := filepath.Join(dir, entry.Name())
+		if entry.IsDir() {
+			if err := syncBaselineEntries(path); err != nil {
+				return err
+			}
+		} else if !entry.Type().IsRegular() {
+			return fmt.Errorf("unexpected staged baseline entry %s", path)
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		if err := errors.Join(file.Sync(), file.Close()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // fileBaselineCapture captures one path into baseline (file_baseline
 // capture): no-op when the baseline already exists, otherwise staged and
 // atomically published. It fails closed on an invalid existing baseline.
@@ -169,10 +207,7 @@ func fileBaselineCapture(r runner, tr *tx.Tx, logDir, name, path string) error {
 			return fmt.Errorf("commands: baseline %s: %w", baseline, err)
 		}
 	}
-	if err := atomic.PublishDir(staged, baseline); err != nil {
-		return fmt.Errorf("commands: baseline %s: publish: %w", baseline, err)
-	}
-	return nil
+	return publishBaseline(staged, baseline)
 }
 
 // capturePolicyState records the per-run policy-state file once, using
@@ -311,10 +346,7 @@ func capturePolicyBaseline(r runner, tr *tx.Tx, logDir, policy string) error {
 	if err := atomic.Publish(filepath.Join(staged, "state"), stateRaw, ""); err != nil {
 		return fmt.Errorf("commands: baseline %s: state: %w", baseline, err)
 	}
-	if err := atomic.PublishDir(staged, baseline); err != nil {
-		return fmt.Errorf("commands: baseline %s: publish: %w", baseline, err)
-	}
-	return nil
+	return publishBaseline(staged, baseline)
 }
 
 // restoreSnapshotDir restores target from one tx snapshot directory
@@ -340,8 +372,14 @@ func restoreSnapshotDir(r runner, snapDir, target string) error {
 	}
 	switch meta.Kind {
 	case "absent":
-		_, _, _, err := r.localRun("sudo", []string{"rm", "-f", "--", target}, nil, nil)
-		return err
+		_, stderr, code, err := r.localRun("sudo", []string{"rm", "-f", "--", target}, nil, nil)
+		if err != nil {
+			return fmt.Errorf("commands: baseline restore %s: remove: %w", target, err)
+		}
+		if code != 0 {
+			return fmt.Errorf("commands: baseline restore %s: remove (exit %d): %s", target, code, trimmedErr(stderr))
+		}
+		return nil
 	case "directory":
 		if _, serr, code, err := r.localRun("sudo", []string{"mkdir", "-p", "--", target}, nil, nil); err != nil || code != 0 {
 			return fmt.Errorf("commands: baseline restore %s: mkdir (exit %d): %s", target, code, trimmedErr(serr))
