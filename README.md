@@ -274,6 +274,11 @@ guidance. `--lan` exposes Ollama without authentication. Before changing
 SSHD to key-only login with `dgx harden-sshd`, verify that each administrator
 can open a new session with their key.
 
+Before sweeping MTUs on a direct fabric, `dgx autotune` checks for
+DGX-managed direct Netplan on each participating Spark. Keep the installed
+DGX executable current on every node so the scoped helper can perform this
+check.
+
 ## Recovery and removal
 
 DGX records cluster state in `~/.spark-pair-state` and keeps run logs,
@@ -294,13 +299,18 @@ keeps its decision even if cleanup needs a retry.
   and keeps SSH keys, scoped sudo, and host tuning in place.
 - **Decommission the cluster.** Run `dgx purge` and review the confirmation
   prompt. It removes DGX-managed configuration and revokes inter-node SSH
-  access after configuration cleanup. Model files, builds, images, and the
+  access after configuration cleanup. It removes the managed Ray gateway
+  and its anonymous config volume. Model files, builds, images, and the
   installed executable stay in place.
 
 Package installs and manual teardown have separate side effects from run
 recovery. For example, `recover` does not uninstall packages installed by
 `install-deps`. `tune-fstab` saves the original fstab before the first managed
 rewrite under `~/.dgx-logs/baseline-fstab/` so `purge` can restore it.
+`tune-docker` saves the original Docker daemon configuration under
+`~/.dgx-logs/baseline-docker/` before the first managed rewrite. If tuning
+created `daemon.json`, `purge` removes it. DGX retains the baseline until
+the configuration is restored and Docker restarts successfully.
 
 `dgx harden-sudo` uses the root-owned `/usr/local/bin/dgx` for the operator
 CLI and the privileged network reset and MTU operations. It installs that
