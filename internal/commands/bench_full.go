@@ -29,8 +29,10 @@ func benchFull(r runner, opts benchArgs, stderr io.Writer, w *printer) int {
 			return requireFail(stderr, err.Error())
 		}
 		layout := fabricLayout()
-		key, _ := SharedKeyPaths(os.Getenv("HOME"))
-		for _, p := range peerNames(hostsFile(), host, fabric.DirectFabric(layout)) {
+		home := os.Getenv("HOME")
+		key, _ := SharedKeyPaths(home)
+		managementRoster := fabric.DirectFabric(layout) || registeredExistingCycle(home, host)
+		for _, p := range peerNames(hostsFile(), host, managementRoster) {
 			alias := clusterControlHost(p, layout)
 			if !benchPeerPattern.MatchString(alias) {
 				return requireFail(stderr, fmt.Sprintf("invalid SSH peer '%s'", alias))

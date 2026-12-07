@@ -63,6 +63,7 @@ type ipv4Address struct {
 
 type ipv4InventoryDevice struct {
 	Name      string        `json:"ifname"`
+	MAC       string        `json:"-"`
 	Addresses []ipv4Address `json:"addr_info"`
 }
 
@@ -73,7 +74,7 @@ func ipv4Inventory(r runner) ([]ipv4InventoryDevice, error) {
 	}
 	result := make([]ipv4InventoryDevice, 0, len(devices))
 	for _, device := range devices {
-		row := ipv4InventoryDevice{Name: device.Name}
+		row := ipv4InventoryDevice{Name: device.Name, MAC: device.MAC}
 		for _, addr := range device.addresses {
 			scope := ""
 			if addr.Scope == netlink.ScopeUniverse {

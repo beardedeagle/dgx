@@ -29,6 +29,7 @@ type servingRankRequest struct {
 	model, headIP, peerIP string
 	nodes, rank, timeout  int
 	management            bool
+	ring                  bool
 	flags                 []string
 }
 
@@ -64,7 +65,11 @@ var (
 func vllmEnvironment(env serveEnv) string { return env.vllmExtraRaw }
 
 func (b ncclServingBackend) command(req servingRankRequest) (servingCommand, error) {
-	return b.launch(req)
+	command, err := b.launch(req)
+	if err == nil && req.ring && b.engine == "sglang" {
+		command.argv[0] = "sglang-ring"
+	}
+	return command, err
 }
 
 func (b ncclServingBackend) probe(ctx context.Context, r runner, containerID, model string, flags []string) error {
@@ -106,9 +111,15 @@ func (b ncclServingBackend) preflight(r runner, h serveHost, env serveEnv, tr *t
 		opts = append([]string{"-e", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"}, opts...)
 		return servingRankOptions{"local": opts}, nil
 	}
-	prefix, err := ncclPrefixResolve(r, h)
-	if err != nil {
-		return nil, err
+	prefix := h.ringPrefix
+	if h.cycle == nil {
+		var err error
+		prefix, err = ncclPrefixResolve(r, h)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		opts = append(opts, "-e", "NCCL_DEBUG=INFO", "-e", "NCCL_DEBUG_SUBSYS="+ringDebugSubsystems, "-e", "NCCL_DEBUG_FILE=/dev/stderr")
 	}
 	if prefix != "off" {
 		if err := validateServingProbeEnvironment(opts); err != nil {

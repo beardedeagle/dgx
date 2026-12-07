@@ -14,7 +14,7 @@ import (
 // the transaction is armed: root, interfaces, peers, node-1, docker, head
 // rendezvous, parallel size and the validated startup deadline. Boxes that
 // need a die report through requireFail; other failures return the message.
-func vllmUpGates(r runner, h serveHost, env serveEnv, stderr io.Writer) (nodeCount int, headIP string, timeoutSec int, ok bool) {
+func vllmUpGates(r runner, h *serveHost, env serveEnv, ray bool, stderr io.Writer) (nodeCount int, headIP string, timeoutSec int, ok bool) {
 	if r.isRoot() {
 		requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
 		return 0, "", 0, false
@@ -26,11 +26,19 @@ func vllmUpGates(r runner, h serveHost, env serveEnv, stderr io.Writer) (nodeCou
 		requireFail(stderr, "no interfaces Up per ibdev2netdev. Check the QSFP cable, reboot, retry.")
 		return 0, "", 0, false
 	}
-	if err := requirePeers(h); err != nil {
+	if err := requireServingTopology(h); err != nil {
 		requireFail(stderr, err.Error())
 		return 0, "", 0, false
 	}
-	if err := requireNodeHead(h, "vllm-up"); err != nil {
+	if h.cycle != nil && ray {
+		requireFail(stderr, "Ray is unavailable on a direct cycle. Use vllm-up with --no-ray")
+		return 0, "", 0, false
+	}
+	if err := requirePeers(*h); err != nil {
+		requireFail(stderr, err.Error())
+		return 0, "", 0, false
+	}
+	if err := requireNodeHead(*h, "vllm-up"); err != nil {
 		requireFail(stderr, err.Error())
 		return 0, "", 0, false
 	}
@@ -38,7 +46,7 @@ func vllmUpGates(r runner, h serveHost, env serveEnv, stderr io.Writer) (nodeCou
 		requireFail(stderr, "docker not found.")
 		return 0, "", 0, false
 	}
-	headIP = clusterHeadIP(h)
+	headIP = clusterHeadIP(*h)
 	if headIP == "" {
 		requireFail(stderr, "could not find the node 1 rendezvous address; run 'pair' first.")
 		return 0, "", 0, false
@@ -80,9 +88,18 @@ func vllmUp(r runner, env serveEnv, h serveHost, args []string, stdout, stderr i
 	if req.Standalone {
 		return standaloneUp(r, h, env, tr, vllmNativeBackend, "vllm", req.Model, req.UserFlags, stdout, stderr)
 	}
-	n, headIP, timeoutSec, ok := vllmUpGates(r, h, env, stderr)
+	n, headIP, timeoutSec, ok := vllmUpGates(r, &h, env, !req.NoRay, stderr)
 	if !ok {
 		return 1
+	}
+	if h.cycle != nil {
+		if err := validateRingServingEnvironment(h, env.vllmExtraRaw, stdout); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		request := servingRankRequest{model: req.Model, headIP: headIP, nodes: n, management: h.management, flags: req.UserFlags}
+		if err := prepareRingServing(r, &h, vllmNativeBackend, request, stdout); err != nil {
+			return requireFail(stderr, err.Error())
+		}
 	}
 	w := &printer{w: stdout}
 	if req.NoRay {
@@ -349,9 +366,18 @@ func sglangUp(r runner, env serveEnv, h serveHost, args []string, stdout, stderr
 	if req.Standalone {
 		return standaloneUp(r, h, env, tr, sglangBackend, "sglang", req.Model, req.UserFlags, stdout, stderr)
 	}
-	n, headIP, timeoutSec, ok := vllmUpGatesSGLang(r, h, env, stderr)
+	n, headIP, timeoutSec, ok := vllmUpGatesSGLang(r, &h, env, stderr)
 	if !ok {
 		return 1
+	}
+	if h.cycle != nil {
+		if err := validateRingServingEnvironment(h, env.sglangExtraRaw, stdout); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+		request := servingRankRequest{model: req.Model, headIP: headIP, nodes: n, management: h.management, flags: req.UserFlags}
+		if err := prepareRingServing(r, &h, sglangBackend, request, stdout); err != nil {
+			return requireFail(stderr, err.Error())
+		}
 	}
 	w := &printer{w: stdout}
 	apiPortEarly, err := serving.ExtractPort(req.UserFlags)
@@ -407,7 +433,7 @@ func sglangUp(r runner, env serveEnv, h serveHost, args []string, stdout, stderr
 		rank := i + 1
 		w.Printf("  rank %d -> %s\n", rank, peer)
 		worker, err := backend.command(servingRankRequest{
-			model: req.Model, headIP: headIP, nodes: n, rank: rank, management: h.management, flags: req.UserFlags,
+			model: req.Model, headIP: headIP, nodes: n, rank: rank, management: h.management, ring: h.cycle != nil, flags: req.UserFlags,
 		})
 		if err != nil {
 			_, _ = fmt.Fprintln(stderr, err.Error())
@@ -422,7 +448,7 @@ func sglangUp(r runner, env serveEnv, h serveHost, args []string, stdout, stderr
 	}
 	w.Printf("Launching head rank 0 (API endpoint)\n")
 	head, err := backend.command(servingRankRequest{
-		model: req.Model, headIP: headIP, nodes: n, management: h.management, flags: req.UserFlags,
+		model: req.Model, headIP: headIP, nodes: n, management: h.management, ring: h.cycle != nil, flags: req.UserFlags,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
@@ -458,7 +484,7 @@ func sglangUp(r runner, env serveEnv, h serveHost, args []string, stdout, stderr
 
 // vllmUpGatesSGLang resolves the up-command gates for sglang-up. It shares
 // vllmUpGates but names sglang-up in the node-1 die (the oracle does).
-func vllmUpGatesSGLang(r runner, h serveHost, env serveEnv, stderr io.Writer) (int, string, int, bool) {
+func vllmUpGatesSGLang(r runner, h *serveHost, env serveEnv, stderr io.Writer) (int, string, int, bool) {
 	if r.isRoot() {
 		requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
 		return 0, "", 0, false
@@ -467,11 +493,15 @@ func vllmUpGatesSGLang(r runner, h serveHost, env serveEnv, stderr io.Writer) (i
 		requireFail(stderr, "no interfaces Up per ibdev2netdev. Check the QSFP cable, reboot, retry.")
 		return 0, "", 0, false
 	}
-	if err := requirePeers(h); err != nil {
+	if err := requireServingTopology(h); err != nil {
 		requireFail(stderr, err.Error())
 		return 0, "", 0, false
 	}
-	if err := requireNodeHead(h, "sglang-up"); err != nil {
+	if err := requirePeers(*h); err != nil {
+		requireFail(stderr, err.Error())
+		return 0, "", 0, false
+	}
+	if err := requireNodeHead(*h, "sglang-up"); err != nil {
 		requireFail(stderr, err.Error())
 		return 0, "", 0, false
 	}
@@ -479,7 +509,7 @@ func vllmUpGatesSGLang(r runner, h serveHost, env serveEnv, stderr io.Writer) (i
 		requireFail(stderr, "docker not found.")
 		return 0, "", 0, false
 	}
-	headIP := clusterHeadIP(h)
+	headIP := clusterHeadIP(*h)
 	if headIP == "" {
 		requireFail(stderr, "could not find the node 1 rendezvous address; run 'pair' first.")
 		return 0, "", 0, false

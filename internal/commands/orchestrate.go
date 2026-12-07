@@ -421,7 +421,8 @@ func stateSyncPeers(r runner, tr *tx.Tx, mtuLAN map[string]string, stdout, stder
 	sum := sha256.Sum256(raw)
 	digest := hex.EncodeToString(sum[:])
 	hostname, _ := os.Hostname()
-	direct := fabric.DirectFabric(fabricLayout())
+	layout := fabricLayout()
+	direct := fabric.DirectFabric(layout) || registeredExistingCycle(os.Getenv("HOME"), hostname)
 	for _, peer := range peerNames(hostsFile(), hostname, direct) {
 		if peer == "" {
 			continue
@@ -1105,10 +1106,12 @@ func provisionDirect(r runner, tr *tx.Tx, flags PairFlags, roster, hostname stri
 	if err != nil {
 		return err
 	}
+	pairedAt := time.Now().Format(time.RFC3339)
 	updates := [][2]string{
-		{"roster", roster}, {"paired_at", time.Now().Format(time.RFC3339)}, {"script_version", dgxVersion},
+		{"roster", roster}, {"paired_at", pairedAt}, {"script_version", dgxVersion},
 		{"management_subnet", strings.TrimSpace(string(subnet))}, {"nccl_route_prefix", prefix},
 	}
+	pathsByHost := make(map[string]string, len(entries))
 	var aliases []string
 	for _, entry := range entries {
 		aliases = append(aliases, entry.Name+"-mgmt")
@@ -1120,6 +1123,7 @@ func provisionDirect(r runner, tr *tx.Tx, flags PairFlags, roster, hostname stri
 		if err != nil {
 			return err
 		}
+		pathsByHost[entry.Name] = paths
 		_, _ = fmt.Fprintf(stdout, "%s direct paths (interface, local address, peer, peer address, peer MAC):\n%s\n", entry.Name, paths)
 		if err := invoke(entry, true, nil, stdout, "mesh_netplan_stage", takeover, targets[entry.Name], rows); err != nil {
 			return err
@@ -1165,7 +1169,11 @@ func provisionDirect(r runner, tr *tx.Tx, flags PairFlags, roster, hostname stri
 			}
 		}
 	}
-	if err := PublishPairState(os.Getenv("HOME"), updates); err != nil {
+	topology, err := fabric.EncodeDirectTopology(pairedAt, entries, pathsByHost)
+	if err != nil {
+		return err
+	}
+	if err := PublishPairState(os.Getenv("HOME"), append(updates, [2]string{directTopologyKey, topology})); err != nil {
 		return err
 	}
 	if err := stateSyncPeers(r, tr, targets, stdout, stderr); err != nil {
@@ -1189,11 +1197,7 @@ func provisionDirect(r runner, tr *tx.Tx, flags PairFlags, roster, hostname stri
 				return fmt.Errorf("verify %s (exit %d): %v", entry.Name, code, err)
 			}
 		}
-		paths, err := read("mesh-links", entry)
-		if err != nil {
-			return err
-		}
-		if err := invoke(entry, false, nil, stdout, "mesh_verify_links", paths); err != nil {
+		if err := invoke(entry, false, nil, stdout, "mesh_verify_links", pathsByHost[entry.Name]); err != nil {
 			return err
 		}
 	}
@@ -1250,12 +1254,35 @@ func registerExistingFabric(r runner, tr *tx.Tx, roster, hostname string, peers 
 	if err != nil {
 		return err
 	}
+	links := make(map[string]string, len(entries))
+	for _, entry := range entries {
+		path := filepath.Join(tr.RunDir, fmt.Sprintf("mesh-links-%d", entry.Node))
+		rows, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		links[entry.Name] = string(rows)
+	}
+	pairedAt := time.Now().Format(time.RFC3339)
+	var topology string
+	if len(links) > 0 {
+		if prefix == "incompatible" {
+			return fmt.Errorf("existing cycle requires one NCCL IPv4 prefix that distinguishes every rail")
+		}
+		topology, err = fabric.EncodeDirectTopology(pairedAt, entries, links)
+		if err != nil {
+			return err
+		}
+	}
 	var aliases []string
 	for _, e := range entries {
 		aliases = append(aliases, e.Name+"-mgmt")
 	}
 	updates := [][2]string{
-		{"roster", roster}, {"paired_at", time.Now().Format(time.RFC3339)},
+		{"roster", roster}, {"paired_at", pairedAt},
 		{"script_version", dgxVersion}, {"nccl_route_prefix", prefix},
 	}
 	for _, e := range entries {
@@ -1289,6 +1316,25 @@ func registerExistingFabric(r runner, tr *tx.Tx, roster, hostname string, peers 
 			return fmt.Errorf("verify %s (exit %d): %v", target, code, err)
 		}
 	}
+	if topology != "" {
+		for _, entry := range entries {
+			args := []string{"mesh_verify_links", links[entry.Name]}
+			if entry.Name == hostname {
+				if err := meshNodeCommand(r, tr, args, nil, stdout); err != nil {
+					return fmt.Errorf("verify existing rails on %s: %w", entry.Name, err)
+				}
+				continue
+			}
+			target := targets[entry.Name]
+			command := append([]string{"_run-command", "provisional"}, args...)
+			if code, err := peerRunBinary(target, tr.RunID, base, nil, stdout, stderr, peerStaged[target], command...); err != nil || code != 0 {
+				return fmt.Errorf("verify existing rails on %s (exit %d): %v", entry.Name, code, err)
+			}
+		}
+		updates = append(updates, [2]string{directTopologyKey, topology})
+	} else if stateGet(directTopologyKey) != "" {
+		updates = append(updates, [2]string{directTopologyKey, ""})
+	}
 	if err := PublishPairState(os.Getenv("HOME"), updates); err != nil {
 		return err
 	}
@@ -1311,7 +1357,19 @@ func captureExistingInventory(r runner, connection string) ([]byte, error) {
 	for _, link := range parsed.Links {
 		links = append(links, link.Dev+"="+link.Iface)
 	}
-	addresses, err := networkInventoryJSON(r)
+	devices, err := ipv4Inventory(r)
+	if err != nil {
+		return nil, err
+	}
+	type existingDevice struct {
+		ipv4InventoryDevice
+		Address string `json:"address,omitempty"`
+	}
+	inventory := make([]existingDevice, 0, len(devices))
+	for _, device := range devices {
+		inventory = append(inventory, existingDevice{device, device.MAC})
+	}
+	addresses, err := json.Marshal(inventory)
 	if err != nil {
 		return nil, err
 	}

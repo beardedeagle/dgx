@@ -14,6 +14,62 @@ import (
 	"time"
 )
 
+func TestSGLangRingChecksResolvedLayoutBeforeWorkers(t *testing.T) {
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("requires fixture Python")
+	}
+	root := t.TempDir()
+	writeServingNCCLFixture(t, root, "sglang/launch_server.py", `import os
+from types import SimpleNamespace
+
+def load_plugins():
+    pass
+
+def prepare_server_args(argv):
+    assert argv == ["--model-path", "fixture/model"]
+    return SimpleNamespace(
+        tp_size=4, pp_size=1, nnodes=4, node_rank=0, dist_init_addr="192.0.2.1:5000",
+        resolve_once=resolve_once,
+    )
+
+def resolve_once():
+    global resolved
+    resolved = SimpleNamespace(
+        tp_size=4, pp_size=1, nnodes=4, node_rank=0, dist_init_addr="192.0.2.1:5000",
+        dp_size=1, ep_size=int(os.environ["FIXTURE_EP"]), attn_dp_size=1, attn_cp_size=1,
+        moe_dp_size=1, moe_a2a_backend="none", use_ray=False, encoder_only=False, smg_grpc_mode=False,
+    )
+
+def resolving_view(args):
+    global inspected
+    inspected = args
+    return resolved
+
+def run_server(args):
+    assert args is inspected
+    print("worker launch")
+
+def kill_process_tree(pid, include_parent):
+    assert pid == os.getpid() and not include_parent
+`)
+	for _, ep := range []string{"1", "4"} {
+		t.Run("EP="+ep, func(t *testing.T) {
+			cmd := exec.CommandContext(t.Context(), python, "-", "--sglang-ring", "--model-path", "fixture/model")
+			cmd.Env = append(cmd.Environ(), "PYTHONPATH="+root, "FIXTURE_EP="+ep)
+			cmd.Stdin = bytes.NewReader(servingNCCLProbePayload)
+			out, err := cmd.CombinedOutput()
+			if ep == "1" {
+				if err != nil || strings.TrimSpace(string(out)) != "worker launch" {
+					t.Fatalf("compatible resolved layout: %v: %s", err, out)
+				}
+			} else if err == nil || strings.Contains(string(out), "worker launch") || !strings.Contains(string(out), "SGLang ring preflight: resolved layout") {
+				t.Fatalf("model-derived EP started workers: %v: %s", err, out)
+			}
+		})
+	}
+}
+
 func TestServingNCCLEvidence(t *testing.T) {
 	const digest = "6a14077b4ddb5a32a9b504fc34d6b864921bb44e3645a93c043b6d6fce39c9f0"
 	const path = "/opt/vendor runtime/libnccl.so.2"

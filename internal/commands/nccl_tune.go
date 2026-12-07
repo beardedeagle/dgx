@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/beardedeagle/dgx/internal/tx"
@@ -26,6 +27,17 @@ func CandidateOrder(command, explicit string) []string {
 		return []string{"alternate"}
 	}
 	return []string{"default", "LL128", "LL", "Simple", "Tree"}
+}
+
+func ncclSweepCandidates(command, explicit string, fleet *ncclTrialFleet) ([]string, error) {
+	candidates := CandidateOrder(command, explicit)
+	if fleet == nil || !fleet.policy.ring || command != "tune-nccl" {
+		return candidates, nil
+	}
+	if explicit == "Tree" {
+		return nil, fmt.Errorf("tune-nccl: Tree is unavailable on a verified cycle because its NCCL algorithm must be Ring")
+	}
+	return slices.DeleteFunc(candidates, func(pick string) bool { return pick == "Tree" }), nil
 }
 
 // NCCL outcome tokens from nccl_bench_phase's result file.
@@ -81,7 +93,7 @@ func ContinuesPastBudget(deferredCount, count, budget int) bool {
 //
 // Returns: true when the alternate seed runs.
 func SeedAlternateNeeded(last string, hasBaseline bool) bool {
-	if last != OutcomeFailed && last != OutcomeKnownFailure {
+	if last != OutcomeFailed && last != OutcomeKnownFailure && last != outcomeEvidenceFailed {
 		return false
 	}
 	return !hasBaseline
@@ -227,6 +239,17 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 		_, _ = fmt.Fprintln(stderr, aerr.Error())
 		return 1
 	}
+	fleet, err := prepareNCCLTopology(r, home, stdout)
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	candidates, err := ncclSweepCandidates(command, flags.Explicit, fleet)
+	if err != nil {
+		return requireFail(stderr, err.Error())
+	}
+	if fleet != nil && plannedEvidencePrefix(route) == "" {
+		return requireFail(stderr, "NCCL ring evidence requires a planned subnet prefix; re-pair with dgx")
+	}
 	// Per-run log marker and details log.
 	runLog, _ := ensureNCCLRunLog(logDir, tr.RunID, command)
 	if runLog != "" {
@@ -239,7 +262,6 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 	}
 	_ = ensureNCCLExperiments(logDir)
 	w := &printer{w: stdout}
-	candidates := CandidateOrder(command, flags.Explicit)
 	if benchBuild != "" {
 		w.Printf("Validating NCCL (%d candidate(s), %d trial(s), build %s)\n", len(candidates), flags.Trials, benchBuild)
 	} else {
@@ -296,11 +318,11 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 	// Seed active.
 	seedCfg := flags
 	seedCfg.StartSize, seedCfg.EndSize, seedCfg.From, seedCfg.To = flags.SeedStartSize, flags.SeedEndSize, flags.SeedFrom, flags.SeedTo
-	seedOutcome, _, _ := runBenchPhase(r, tr, ledger, home, flags, "seed", "active", activeID, seedID, merge, proto, algo, route, detailPath, stdout, stderr, seedCfg)
-	if seedOutcome == OutcomeFailed || seedOutcome == OutcomeKnownFailure {
+	seedOutcome, _, _ := runBenchPhase(r, tr, ledger, home, fleet, flags, "seed", "active", activeID, seedID, merge, proto, algo, route, detailPath, stdout, stderr, seedCfg)
+	if seedOutcome == OutcomeFailed || seedOutcome == OutcomeKnownFailure || seedOutcome == outcomeEvidenceFailed {
 		if SeedAlternateNeeded(seedOutcome, hasBaseline) {
 			w.Printf("Initial configuration failed. Validating the other merge mode independently.\n")
-			outcome, _, _ := runBenchPhase(r, tr, ledger, home, flags, "seed", "alternate", activeID, seedID, merge, proto, algo, route, detailPath, stdout, stderr, seedCfg)
+			outcome, _, _ := runBenchPhase(r, tr, ledger, home, fleet, flags, "seed", "alternate", activeID, seedID, merge, proto, algo, route, detailPath, stdout, stderr, seedCfg)
 			if outcome == OutcomePassed {
 				// Known-failure promoted to passed: succeed.
 				return 0
@@ -345,7 +367,7 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 		} else {
 			cfg.StartSize, cfg.EndSize, cfg.From, cfg.To = flags.StartSize, flags.EndSize, flags.From, flags.To
 		}
-		outcome, _, _ := runBenchPhase(r, tr, ledger, home, flags, "compare", "build", activeID, benchBuild, merge, proto, algo, route, detailPath, stdout, stderr, cfg)
+		outcome, _, _ := runBenchPhase(r, tr, ledger, home, fleet, flags, "compare", "build", activeID, benchBuild, merge, proto, algo, route, detailPath, stdout, stderr, cfg)
 		if strings.Contains(outcome, "failed") {
 			return 1
 		}
@@ -360,8 +382,8 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 	if command == "test-nccl" {
 		for _, pick := range candidates {
 			cfg := flags
-			outcome, _, _ := runBenchPhase(r, tr, ledger, home, flags, "compare", pick, activeID, activeID, merge, proto, algo, route, detailPath, stdout, stderr, cfg)
-			if outcome == OutcomeActiveFailed {
+			outcome, _, _ := runBenchPhase(r, tr, ledger, home, fleet, flags, "compare", pick, activeID, activeID, merge, proto, algo, route, detailPath, stdout, stderr, cfg)
+			if outcome == OutcomeActiveFailed || outcome == outcomeEvidenceFailed {
 				return 1
 			}
 			if outcome == OutcomeFailed {
@@ -381,14 +403,14 @@ func benchNCCL(r runner, command string, args []string, stdout, stderr io.Writer
 				break
 			}
 			cfg := flags
-			outcome, _, _ := runBenchPhase(r, tr, ledger, home, flags, "compare", pick, activeID, activeID, merge, proto, algo, route, detailPath, stdout, stderr, cfg)
+			outcome, _, _ := runBenchPhase(r, tr, ledger, home, fleet, flags, "compare", pick, activeID, activeID, merge, proto, algo, route, detailPath, stdout, stderr, cfg)
 			switch outcome {
 			case OutcomeSkipped:
 				continue
 			case OutcomeDeferred:
 				deferred = append(deferred, pick)
 				continue
-			case OutcomeActiveFailed:
+			case OutcomeActiveFailed, outcomeEvidenceFailed:
 				return 1
 			case OutcomeFailed:
 				failed = 1

@@ -263,7 +263,9 @@ type TrialInput struct {
 	// Debug is NCCL_DEBUG (defaults to WARN).
 	Debug string
 	// Config is the sweep bounds.
-	Config NCCLBenchFlags
+	Config   NCCLBenchFlags
+	policy   ncclFabricPolicy
+	evidence *directCycle
 }
 
 // TrialArgv renders nccl_bench_trial's timeout/mpirun invocation as
@@ -312,8 +314,22 @@ func TrialArgv(in TrialInput) ([]string, error) {
 	if debug == "" {
 		debug = "WARN"
 	}
-	args = append(args, "NCCL_DEBUG="+debug)
-	args = append(args, TrialEnv(in.LibDir, in.ExistingLD, in.Proto, in.Algo, in.Route)...)
+	if in.evidence != nil {
+		args = append(args, "NCCL_DEBUG=INFO", "NCCL_DEBUG_SUBSYS="+ringDebugSubsystems, "NCCL_DEBUG_FILE=/dev/stderr")
+	} else {
+		args = append(args, "NCCL_DEBUG="+debug)
+	}
+	algo := in.Algo
+	if in.policy.ring {
+		if err := in.policy.validateEnvironment(); err != nil {
+			return nil, err
+		}
+		algo = ""
+	}
+	args = append(args, TrialEnv(in.LibDir, in.ExistingLD, in.Proto, algo, in.Route)...)
+	for _, required := range in.policy.assignments() {
+		args = append(args, required.String())
+	}
 	args = append(args, in.Executable, "-b", in.Config.From, "-e", in.Config.To, "-f", "2", "-g", "1")
 	return args, nil
 }
@@ -325,9 +341,11 @@ type ncclTrialFleet struct {
 	rankCmd []string
 	targets []string
 	direct  bool
+	policy  ncclFabricPolicy
+	cycle   *directCycle
 }
 
-func ncclHostsIface(r runner) (ncclTrialFleet, error) {
+func ncclHostsIface(r runner, cycle *directCycle) (ncclTrialFleet, error) {
 	var fleet ncclTrialFleet
 	hostData := hostsFile()
 	hostname, err := os.Hostname()
@@ -337,6 +355,11 @@ func ncclHostsIface(r runner) (ncclTrialFleet, error) {
 	layout := fabricLayout()
 	direct := fabric.DirectFabric(layout)
 	peers := peerNames(hostData, hostname, direct)
+	if cycle != nil {
+		hostname, peers = cycle.order[0], cycle.order[1:]
+		fleet.policy = cycle.policy
+		fleet.cycle = cycle
+	}
 	names := append([]string{clusterControlHost(hostname, layout)}, peers...)
 	for i, peer := range peers {
 		names[i+1] = clusterControlHost(peer, layout)
@@ -369,7 +392,7 @@ func ncclHostsIface(r runner) (ncclTrialFleet, error) {
 		iface = links.Ifaces[0]
 	}
 	fleet.hosts, fleet.ranks = strings.Join(names, ","), len(names)
-	fleet.direct = direct
+	fleet.direct = direct || cycle != nil
 	fleet.control, fleet.rankCmd, err = MPIBindings(direct, managementSubnet, iface)
 	return fleet, err
 }

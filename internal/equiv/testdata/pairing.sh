@@ -14,6 +14,9 @@ chmod 755 "$root"
 declare -a workers=()
 cleanup() {
 	local status=$?
+	if [[ "$layout" == existing-cycle ]]; then
+		ip link del fixture-control 2>/dev/null || true
+	fi
 	for file in "$root"/*/*/{run/sshd.pid,run/dgx-fixture/bus.pid,run/dgx-fixture/daemon.pid,pid}; do
 		[[ ! -s "$file" ]] || kill "$(cat "$file")" 2>/dev/null || true
 	done
@@ -63,7 +66,7 @@ in_node() {
 }
 
 init_node() {
-	local dir=$1 name=$2
+	local dir=$1 name=$2 i
 	mkdir -p "$dir"/{etc,home,lib,run/sshd,run/dbus,run/dgx-fixture}
 	cp -a /etc/. "$dir/etc/"
 	mkdir -p "$dir/etc/ssh" "$dir/etc/netplan" "$dir/etc/systemd/system/timers.target.wants"
@@ -122,17 +125,17 @@ connect_nodes() {
 }
 
 add_roce_inventory() {
-	local dir=$1
-	mkdir -p "$dir/sys-rail/device/infiniband/mlx5_0"
+	local dir=$1 iface=${2:-fixture-rail} hca=${3:-mlx5_0}
+	mkdir -p "$dir/sys-$iface/device/infiniband/$hca"
 	# Keep packet and link state real while supplying the missing PCI inventory.
 	in_node "$dir" bash -euc '
-		device=$(readlink -f /sys/class/net/fixture-rail)
+		device=$(readlink -f "/sys/class/net/$2")
 		for field in address carrier flags mtu; do
 			touch "$1/$field"
 			mount --bind "$device/$field" "$1/$field"
 		done
 		mount --rbind "$1" "$device"
-	' pairing "$dir/sys-rail"
+	' pairing "$dir/sys-$iface" "$iface"
 }
 
 start_ssh() {
@@ -155,10 +158,98 @@ EOF
 	in_node "$dir" /usr/sbin/sshd -f /etc/dgx-fixture-sshd -E /run/dgx-fixture/sshd.log
 }
 
+run_existing_cycle() {
+	local dir=$root/go node peer i next rail decision result=0 expected=0
+	local -a nodes=() addresses=()
+	mkdir "$dir"
+	ip link add fixture-control type bridge
+	ip link set fixture-control up
+	for i in 0 1 2 3; do
+		node=$dir/node-$i
+		nodes+=("$node")
+		addresses+=("192.0.2.$((i+11))")
+		init_node "$node" "spark-$i"
+		ip link add "lan-$i" type veth peer name fixture-lan
+		ip link set "lan-$i" master fixture-control
+		ip link set "lan-$i" up
+		ip link set fixture-lan netns "$(cat "$node/pid")"
+		in_node "$node" ip link set lo up
+		in_node "$node" ip link set fixture-lan up
+		in_node "$node" ip address add "${addresses[i]}/24" dev fixture-lan
+	done
+	for i in 0 1 2 3; do
+		next=$(((i+1)%4))
+		node=${nodes[i]} peer=${nodes[next]}
+		ip link add fixture-rail0 type veth peer name fixture-rail1
+		ip link set fixture-rail0 netns "$(cat "$node/pid")"
+		ip link set fixture-rail1 netns "$(cat "$peer/pid")"
+		in_node "$node" ip link set fixture-rail0 up
+		in_node "$peer" ip link set fixture-rail1 up
+		in_node "$node" ip address add "198.18.$i.1/30" dev fixture-rail0
+		in_node "$peer" ip address add "198.18.$i.2/30" dev fixture-rail1
+	done
+	for i in 0 1 2 3; do
+		node=${nodes[i]}
+		for rail in 0 1; do
+			add_roce_inventory "$node" "fixture-rail$rail" "mlx5_$rail"
+			in_node "$node" ip -o -4 address show dev "fixture-rail$rail" >"$node/before-rail$rail"
+			in_node "$node" cat "/sys/class/net/fixture-rail$rail/mtu" >"$node/before-mtu$rail"
+		done
+		printf '# NVIDIA Sync retains this fixture\n' >"$node/etc/netplan/99-nvidia-sync-cluster.yaml"
+		cp "$node/etc/netplan/99-nvidia-sync-cluster.yaml" "$node/sync-before"
+		cp "$node/etc/hosts" "$node/before-hosts"
+		cp "$node/home/.spark-pair-state" "$node/before-state"
+		# Only the head opens the initial management sessions.
+		start_ssh "$node" "${nodes[0]}" "${addresses[0]}"
+	done
+	node=${nodes[0]}
+	for i in 1 2 3; do
+		printf '%s %s\n' "${addresses[i]}" "$(cat "${nodes[i]}/etc/ssh/ssh_host_ed25519_key.pub")" >>"$node/home/.ssh/known_hosts"
+	done
+	if [[ "$vote" == reject ]]; then
+		touch "${nodes[3]}/run/dgx-fixture/reject-vote"
+		expected=1
+	fi
+	in_node "$node" timeout 70s runuser -u dgx-test -- env DGX_LIVE_SSH=0 \
+		"$root/dgx" pair --existing-fabric "${addresses[@]:1}" >"$dir/pair.log" 2>&1 || result=$?
+	[[ $result == "$expected" ]]
+	for node in "${nodes[@]}"; do
+		[[ ! -e "$node/etc/netplan/40-spark-direct.yaml" && ! -e "$node/etc/netplan/40-cx7.yaml" ]]
+		cmp "$node/sync-before" "$node/etc/netplan/99-nvidia-sync-cluster.yaml"
+		for rail in 0 1; do
+			in_node "$node" ip -o -4 address show dev "fixture-rail$rail" | cmp "$node/before-rail$rail" -
+			in_node "$node" cat "/sys/class/net/fixture-rail$rail/mtu" | cmp "$node/before-mtu$rail" -
+		done
+		read -r _ decision <"$(find "$node/home/.dgx-logs" -maxdepth 1 -name 'decision-*')"
+		if [[ "$vote" == reject ]]; then
+			[[ "$decision" == abort ]]
+			cmp "$node/before-state" "$node/home/.spark-pair-state"
+			cmp "$node/before-hosts" "$node/etc/hosts"
+		else
+			[[ "$decision" == 'accepted done' ]]
+			cmp "${nodes[0]}/home/.spark-pair-state" "$node/home/.spark-pair-state"
+			grep -Fxq 'fabric_layout=existing' "$node/home/.spark-pair-state"
+			grep -Fq 'dgx_direct_topology=' "$node/home/.spark-pair-state"
+			grep -Fxq 'export NCCL_ALGO=Ring' "$node/home/.spark-fabric.env"
+			grep -Fxq 'export NCCL_RUNTIME_CONNECT=1' "$node/home/.spark-fabric.env"
+			grep -Fxq 'export NCCL_CUMEM_ENABLE=1' "$node/home/.spark-fabric.env"
+		fi
+	done
+	if [[ "$vote" == accept ]]; then
+		grep -Fq 'spark-2-mgmt' "${nodes[0]}/etc/hosts"
+		if grep -Fq 'spark-2-cx' "${nodes[0]}/etc/hosts"; then return 1; fi
+		[[ $(grep -c 'fixture-rail[01] ->.* verified' "$dir/pair.log") == 8 ]]
+	fi
+}
+
 artifact_summary() {
-	local dir=$1
+	local dir=$1 entry=$2
 	# Versions, timestamps, newly generated keys and run IDs vary by execution.
-	sed -E '/^(paired_at|script_version)=/d' "$dir/home/.spark-pair-state" | sort
+	local omit='paired_at|script_version'
+	if [[ "$layout" == direct && "$entry" == go ]]; then
+		omit+='|dgx_direct_topology'
+	fi
+	sed -E "/^($omit)=/d" "$dir/home/.spark-pair-state" | sort
 	cat "$dir/etc/hosts"
 	if [[ "$layout" == direct ]]; then
 		# The two implementations identify their own generated file.
@@ -166,6 +257,29 @@ artifact_summary() {
 	elif [[ "$layout" == switched ]]; then
 		cat "$dir/etc/netplan/40-cx7.yaml"
 	fi
+}
+
+assert_direct_topology() {
+	local head=$1 peer=$2
+	python3 - "$head/home/.spark-pair-state" \
+		"$(in_node "$head" cat /sys/class/net/fixture-rail/address)" \
+		"$(in_node "$peer" cat /sys/class/net/fixture-rail/address)" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as stream:
+    state = dict(line.rstrip("\n").split("=", 1) for line in stream)
+    stream.seek(0)
+    assert sum(line.startswith("dgx_direct_topology=") for line in stream) == 1
+record = json.loads(state["dgx_direct_topology"])
+assert state["paired_at"] and record == {
+    "paired_at": state["paired_at"],
+    "rails": {
+        "spark-one": [{"interface": "fixture-rail", "peer": "spark-two", "peer_mac": sys.argv[3]}],
+        "spark-two": [{"interface": "fixture-rail", "peer": "spark-one", "peer_mac": sys.argv[2]}],
+    },
+}, record
+PY
 }
 
 retry_accepted_pair() {
@@ -258,7 +372,7 @@ run_pair() {
 			grep -Fxq 'roster=spark-one=1 spark-two=2' "$node/home/.spark-pair-state"
 			grep -Fq "spark-one-$alias_suffix" "$node/home/.ssh/known_hosts"
 			grep -Fq "spark-two-$alias_suffix" "$node/home/.ssh/known_hosts"
-			artifact_summary "$node" >"$node/summary"
+			artifact_summary "$node" "$entry" >"$node/summary"
 		else
 			[[ "$decision" == abort ]]
 			cmp "$node/before-state" "$node/home/.spark-pair-state"
@@ -276,6 +390,9 @@ run_pair() {
 	done
 	if [[ "$vote" != reject ]]; then
 		cmp "$head/home/.spark-pair-state" "$peer/home/.spark-pair-state"
+		if [[ "$layout" == direct && "$entry" == go ]]; then
+			assert_direct_topology "$head" "$peer"
+		fi
 	else
 		grep -Fxq 'roster=spark-one=1 spark-two=2' "$peer/home/rejected-vote-state"
 		for attempt in 1 2; do
@@ -351,6 +468,10 @@ PY
 	cmp "$root/dgx" "$node/bin/dgx"
 }
 
+if [[ "$layout" == existing-cycle ]]; then
+	run_existing_cycle
+	exit
+fi
 run_pair oracle bash "$oracle"
 run_pair go "$root/dgx"
 if [[ "$vote" != reject ]]; then

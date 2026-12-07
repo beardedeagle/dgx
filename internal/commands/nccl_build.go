@@ -262,6 +262,11 @@ func buildNCCL(r runner, args []string, stdout, stderr io.Writer) int {
 		_, _ = fmt.Fprintln(stderr, aerr.Error())
 		return 1
 	}
+	if !flags.NoTest {
+		if _, err := prepareNCCLTopology(r, home, stdout); err != nil {
+			return requireFail(stderr, err.Error())
+		}
+	}
 	if r.isRoot() {
 		return requireFail(stderr, "run as your regular user, not root/sudo (sudo is used internally).")
 	}

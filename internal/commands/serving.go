@@ -134,6 +134,8 @@ type serveHost struct {
 	layout     string   // fabric_layout state (existing | direct | "")
 	management bool     // existing or direct fabric
 	direct     bool     // direct fabric
+	cycle      *directCycle
+	ringPrefix string
 	standalone bool
 }
 
@@ -152,7 +154,7 @@ func resolveServeHost() serveHost {
 		management: fabric.ManagementFabric(layout),
 		direct:     direct,
 	}
-	h.peers = peerNames(hosts, hostname, direct)
+	h.peers = peerNames(hosts, hostname, direct || registeredExistingCycle(home, hostname))
 	h.nodeIndex = fabricNodeIndex(home)
 	if ifaces, err := detectIfaces(); err == nil {
 		h.ifaces = ifaces
@@ -386,6 +388,9 @@ func waitForAPI(r runner, h serveHost, env serveEnv, ret *retainedState, backend
 			if ctx.Err() != nil {
 				break
 			}
+			if h.cycle != nil {
+				checkRingServingEvidence(r, h, env, ret, fmt.Errorf("a serving rank stopped or became unreachable"), stderr)
+			}
 			return 2
 		}
 		containerID := ret.fresh["local"]
@@ -396,6 +401,9 @@ func waitForAPI(r runner, h serveHost, env serveEnv, ret *retainedState, backend
 			err = rayGatewayProbe(ctx)
 		}
 		if err == nil && ctx.Err() == nil {
+			if h.cycle != nil && !checkRingServingEvidence(r, h, env, ret, nil, stderr) {
+				return 1
+			}
 			_, _ = fmt.Fprintf(stdout, "  Expected model %s ready on :%d\n", model, port)
 			return 0
 		}
@@ -410,5 +418,10 @@ func waitForAPI(r runner, h serveHost, env serveEnv, ret *retainedState, backend
 	_, _ = fmt.Fprintf(stderr, "  Startup timed out after %ds; increase DGX_STARTUP_TIMEOUT for slow model loads.\n", timeoutSec)
 	_, _ = fmt.Fprintf(stderr, "  Last probe: %s\n", reason)
 	_, _ = fmt.Fprintf(stderr, "    docker exec %s tail -f %s\n", cont, startupLog)
+	if h.cycle != nil {
+		captureCtx, stop := context.WithTimeout(commandContext(), 15*time.Second)
+		defer stop()
+		checkRingServingEvidence(boundedProbeRunner(r, captureCtx), h, env, ret, fmt.Errorf("serving startup timed out"), stderr)
+	}
 	return 1
 }

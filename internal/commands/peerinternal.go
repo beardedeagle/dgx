@@ -52,6 +52,7 @@ import (
 	"github.com/beardedeagle/dgx/internal/fabric"
 	"github.com/beardedeagle/dgx/internal/netlink"
 	sshkit "github.com/beardedeagle/dgx/internal/ssh"
+	"github.com/beardedeagle/dgx/internal/state"
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
@@ -1147,7 +1148,13 @@ func writeFabricEnv(r runner, tr *tx.Tx, parsed fabric.ParsedIfaces, node, hosts
 	hca := strings.Join(devs, ",")
 	stamp := time.Now().Format("2006-01-02T15:04:05-07:00")
 	nodeName, _ := os.Hostname()
-	protoV, algoV := stateGet("nccl_proto"), stateGet("nccl_algo")
+	ledger, err := state.Load(StatePathFor(home))
+	if err != nil {
+		return err
+	}
+	protoV, _ := ledger.Get("nccl_proto")
+	algoV, _ := ledger.Get("nccl_algo")
+	policy := ncclPolicyForLedger(ledger, nodeName)
 	controlIface := fabricControlIface(layout, ifaces, nodeName)
 	ucxDevices := ""
 	if len(ifaces) > 0 {
@@ -1231,12 +1238,19 @@ func writeFabricEnv(r runner, tr *tx.Tx, parsed fabric.ParsedIfaces, node, hosts
 	default:
 		lines = append(lines, "export NCCL_PROTO="+protoV+"   # retained by tune-nccl measurement")
 	}
-	switch algoV {
-	case "default":
-		lines = append(lines, "unset NCCL_ALGO")
-	case "":
-	default:
-		lines = append(lines, "export NCCL_ALGO="+algoV+"   # retained by tune-nccl measurement")
+	if policy.ring {
+		policy.algorithm(algoV, stdout)
+		for _, required := range policy.assignments() {
+			lines = append(lines, "export "+required.String())
+		}
+	} else {
+		switch algoV {
+		case "default":
+			lines = append(lines, "unset NCCL_ALGO")
+		case "":
+		default:
+			lines = append(lines, "export NCCL_ALGO="+algoV+"   # retained by tune-nccl measurement")
+		}
 	}
 	if management {
 		lines = append(lines, "unset NCCL_IB_GID_INDEX", "# NCCL selects the IPv4 RoCEv2 GID per interface.")

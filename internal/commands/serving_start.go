@@ -21,12 +21,16 @@ import (
 )
 
 const servingStartPath = "/.dgx-serving-start"
+const servingNCCLProbePath = "/.dgx-serving-nccl-probe.py"
 
 //go:embed serving_ray_membership.py
 var servingRayMembership []byte
 
 func startServingRank(r runner, env serveEnv, target, host, name string, envArgs []string, hostIP, cacheMount, imageID string, command servingCommand) error {
-	archive, err := servingStartArchive()
+	if len(command.argv) == 0 {
+		return fmt.Errorf("missing serving command on %s", host)
+	}
+	archive, err := servingStartArchive(command.argv[0] == "sglang-ring")
 	if err != nil {
 		return fmt.Errorf("package serving rank launcher: %w", err)
 	}
@@ -55,7 +59,7 @@ func createServingContainer(r runner, env serveEnv, target, host string, args []
 	return nil
 }
 
-func servingStartArchive() ([]byte, error) {
+func servingStartArchive(sglangRing bool) ([]byte, error) {
 	path, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -69,24 +73,43 @@ func servingStartArchive() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return servingFileArchive(strings.TrimPrefix(servingStartPath, "/"), info.Size(), 0o755, file)
-}
-
-func servingFileArchive(name string, size, mode int64, file io.Reader) ([]byte, error) {
+	name := strings.TrimPrefix(servingStartPath, "/")
+	if !sglangRing {
+		return servingFileArchive(name, info.Size(), 0o755, file)
+	}
 	var archive bytes.Buffer
 	writer := tar.NewWriter(&archive)
-	if err := writer.WriteHeader(&tar.Header{
-		Name: name, Mode: mode, Typeflag: tar.TypeReg, Size: size,
-	}); err != nil {
+	if err := writeServingArchiveFile(writer, name, info.Size(), 0o755, file); err != nil {
 		return nil, err
 	}
-	if _, err := io.Copy(writer, file); err != nil {
+	probe := bytes.NewReader(servingNCCLProbePayload)
+	if err := writeServingArchiveFile(writer, strings.TrimPrefix(servingNCCLProbePath, "/"), probe.Size(), 0o644, probe); err != nil {
 		return nil, err
 	}
 	if err := writer.Close(); err != nil {
 		return nil, err
 	}
 	return archive.Bytes(), nil
+}
+
+func servingFileArchive(name string, size, mode int64, file io.Reader) ([]byte, error) {
+	var archive bytes.Buffer
+	writer := tar.NewWriter(&archive)
+	if err := writeServingArchiveFile(writer, name, size, mode, file); err != nil {
+		return nil, err
+	}
+	if err := writer.Close(); err != nil {
+		return nil, err
+	}
+	return archive.Bytes(), nil
+}
+
+func writeServingArchiveFile(writer *tar.Writer, name string, size, mode int64, file io.Reader) error {
+	if err := writer.WriteHeader(&tar.Header{Name: name, Mode: mode, Typeflag: tar.TypeReg, Size: size}); err != nil {
+		return err
+	}
+	_, err := io.Copy(writer, file)
+	return err
 }
 
 // ServingStart supervises the serving rank inside its container. Args carry
@@ -166,7 +189,7 @@ func parseServingStart(args []string) (servingRankStart, error) {
 	}
 	rank := servingRankStart{mode: args[0]}
 	switch rank.mode {
-	case "native":
+	case "native", "sglang-ring":
 		rank.serve = args[1:]
 	case "ray-head", "ray-worker":
 		if len(args) < 4 {
@@ -198,11 +221,14 @@ func parseServingStart(args []string) (servingRankStart, error) {
 	default:
 		return servingRankStart{}, fmt.Errorf("unknown serving launch mode")
 	}
-	if len(rank.serve) >= 2 && rank.serve[0] == "vllm" && rank.serve[1] == "serve" {
+	if rank.mode != "sglang-ring" && len(rank.serve) >= 2 && rank.serve[0] == "vllm" && rank.serve[1] == "serve" {
 		return rank, nil
 	}
-	if rank.mode == "native" && len(rank.serve) >= 3 && rank.serve[0] == "python3" &&
+	if (rank.mode == "native" || rank.mode == "sglang-ring") && len(rank.serve) >= 3 && rank.serve[0] == "python3" &&
 		rank.serve[1] == "-m" && rank.serve[2] == "sglang.launch_server" {
+		if rank.mode == "sglang-ring" {
+			rank.serve = append([]string{"python3", servingNCCLProbePath, "--sglang-ring"}, rank.serve[3:]...)
+		}
 		return rank, nil
 	}
 	return servingRankStart{}, fmt.Errorf("invalid serving engine arguments")
@@ -222,7 +248,7 @@ func servingRankProcess(ctx context.Context, output io.Writer, args ...string) *
 
 func (rank servingRankStart) run(ctx context.Context, output io.Writer) error {
 	switch rank.mode {
-	case "native":
+	case "native", "sglang-ring":
 		return servingRankProcess(ctx, output, rank.serve...).Run()
 	case "ray-head":
 		return rank.runRayHead(ctx, output)

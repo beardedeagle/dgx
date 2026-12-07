@@ -96,9 +96,8 @@ func PlanDirectFabric(roster, directory, base, mtu string, _ DirectPrior, _ bool
 		managementIPs[management.Addr()] = true
 		routes = append(routes, meshPlanRoute{prefix: managementNetwork})
 		for iface, port := range node.Ports {
-			first, _ := strconv.ParseUint(strings.SplitN(port.Mac, ":", 2)[0], 16, 8)
 			if iface == node.Control || !reMeshPort.MatchString(iface) || !reMeshHCA.MatchString(port.HCA) ||
-				!reMAC.MatchString(port.Mac) || port.Mac == "00:00:00:00:00:00" || first&1 != 0 ||
+				!validDirectMAC(port.Mac) ||
 				len(seen[iface]) == 0 || macs[port.Mac].host != "" {
 				return fmt.Errorf("fabric: direct plan: invalid, duplicate or unobserved port %s/%s", entry.Name, iface)
 			}
@@ -128,6 +127,14 @@ func PlanDirectFabric(roster, directory, base, mtu string, _ DirectPrior, _ bool
 		return err
 	}
 	return writeDirectPlan(directory, entries, nodes, edges, ports, address, mtus, managementNetwork)
+}
+
+func validDirectMAC(mac string) bool {
+	if !reMAC.MatchString(mac) || mac == "00:00:00:00:00:00" {
+		return false
+	}
+	first, _ := strconv.ParseUint(mac[:2], 16, 8)
+	return first&1 == 0
 }
 
 func directPlanRoutes(node DirectMeshInventory) ([]meshPlanRoute, error) {

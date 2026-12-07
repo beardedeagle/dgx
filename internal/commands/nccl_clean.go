@@ -139,7 +139,7 @@ func cleanNCCL(r runner, args []string, stdout, stderr io.Writer) int {
 	if err != nil {
 		return requireFail(stderr, err.Error())
 	}
-	direct := fabric.DirectFabric(fabricLayout())
+	direct := fabric.DirectFabric(fabricLayout()) || registeredExistingCycle(home, hostname)
 	var targets []string
 	for _, peer := range peerNames(hosts, hostname, direct) {
 		targets = append(targets, clusterTransferHost(peer, hosts, direct))

@@ -26,7 +26,7 @@ import (
 func stageToPeers(r runner, tr *tx.Tx, home, id string, updates []StateUpdate, stdout, stderr io.Writer) error {
 	hosts := hostsFile()
 	hostname, _ := os.Hostname()
-	direct := fabric.DirectFabric(fabricLayout())
+	direct := fabric.DirectFabric(fabricLayout()) || registeredExistingCycle(home, hostname)
 	peers := peerNames(hosts, hostname, direct)
 	if len(peers) == 0 {
 		return nil

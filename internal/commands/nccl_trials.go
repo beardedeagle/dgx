@@ -18,6 +18,8 @@ import (
 	"github.com/beardedeagle/dgx/internal/tx"
 )
 
+const outcomeEvidenceFailed = "evidence-failed"
+
 // ensureNCCLDetailsLog creates the details log for one run.
 //
 // Args: home is $HOME; runID is the run id.
@@ -103,7 +105,7 @@ func ensureNCCLExperiments(logDir string) error {
 // sweep configuration for this phase.
 //
 // Returns: outcome, median, winner.
-func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags NCCLBenchFlags, role, pick, activeID, buildID, merge, proto, algo string, route []nccl.EnvAssignment, detailPath string, stdout, stderr io.Writer, cfg NCCLBenchFlags) (string, string, string) {
+func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, planned *ncclTrialFleet, flags NCCLBenchFlags, role, pick, activeID, buildID, merge, proto, algo string, route []nccl.EnvAssignment, detailPath string, stdout, stderr io.Writer, cfg NCCLBenchFlags) (string, string, string) {
 	// Derive candidate settings for this phase.
 	cm, cp, ca := merge, proto, algo
 	switch pick {
@@ -131,11 +133,19 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 	}
 	// Source the fabric environment before selecting the MPI interfaces.
 	loadFabricEnvForNCCL(home)
-	fleet, err := ncclHostsIface(r)
-	if err != nil {
-		_, _ = fmt.Fprintln(stderr, err)
-		return OutcomeFailed, "", ""
+	var fleet ncclTrialFleet
+	if planned == nil {
+		var err error
+		fleet, err = ncclHostsIface(r, nil)
+		if err != nil {
+			_, _ = fmt.Fprintln(stderr, err)
+			return OutcomeFailed, "", ""
+		}
+	} else {
+		fleet = *planned
 	}
+	algo = fleet.policy.algorithm(algo, nil)
+	ca = fleet.policy.algorithm(ca, nil)
 	digest, err := verifyNCCLTrialBuild(r, tr, home, buildID, ledger, fleet.targets, stderr)
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err)
@@ -183,6 +193,15 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 	}
 	w := &printer{w: stdout}
 	w.Printf("  Measuring %s: build=%s merge=%s proto=%s algo=%s, %s–%s. Full capture: %s\n", pick, buildID, cm, cp, ca, cfg.From, cfg.To, detailPath)
+	trial := func(sample int, merge, proto, algo, executable, libDir string) (string, string) {
+		in := TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: merge,
+			Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route,
+			Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg, policy: fleet.policy}
+		if sample == 0 {
+			in.evidence = fleet.cycle
+		}
+		return runTrial(r, in, detailPath, stderr)
+	}
 	// Run the matched trials.
 	var ascores, cscores []string
 	var firstAscores, firstCscores []string
@@ -192,18 +211,24 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 	for i := 0; i < trials; i++ {
 		if role == "compare" {
 			// Active measured first for each pair.
-			outcome, score := runTrial(r, TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: merge, Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route, Executable: activeExecutable, LibDir: activeLibDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score := trial(i, merge, proto, algo, activeExecutable, activeLibDir)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, buildID, cm, cp, ca, outcome, "", "")
 				_ = appendNCCLDetail(detailPath, tr.RunID, pick)
+				if outcome == outcomeEvidenceFailed {
+					return outcome, "", ""
+				}
 				return OutcomeActiveFailed, "", ""
 			}
 			ascores = append(ascores, score)
 			candBuild := buildID
 			_ = pick
-			outcome, score = runTrial(r, TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score = trial(i, cm, cp, ca, executable, libDir)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, candBuild, cm, cp, ca, outcome, strings.Join(cscores, " "), "")
+				if outcome == outcomeEvidenceFailed {
+					return outcome, "", ""
+				}
 				// Candidate failed: stop the batch.
 				ascores, cscores = nil, nil
 				break
@@ -211,10 +236,10 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 			cscores = append(cscores, score)
 			_ = candBuild
 		} else {
-			outcome, score := runTrial(r, TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score := trial(i, cm, cp, ca, executable, libDir)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, buildID, cm, cp, ca, outcome, strings.Join(cscores, " "), "")
-				return OutcomeFailed, "", ""
+				return outcome, "", ""
 			}
 			cscores = append(cscores, score)
 		}
@@ -271,16 +296,19 @@ func runBenchPhase(r runner, tr *tx.Tx, ledger *state.Ledger, home string, flags
 		// Run a second fresh batch.
 		ascores, cscores = nil, nil
 		for i := 0; i < flags.Trials; i++ {
-			outcome, score := runTrial(r, TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: merge, Proto: proto, Algo: algo, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route, Executable: activeExecutable, LibDir: activeLibDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score := trial(i, merge, proto, algo, activeExecutable, activeLibDir)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, activeID, merge, proto, algo, outcome, "", "")
+				if outcome == outcomeEvidenceFailed {
+					return outcome, median, winner
+				}
 				return OutcomeActiveFailed, median, winner
 			}
 			ascores = append(ascores, score)
-			outcome, score = runTrial(r, TrialInput{Hosts: fleet.hosts, RankCount: fleet.ranks, Iface: fleet.control, Merge: cm, Proto: cp, Algo: ca, IncludeGID: includeGID, RankCmd: fleet.rankCmd, Route: route, Executable: executable, LibDir: libDir, ExistingLD: existingLD, Debug: debug, Config: cfg}, detailPath)
+			outcome, score = trial(i, cm, cp, ca, executable, libDir)
 			if outcome != OutcomePassed {
 				_ = recordExperiment(tr, buildID, cm, cp, ca, outcome, strings.Join(cscores, " "), "")
-				return OutcomeFailed, median, winner
+				return outcome, median, winner
 			}
 			cscores = append(cscores, score)
 		}
@@ -365,27 +393,59 @@ func floatVal(s string) float64 {
 
 // runTrial executes one mpirun trial and validates the capture.
 //
-// Args: r is the host seam; in is the trial input; detailPath is the details log.
+// Args: r is the host seam; in is the trial input; detailPath is the details log;
+// diagnostics receives ring evidence failures and device overrides.
 //
 // Returns: outcome and score (empty when not passed).
-func runTrial(r runner, in TrialInput, detailPath string) (string, string) {
+func runTrial(r runner, in TrialInput, detailPath string, diagnostics io.Writer) (string, string) {
+	prefix := plannedEvidencePrefix(in.Route)
+	if in.evidence != nil && prefix == "" {
+		_, _ = fmt.Fprintln(diagnostics, "NCCL ring evidence requires a planned subnet prefix")
+		return outcomeEvidenceFailed, ""
+	}
 	argv, err := TrialArgv(in)
 	if err != nil {
 		return OutcomeFailed, ""
 	}
-	out, _, code, rerr := r.localRun(argv[0], argv[1:], nil, nil)
+	out, stderr, code, rerr := r.localRun(argv[0], argv[1:], nil, nil)
+	capture := fmt.Sprintf("\n%s merge=%s proto=%s algo=%s all_reduce_perf -b %s -e %s -f 2 -g 1 (exit %d)\n%s\n", in.Hosts, in.Merge, in.Proto, in.Algo, in.Config.From, in.Config.To, code, out)
+	if in.evidence != nil {
+		overrides, err := validateRingEvidence(in.evidence, prefix, ringLog{text: stderr}, ringLog{text: out})
+		for _, override := range overrides {
+			_, _ = fmt.Fprintln(diagnostics, override)
+		}
+		capture += stderr + "\n"
+		if err != nil {
+			capture += fmt.Sprintf("NCCL ring evidence failed: %v\n", err)
+		}
+		if logErr := appendNCCLDetail(detailPath, "", capture); logErr != nil {
+			_, _ = fmt.Fprintf(diagnostics, "Record NCCL ring evidence: %v\n", logErr)
+			return outcomeEvidenceFailed, ""
+		}
+		if err != nil {
+			_, _ = fmt.Fprintf(diagnostics, "NCCL ring evidence failed: %v. Full capture: %s\n", err, detailPath)
+			return outcomeEvidenceFailed, ""
+		}
+	} else {
+		_ = appendNCCLDetail(detailPath, "", capture)
+	}
 	if rerr != nil || code != 0 {
-		_ = appendNCCLDetail(detailPath, "", fmt.Sprintf("\n%s merge=%s proto=%s algo=%s all_reduce_perf -b %s -e %s -f 2 -g 1 (exit %d)\n%s\n", in.Hosts, in.Merge, in.Proto, in.Algo, in.Config.From, in.Config.To, code, out))
 		return OutcomeFailed, ""
 	}
 	score, err := ScoreCapture(out, in.Config.StartSize, in.Config.EndSize)
 	if err != nil {
-		_ = appendNCCLDetail(detailPath, "", fmt.Sprintf("\n%s merge=%s proto=%s algo=%s all_reduce_perf -b %s -e %s -f 2 -g 1 (exit %d)\n%s\n", in.Hosts, in.Merge, in.Proto, in.Algo, in.Config.From, in.Config.To, code, out))
 		return OutcomeFailed, ""
 	}
-	_ = appendNCCLDetail(detailPath, "", fmt.Sprintf("\n%s merge=%s proto=%s algo=%s all_reduce_perf -b %s -e %s -f 2 -g 1 (exit %d)\n%s\n", in.Hosts, in.Merge, in.Proto, in.Algo, in.Config.From, in.Config.To, code, out))
-	_ = detailPath
 	return OutcomePassed, score.String()
+}
+
+func plannedEvidencePrefix(route []nccl.EnvAssignment) string {
+	for _, item := range route {
+		if item.Name == "NCCL_IB_SUBNET_PREFIX_LEN" {
+			return item.Value
+		}
+	}
+	return ""
 }
 
 // appendNCCLDetail appends a line to the details log.

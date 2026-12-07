@@ -155,7 +155,7 @@ func grantLocalWrite(r runner, key string, stderr io.Writer) int {
 // grantPeerNames lists the grant/purge fleet peers from /etc/hosts.
 var grantPeerNames = func() []string {
 	hostname, _ := os.Hostname()
-	direct := fabricLayout() == "direct"
+	direct := fabricLayout() == "direct" || registeredExistingCycle(os.Getenv("HOME"), hostname)
 	return peerNames(hostsFile(), hostname, direct)
 }
 
@@ -232,7 +232,7 @@ func grant(r runner, args []string, stdout, stderr io.Writer) int {
 	hostname, _ := os.Hostname()
 	w.Printf("  key added on %s\n", hostname)
 	hosts := hostsFile()
-	direct := fabricLayout() == "direct"
+	direct := fabricLayout() == "direct" || registeredExistingCycle(os.Getenv("HOME"), hostname)
 	for _, peer := range grantPeerNames() {
 		if peer == "" {
 			continue

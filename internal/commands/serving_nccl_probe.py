@@ -130,11 +130,12 @@ def _deadline(_signum, _frame):
     raise TimeoutError("serving NCCL probe timed out")
 
 
-# Keep the watchdog outside the worker so a hung native call can be killed.
-worker = os.fork()
-if worker == 0:
-    _probe()
-else:
+def _probe_with_watchdog():
+    # Keep the watchdog outside the worker so a hung native call can be killed.
+    worker = os.fork()
+    if worker == 0:
+        _probe()
+        return
     signal.signal(signal.SIGALRM, _deadline)
     signal.alarm(60)
     try:
@@ -148,3 +149,55 @@ else:
     if os.WIFSIGNALED(status):
         sys.exit(128 + os.WTERMSIG(status))
     sys.exit(os.WEXITSTATUS(status))
+
+
+def _sglang_ring(argv):
+    try:
+        from sglang.launch_server import (
+            kill_process_tree,
+            load_plugins,
+            prepare_server_args,
+            resolving_view,
+            run_server,
+        )
+    except ImportError as error:
+        sys.exit(f"SGLang ring preflight: resolved configuration unavailable ({error.name})")
+
+    load_plugins()
+    args = prepare_server_args(argv)
+    layout = ("tp_size", "pp_size", "nnodes", "node_rank", "dist_init_addr")
+    expected = tuple(getattr(args, name) for name in layout)
+    try:
+        args.resolve_once()
+        resolved = resolving_view(args)
+        actual = tuple(getattr(resolved, name) for name in layout)
+        parallel = {
+            name: getattr(resolved, name)
+            for name in (
+                "dp_size",
+                "ep_size",
+                "attn_dp_size",
+                "attn_cp_size",
+                "moe_dp_size",
+            )
+        }
+        expert_exchange = resolved.moe_a2a_backend != "none"
+        alternate_server = resolved.use_ray or resolved.encoder_only or resolved.smg_grpc_mode
+    except AttributeError:
+        sys.exit("SGLang ring preflight: this image cannot report its resolved layout")
+    if actual != expected or any(size != 1 for size in parallel.values()) or expert_exchange or alternate_server:
+        sys.exit("SGLang ring preflight: resolved layout requires unsupported rank placement, parallelism, or backend")
+
+    # The model and platform hooks run once on this object. Workers receive
+    # the configuration we checked through SGLang's native launcher.
+    try:
+        run_server(args)
+    finally:
+        kill_process_tree(os.getpid(), include_parent=False)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:2] == ["--sglang-ring"]:
+        _sglang_ring(sys.argv[2:])
+    else:
+        _probe_with_watchdog()

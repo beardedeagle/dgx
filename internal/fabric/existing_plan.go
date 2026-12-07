@@ -17,6 +17,7 @@ var reExistingHCAName = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
 
 type ipNIC2 struct {
 	Ifname   string `json:"ifname"`
+	MAC      string `json:"address"`
 	AddrInfo []struct {
 		Local     string `json:"local"`
 		Prefixlen int    `json:"prefixlen"`
@@ -27,7 +28,8 @@ type ipNIC2 struct {
 // PlanExistingFabric validates the roster's inventories in directory, writes
 // per-node hosts, trust aliases, and NCCL CIDRs, and returns the control
 // interface name. Trust aliases and NCCL CIDRs follow each node's inventory
-// order. The plan fails if an active RoCE subnet has no peer.
+// order. Sparse point-to-point cycles also write mesh-links for subsequent
+// port-bound verification. The plan fails if an active RoCE subnet has no peer.
 func PlanExistingFabric(directory, roster string) (string, error) {
 	type node struct {
 		name        string
@@ -38,6 +40,8 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 		hcas        map[string]string
 		fabric      map[netip.Prefix]netip.Addr
 		fabricOrder []netip.Prefix
+		port        map[netip.Prefix]string
+		mac         map[string]string
 	}
 	var nodes []node
 	seenAddr := make(map[netip.Addr]bool)
@@ -134,7 +138,9 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 			pref netip.Prefix
 		}
 		interfaces := make(map[string][]ifaceAddr)
+		macs := make(map[string]string)
 		for _, nic := range nics {
+			macs[nic.Ifname] = strings.ToLower(nic.MAC)
 			for _, a := range nic.AddrInfo {
 				if a.Scope != "global" {
 					continue
@@ -167,6 +173,7 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 			}
 		}
 		fabricMap := make(map[netip.Prefix]netip.Addr)
+		fabricPorts := make(map[netip.Prefix]string)
 		fabricOrder := make([]netip.Prefix, 0, len(orderedIfaces))
 		for _, iface := range orderedIfaces {
 			addrs := interfaces[iface]
@@ -181,6 +188,7 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 				return "", fmt.Errorf("fabric: existing plan: %s: overlapping fabric", name)
 			}
 			fabricMap[p] = addrs[0].addr
+			fabricPorts[p] = iface
 			fabricOrder = append(fabricOrder, p)
 			subnetNodes[p]++
 		}
@@ -199,6 +207,7 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 		nd := node{
 			name: name, rank: rank, control: controlIface, controlIP: mgmt, controlNet: controlPref,
 			hcas: hcas, fabric: fabricMap, fabricOrder: fabricOrder,
+			port: fabricPorts, mac: macs,
 		}
 		nodes = append(nodes, nd)
 		if i == 0 {
@@ -221,6 +230,7 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 			}
 		}
 	}
+	sparse := false
 	for i := 0; i < len(nodes); i++ {
 		for j := i + 1; j < len(nodes); j++ {
 			common := 0
@@ -229,8 +239,50 @@ func PlanExistingFabric(directory, roster string) (string, error) {
 					common++
 				}
 			}
-			if common < 1 || common > 4 {
+			if common > 4 {
 				return "", fmt.Errorf("fabric: existing plan: %s and %s need shared subnets", nodes[i].name, nodes[j].name)
+			}
+			sparse = sparse || common == 0
+		}
+	}
+	if sparse {
+		paths := make(map[string]string, len(nodes))
+		for _, nd := range nodes {
+			var rows []string
+			for _, subnet := range nd.fabricOrder {
+				if subnetNodes[subnet] != 2 || !subnet.Addr().Is4() || subnet.Bits() == 0 || subnet.Bits() > 31 {
+					return "", fmt.Errorf("fabric: existing plan: sparse rail %s on %s requires a point-to-point IPv4 subnet", subnet, nd.name)
+				}
+				for _, peer := range nodes {
+					peerIP, shared := peer.fabric[subnet]
+					if peer.name == nd.name || !shared {
+						continue
+					}
+					local := netip.PrefixFrom(nd.fabric[subnet], subnet.Bits())
+					rows = append(rows, fmt.Sprintf("%s\t%s\t%s\t%s\t%s", nd.port[subnet], local, peer.name, peerIP, peer.mac[peer.port[subnet]]))
+				}
+			}
+			paths[nd.name] = strings.Join(rows, "\n")
+		}
+		entries, err := ParseRoster(roster)
+		if err != nil {
+			return "", err
+		}
+		// Validate the candidate before touching registration. IP agreement
+		// proposes edges. The coordinator later verifies each edge on its port.
+		const candidate = "existing-fabric-plan"
+		record, err := EncodeDirectTopology(candidate, entries, paths)
+		if err != nil {
+			return "", err
+		}
+		topology, _ := ParseDirectTopology(record, candidate, entries)
+		if class, _ := topology.Classify(first.name); class != "cycle" {
+			return "", fmt.Errorf("fabric: existing plan: sparse wiring has no ring through every node")
+		}
+		for _, nd := range nodes {
+			path := filepath.Join(directory, fmt.Sprintf("mesh-links-%d", nd.rank))
+			if err := os.WriteFile(path, []byte(paths[nd.name]), 0o600); err != nil {
+				return "", err
 			}
 		}
 	}

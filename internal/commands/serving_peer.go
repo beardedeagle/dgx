@@ -125,7 +125,13 @@ func servingRankEnv(h serveHost, env serveEnv, host string, extra, labels []stri
 	if env.ncclProto != "" {
 		opts = append(opts, "-e", "NCCL_PROTO="+env.ncclProto)
 	}
-	if env.ncclAlgo != "" {
+	if h.cycle != nil {
+		var err error
+		extra, err = h.cycle.policy.servingEnvironment(extra)
+		if err != nil {
+			return nil, err
+		}
+	} else if env.ncclAlgo != "" {
 		opts = append(opts, "-e", "NCCL_ALGO="+env.ncclAlgo)
 	}
 	opts = append(opts, extra...)

@@ -10,6 +10,7 @@ import (
 	"github.com/beardedeagle/dgx/internal/doctor"
 	"github.com/beardedeagle/dgx/internal/fabric"
 	"github.com/beardedeagle/dgx/internal/ssh"
+	"github.com/beardedeagle/dgx/internal/state"
 )
 
 // Check implements cmd_check: local preflight verdicts plus peer
@@ -72,13 +73,33 @@ func Check(peersArg []string, stdout, stderr io.Writer) int {
 	} else {
 		warn("disk: %dG free; the vLLM image + models want 80G+", avail)
 	}
+	showTopology := func() {
+		ledger, err := state.Load(statePath())
+		if err != nil {
+			return
+		}
+		summary, cycle := directTopologySummary(ledger)
+		if summary != "" {
+			ok("%s", summary)
+		}
+		if cycle {
+			for _, service := range []string{"vllm", "sglang"} {
+				path := ringServingEvidencePath(os.Getenv("HOME"), service)
+				if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+					warn("last %s ring serving failure: %s", service, path)
+				}
+			}
+		}
+	}
 	switch layout := fabricLayout(); {
 	case fabric.ExistingFabric(layout):
 		ok("existing fabric registered")
+		showTopology()
 	case fabric.DirectFabric(layout):
 		if fileExists(directNetplan) {
 			ok("direct fabric registered")
 		}
+		showTopology()
 	case fileExists(netplanFile):
 		ok("already paired (%s exists; re-running is idempotent)", netplanFile)
 	}
@@ -87,7 +108,7 @@ func Check(peersArg []string, stdout, stderr io.Writer) int {
 	hosts := hostsFile()
 	hostname, _ := os.Hostname()
 	if len(peers) == 0 {
-		direct := fabric.DirectFabric(fabricLayout())
+		direct := fabric.DirectFabric(fabricLayout()) || registeredExistingCycle(os.Getenv("HOME"), hostname)
 		for _, peer := range peerNames(hosts, hostname, direct) {
 			peers = append(peers, clusterTransferHost(peer, hosts, direct))
 		}

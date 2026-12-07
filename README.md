@@ -85,6 +85,41 @@ host tuning separately. If NVIDIA Sync owns the direct fabric, use
 `--direct --takeover-sync` only when you intend to transfer that Netplan
 configuration to DGX.
 
+To register a working sparse cycle and leave NVIDIA Sync in control, use
+`pair --existing-fabric` with every peer's management address. Each rail
+must already have a unique point-to-point IPv4 subnet. DGX verifies the
+interface, peer MAC, and SSH identity before recording the topology. The
+existing owner keeps the Netplan configuration, addresses, and MTU.
+
+Each new direct pairing records the verified neighbor and peer MAC for every
+rail. `dgx check` shows the class of sparse direct fabrics and the node order
+when the wiring contains a cycle through every node. Multi-node NCCL tests
+can use a verified cycle. For an older direct
+pairing without a current topology record, DGX reads each node's managed
+`/etc/hosts` block and requires a fabric alias for every other node. If that
+check fails, DGX asks for a fresh direct pairing.
+
+On a direct cycle, the workload preflight keeps rank order if it follows the
+cables and reports any reorder. It verifies the peer MAC on every recorded
+rail. A failed rail check requires re-pairing. For vLLM, pass `--no-ray` to
+select native ranks. For a cycle of N nodes, the serving preflight accepts
+TP=N with PP=1 or TP=1 with PP=N and rejects data or expert parallel flags.
+Verified sparse cycles require `NCCL_ALGO=Ring`, `NCCL_RUNTIME_CONNECT=1`,
+and `NCCL_CUMEM_ENABLE=1` in generated fabric settings and rank environments.
+DGX rejects conflicting overrides. Native serving on a cycle checks NCCL logs
+from the new containers before accepting a deployment. It rolls back when
+the evidence fails and shows the diagnostic path in `dgx check`. On a cycle,
+SGLang also requires image support for checking the resolved model parallelism
+before its workers start.
+
+Cycle tuning uses the default protocol, LL128, LL, and Simple with Ring.
+An explicit `tune-nccl --retry Tree` on a verified cycle is rejected.
+The first trial for each configuration checks NCCL's rank placement, complete
+channel lists, cable neighbors and routing settings. A trial with missing or
+truncated evidence, socket fallback, or a failed QP cannot qualify the
+configuration. The command prints the path to the full capture and reports
+subnet-aware device overrides.
+
 Pairing installs a shared inter-node SSH key and prints the roster and fabric
 addresses. Use those addresses for inter-node traffic and the management
 addresses for client access and recovery. After pairing, `dgx check` discovers
