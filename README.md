@@ -101,6 +101,13 @@ absolute path to `~/.spark-fabric.systemd.env` as its `EnvironmentFile` and set
 
 ## Serve a model
 
+For a single Spark, use `dgx vllm-up <model> --standalone` or
+`dgx sglang-up <model> --standalone`. Standalone starts one local server
+using Docker and the GPU, with the API on `127.0.0.1:8000` by default. It
+works without pairing, active RoCE links, or `setup-vllm`. Use the
+corresponding `-down` command to stop it. A Spark
+registered with DGX peers must use the cluster workflow.
+
 Run the serving commands on node 1 of a paired cluster. Choose a model
 supported by the serving engine and accessible to all ranks. For both engines,
 make sure the cache directory exists at the same host path on every Spark.

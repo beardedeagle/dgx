@@ -203,17 +203,17 @@ func SplitExtraEnv(s string) []string {
 // plus the backend selector and the remaining serving flags. The
 // selector is consumed here so the serve-arg builders never see it.
 type VLLMUpRequest struct {
-	Model     string
-	NoRay     bool
-	UserFlags []string
+	Model      string
+	NoRay      bool
+	Standalone bool
+	UserFlags  []string
 }
 
-// SGLangUpRequest is the parsed form of an sglang-up invocation: the
-// model plus the remaining serving flags. SGLang has no backend
-// selector, so every flag after the model is user-supplied.
+// SGLangUpRequest carries the model, standalone selector, and engine flags.
 type SGLangUpRequest struct {
-	Model     string
-	UserFlags []string
+	Model      string
+	Standalone bool
+	UserFlags  []string
 }
 
 func parsePortValue(s string) (int, error) {
@@ -240,7 +240,7 @@ func parsePortValue(s string) (int, error) {
 // selector and user flags. The first argument is always the model,
 // even when it spells a selector, so a missing model errors the same
 // way; among the remaining flags the last --no-ray/--ray wins and
-// every other flag is user-supplied.
+// --standalone selects local serving and rejects explicit Ray selection.
 //
 // Args: args are the arguments after vllm-up, starting with the model.
 //
@@ -254,12 +254,17 @@ func ParseVLLMUpArgs(args []string) (VLLMUpRequest, error) {
 		return VLLMUpRequest{}, fmt.Errorf("serving: vllm up: model contains a forbidden byte")
 	}
 	req := VLLMUpRequest{Model: args[0]}
+	ray := false
 	for _, a := range args[1:] {
 		switch a {
 		case "--no-ray":
 			req.NoRay = true
+			ray = false
 		case "--ray":
 			req.NoRay = false
+			ray = true
+		case "--standalone":
+			req.Standalone = true
 		default:
 			if strings.ContainsRune(a, '\x00') {
 				return VLLMUpRequest{}, fmt.Errorf("serving: vllm up: flag %q contains a forbidden byte", a)
@@ -267,12 +272,14 @@ func ParseVLLMUpArgs(args []string) (VLLMUpRequest, error) {
 			req.UserFlags = append(req.UserFlags, a)
 		}
 	}
+	if req.Standalone && ray {
+		return VLLMUpRequest{}, fmt.Errorf("serving: --standalone cannot be combined with --ray")
+	}
 	return req, nil
 }
 
-// ParseSGLangUpArgs splits an sglang-up invocation into model and user
-// flags. The first argument is always the model; every remaining flag
-// reaches the server verbatim because SGLang has no selector to strip.
+// ParseSGLangUpArgs splits an invocation into its model, standalone
+// selector, and engine flags.
 //
 // Args: args are the arguments after sglang-up, starting with the model.
 //
@@ -287,6 +294,10 @@ func ParseSGLangUpArgs(args []string) (SGLangUpRequest, error) {
 	}
 	req := SGLangUpRequest{Model: args[0]}
 	for _, a := range args[1:] {
+		if a == "--standalone" {
+			req.Standalone = true
+			continue
+		}
 		if strings.ContainsRune(a, '\x00') {
 			return SGLangUpRequest{}, fmt.Errorf("serving: sglang up: flag %q contains a forbidden byte", a)
 		}
@@ -372,7 +383,7 @@ func VLLMRayServeArgs(model string, nodeCount int, management bool, userFlags []
 //
 // Args: model is the model id or path; nodeCount is the cluster size;
 // management reports a managed fabric; headIP is the node-1 rendezvous
-// address; rank is zero-based (zero is the API head); userFlags are
+// address (empty for one local rank); rank is zero-based; userFlags are
 // the parsed vllm-up flags after selector stripping.
 //
 // Returns: the argv starting with vllm, or an error when inputs are
@@ -384,7 +395,7 @@ func VLLMNoRayServeArgs(model string, nodeCount int, management bool, headIP str
 	if strings.ContainsRune(model, '\x00') {
 		return nil, fmt.Errorf("serving: vLLM serve: model contains a forbidden byte")
 	}
-	if headIP == "" {
+	if headIP == "" && nodeCount != 1 {
 		return nil, fmt.Errorf("serving: vLLM serve: head address is empty")
 	}
 	if strings.ContainsRune(headIP, '\x00') {
@@ -402,17 +413,19 @@ func VLLMNoRayServeArgs(model string, nodeCount int, management bool, headIP str
 	}
 	args := []string{"vllm", "serve", model}
 	args = append(args, parallel...)
-	args = append(args, "--distributed-executor-backend", "mp",
-		"--nnodes", strconv.Itoa(nodeCount),
-		"--node-rank", strconv.Itoa(rank),
-		"--master-addr", headIP,
-		"--master-port", strconv.Itoa(VLLMMasterPort))
+	if headIP != "" {
+		args = append(args, "--distributed-executor-backend", "mp",
+			"--nnodes", strconv.Itoa(nodeCount),
+			"--node-rank", strconv.Itoa(rank),
+			"--master-addr", headIP,
+			"--master-port", strconv.Itoa(VLLMMasterPort))
+	}
 	if rank != 0 {
 		args = append(args, "--headless")
 	}
 	args = append(args, "--gpu-memory-utilization", "0.7", "--enable-prefix-caching")
 	if rank == 0 {
-		args = append(args, "--host", "0.0.0.0", "--port", "8000")
+		args = append(args, "--host", nativeServingHost(headIP), "--port", "8000")
 	}
 	args = append(args, userFlags...)
 	return args, nil
@@ -425,7 +438,7 @@ func VLLMNoRayServeArgs(model string, nodeCount int, management bool, headIP str
 //
 // Args: model is the model id or path; nodeCount is the cluster size;
 // management reports a managed fabric; headIP is the node-1 rendezvous
-// address; rank is zero-based (zero is the API head); userFlags are
+// address (empty for one local rank); rank is zero-based; userFlags are
 // the parsed sglang-up flags.
 //
 // Returns: the argv starting with python3, or an error when inputs
@@ -437,7 +450,7 @@ func SGLangServeArgs(model string, nodeCount int, management bool, headIP string
 	if strings.ContainsRune(model, '\x00') {
 		return nil, fmt.Errorf("serving: SGLang serve: model contains a forbidden byte")
 	}
-	if headIP == "" {
+	if headIP == "" && nodeCount != 1 {
 		return nil, fmt.Errorf("serving: SGLang serve: head address is empty")
 	}
 	if strings.ContainsRune(headIP, '\x00') {
@@ -456,18 +469,27 @@ func SGLangServeArgs(model string, nodeCount int, management bool, headIP string
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"python3", "-m", "sglang.launch_server", "--model-path", model,
-		"--nnodes", strconv.Itoa(nodeCount),
-		"--node-rank", strconv.Itoa(rank),
-		"--dist-init-addr", headIP + ":" + strconv.Itoa(SGLangDistPort)}
+	args := []string{"python3", "-m", "sglang.launch_server", "--model-path", model}
+	if headIP != "" {
+		args = append(args, "--nnodes", strconv.Itoa(nodeCount),
+			"--node-rank", strconv.Itoa(rank),
+			"--dist-init-addr", headIP+":"+strconv.Itoa(SGLangDistPort))
+	}
 	args = append(args, parallel...)
 	args = append(args, "--attention-backend", "triton",
 		"--mem-fraction-static", "0.7", "--trust-remote-code")
 	if rank == 0 {
-		args = append(args, "--host", "0.0.0.0", "--port", "8000")
+		args = append(args, "--host", nativeServingHost(headIP), "--port", "8000")
 	}
 	args = append(args, userFlags...)
 	return args, nil
+}
+
+func nativeServingHost(headIP string) string {
+	if headIP == "" {
+		return "127.0.0.1"
+	}
+	return "0.0.0.0"
 }
 
 func checkUserFlags(where string, flags []string) error {

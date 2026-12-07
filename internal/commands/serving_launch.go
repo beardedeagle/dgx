@@ -77,6 +77,9 @@ func vllmUp(r runner, env serveEnv, h serveHost, args []string, stdout, stderr i
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
 	}
+	if req.Standalone {
+		return standaloneUp(r, h, env, tr, vllmNativeBackend, "vllm", req.Model, req.UserFlags, stdout, stderr)
+	}
 	n, headIP, timeoutSec, ok := vllmUpGates(r, h, env, stderr)
 	if !ok {
 		return 1
@@ -342,6 +345,9 @@ func sglangUp(r runner, env serveEnv, h serveHost, args []string, stdout, stderr
 	if err != nil {
 		_, _ = fmt.Fprintln(stderr, err.Error())
 		return 1
+	}
+	if req.Standalone {
+		return standaloneUp(r, h, env, tr, sglangBackend, "sglang", req.Model, req.UserFlags, stdout, stderr)
 	}
 	n, headIP, timeoutSec, ok := vllmUpGatesSGLang(r, h, env, stderr)
 	if !ok {

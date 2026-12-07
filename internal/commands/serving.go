@@ -134,6 +134,7 @@ type serveHost struct {
 	layout     string   // fabric_layout state (existing | direct | "")
 	management bool     // existing or direct fabric
 	direct     bool     // direct fabric
+	standalone bool
 }
 
 // resolveServeHost reads the host facts from the real filesystem.

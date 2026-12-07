@@ -685,6 +685,65 @@ func testItoa(n int) string {
 	return out
 }
 
+func TestStandaloneServingStartsOneLocalContainer(t *testing.T) {
+	for _, tc := range []struct {
+		engine string
+		up     func(runner, serveEnv, serveHost, []string, io.Writer, io.Writer) int
+	}{
+		{"vllm", vllmUp},
+		{"sglang", sglangUp},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			releaseHeld(t)
+			defer stubModels("org/model")()
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			f := newFakeServe()
+			var out, stderr bytes.Buffer
+			h := serveHost{home: home, hostname: "spark-1", nodeIndex: "1"}
+			if code := tc.up(f, testServeEnv(home), h, []string{"org/model", "--standalone", "--port", "8011"}, &out, &stderr); code != 0 {
+				t.Fatalf("exit %d: %s", code, &stderr)
+			}
+			created := 0
+			for _, call := range f.calls {
+				if call.Name == "ssh" {
+					t.Fatal("standalone serving called a peer")
+				}
+				if call.Name != "docker" || len(call.Args) == 0 || call.Args[0] != "create" {
+					continue
+				}
+				created++
+				argv := strings.Join(call.Args, " ")
+				for _, forbidden := range []string{"--nnodes", "--node-rank", "--master-addr", "--dist-init-addr", "NCCL_SOCKET_IFNAME", "_serving-start ray"} {
+					if strings.Contains(argv, forbidden) {
+						t.Errorf("local container includes %s", forbidden)
+					}
+				}
+				if !strings.Contains(argv, "--port 8011") || !strings.Contains(argv, "--host 127.0.0.1") ||
+					!strings.Contains(argv, "--name spark-"+tc.engine) {
+					t.Errorf("unexpected serving container: %s", argv)
+				}
+			}
+			if created != 1 || !strings.Contains(out.String(), "Expected model org/model ready on :8011") ||
+				!strings.Contains(heldJournal(t), "serving_restore") {
+				t.Fatalf("creations=%d, output=%s", created, &out)
+			}
+		})
+	}
+}
+
+func TestStandaloneServingRejectsClusterReplacement(t *testing.T) {
+	releaseHeld(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	f := newFakeServe()
+	var stderr bytes.Buffer
+	if code := vllmUp(f, testServeEnv(home), testServeHost(home), []string{"org/model", "--standalone"}, io.Discard, &stderr); code != 1 ||
+		!strings.Contains(stderr.String(), "registered DGX cluster") || len(f.calls) != 0 {
+		t.Fatalf("exit %d, stderr %s, calls %v", code, &stderr, f.calls)
+	}
+}
+
 func TestVLLMDownRemoves(t *testing.T) {
 	releaseHeld(t)
 	home := t.TempDir()

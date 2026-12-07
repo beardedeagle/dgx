@@ -99,6 +99,13 @@ func distributedServingCommand(build func(string, int, bool, string, int, []stri
 
 func (b ncclServingBackend) preflight(r runner, h serveHost, env serveEnv, tr *tx.Tx, imageID string, out io.Writer) (servingRankOptions, error) {
 	opts := serving.SplitExtraEnv(b.userOpts(env))
+	if h.standalone {
+		if err := validateServingProbeEnvironment(opts); err != nil {
+			return nil, err
+		}
+		opts = append([]string{"-e", "PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"}, opts...)
+		return servingRankOptions{"local": opts}, nil
+	}
 	prefix, err := ncclPrefixResolve(r, h)
 	if err != nil {
 		return nil, err
